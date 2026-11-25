@@ -721,6 +721,15 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 	hot->upcalls++;
 	hot->last_call = call;
 	hot->in_xnu_state = 0;
+	/*
+	 * The loading task (XNU's CPU 0) is being killed, as systemd does at shutdown: end the run as a stop would. Its file
+	 * I/O fails with -EINTR from now on, and the kill cannot complete before insmod returns, so a run left going would
+	 * hold the shutdown until systemd's stop timeout. (The secondary CPUs' kernel threads take no signals.)
+	 */
+	if (!*(volatile int *)&stop_run && fki_fatal_signal_pending()) {
+		stop_run = 1;
+		logs("xnu: the loading task got a fatal signal: stopping the run");
+	}
 	if (*(volatile int *)&stop_run && stop_park(linux_cpu_of_slot[in_s])) {	/* the host asked the run to end (scripts/xnulinux-boot.sh stop): XNU is abandoned here */
 		logs("xnu: run stopped by the host (stop_run)");
 		return 1;

@@ -111,6 +111,7 @@ void fki_regs_set_reg(void *regs, unsigned int n, unsigned long v) {}
 void *fki_thread_start(int (*fn)(void *), void *arg, int cpu, const char *name) { return &held; }	/* made, and never run */
 void fki_thread_stop(void *thread) {}
 int fki_thread_should_stop(void) { return 1; }
+int fki_fatal_signal_pending(void) { return 0; }
 void fki_thread_wait(const volatile unsigned long *flag) {}
 void fki_thread_wake(void *thread) {}
 /*
