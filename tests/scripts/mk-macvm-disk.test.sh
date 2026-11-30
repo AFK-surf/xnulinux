@@ -4,9 +4,9 @@
 # that a run stopped there unmounts nothing (it has mounted nothing: what is mounted in $W then is another run's).
 # hdiutil is a stand-in: `info -plist` lists five attached images, `detach` is only written down, and `attach` fails,
 # which ends the script there (on Linux its `cp -c` does, one line earlier). No image is touched; diskutil and sudo
-# are stand-ins that fail, should the script ever get to them. The full run further down has stand-ins of its own.
+# are stand-ins that fail, should the script ever get to them. The full runs further down have stand-ins of their own.
 . "$(dirname "$0")/lib.sh"
-sandbox_repo tools/hosted tools/agent
+sandbox_repo
 check 'mk-macvm-disk.sh syntax ok' bash -n "$REPO/scripts/mk-macvm-disk.sh"
 check 'mk-puredarwin-disk.sh syntax ok' bash -n "$REPO/scripts/mk-puredarwin-disk.sh"
 
@@ -77,48 +77,22 @@ printf 'keep-me\n' > "$T/existing-out/sentinel"
 check 'existing OUT_DIR is refused' not env SRC="$HOME/fresh.img" OUT_DIR="$T/existing-out" /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" >> "$T/out" 2>&1
 check 'existing OUT_DIR contents remain intact' bash -c '[ "$(cat "$1/sentinel")" = "keep-me" ]' _ "$T/existing-out"
 
-# Fast fail on invalid optional toolchain paths and SRC overlap (including mac.conf / trustcache.bin)
-check 'missing XCODE_APP fails fast' not env SRC="$HOME/fresh.img" XCODE_APP="$T/no-such-xcode.app" /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" >> "$T/out" 2>&1
-check 'missing CLT_PKG fails fast' not env SRC="$HOME/fresh.img" CLT_PKG="$T/no-such-clt.pkg" /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" >> "$T/out" 2>&1
+# Fast fail on an SRC that an output would overwrite (including mac.conf / trustcache.bin)
 mkdir -p "$T/overlap"
 : > "$T/overlap/mac.img"; : > "$T/overlap/mac.conf"; : > "$T/overlap/trustcache.bin"
 check 'SRC overlapping W/mac.img fails fast' not env SRC="$T/overlap/mac.img" W="$T/overlap" /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" >> "$T/out" 2>&1
 check 'SRC overlapping W/mac.conf fails fast' not env SRC="$T/overlap/mac.conf" W="$T/overlap" /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" >> "$T/out" 2>&1
 check 'SRC overlapping OUT_DIR/trustcache.bin fails fast' not env SRC="$T/overlap/trustcache.bin" W="$T/overlap" /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" >> "$T/out" 2>&1
 
-# Full offline prebuilt staging run (PREBUILT=1, OUT_DIR, XCODE_APP, CLT_PKG, ZERO_FREE=1)
-# Build fake mounted APFS volumes, fake Xcode.app (plus a decoy $APPS/Xcode.app), fake CLT.pkg, and stubs for macOS disk tools.
-mkdir -p "$T/pywrap" "$T/vols/data/private/var/db/dslocal/nodes/Default/users" \
-  "$T/vols/data/private/var/db/dslocal/nodes/Default/groups" \
-  "$T/vols/data/private/var/keybags" "$T/vols/data/private/etc" \
-  "$T/vols/data/private/var/folders/.hidden" "$T/vols/data/private/var/folders/zz" \
-  "$T/vols/data/private/var/vm" "$T/vols/data/private/var/log" \
-  "$T/vols/data/Library/Caches/com.example" "$T/vols/data/Library/LaunchDaemons" \
-  "$T/vols/data/.fseventsd" "$T/vols/data/.Spotlight-V100" \
-  "$T/vols/sys/System/Library/User Template/Non_localized/Desktop" \
-  "$T/vols/sys/System/Library/CoreServices" \
-  "$T/vols/preboot/11111111-2222-3333-4444-555555555555/cryptex1/current" \
-  "$T/fake-xcode.app/Contents/Resources" "$T/fake-xcode.app/Contents/Developer" \
-  "$T/fake-apps/Xcode.app" \
-  "$T/fake-clt-src/CLTools_Executables.pkg/Payload/usr/bin"
+# A full run with OUT_DIR, on stand-ins for the macOS disk tools and three directories for the image's volumes. The
+# user's setup, the trust cache and the VM are stand-ins too: what is checked of them is that they are called, or not.
+mkdir -p "$T/pywrap" "$T/vols/data/private/var/keybags" "$T/vols/data/private/etc" "$T/vols/data/Library/LaunchDaemons" \
+  "$T/vols/sys/System/Library/User Template" "$T/vols/sys/System/Library/CoreServices" \
+  "$T/vols/preboot/11111111-2222-3333-4444-555555555555/cryptex1/current" "$T/fake-apps/Example.app" "$T/repo/tools/hosted"
 : > "$T/vols/data/private/var/keybags/old.kb"
-: > "$T/vols/data/private/var/folders/.hidden/dotfile"
-: > "$T/vols/data/private/var/folders/zz/tmpfile"
-: > "$T/vols/data/private/var/vm/sleepimage"
-: > "$T/vols/data/private/var/log/system.log"
-: > "$T/vols/data/Library/Caches/com.example/cache"
-: > "$T/vols/data/.fseventsd/0001"
-: > "$T/vols/data/.Spotlight-V100/store"
-: > "$T/vols/data/Library/LaunchDaemons/xnulinux.shell.plist"
 : > "$T/vols/preboot/11111111-2222-3333-4444-555555555555/cryptex1/current/os.dmg"
 : > "$T/vols/preboot/11111111-2222-3333-4444-555555555555/cryptex1/current/app.dmg"
-: > "$T/fake-clt.pkg"
-printf 'explicit-xcode\n' > "$T/fake-xcode.app/Contents/marker"
-printf 'stale-apps-xcode\n' > "$T/fake-apps/Xcode.app/marker"
-printf '#!/bin/sh\n' > "$T/fake-clt-src/CLTools_Executables.pkg/Payload/usr/bin/clang"
-cat > "$T/fake-clt-src/CLTools_Executables.pkg/PackageInfo" <<'EOF'
-<pkg-info install-location="/Library/Developer/CommandLineTools"/>
-EOF
+printf 'an app\n' > "$T/fake-apps/Example.app/marker"
 cat > "$T/vols/sys/System/Library/CoreServices/SystemVersion.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -127,21 +101,18 @@ cat > "$T/vols/sys/System/Library/CoreServices/SystemVersion.plist" <<'EOF'
   <key>ProductBuildVersion</key><string>26B123</string>
 </dict></plist>
 EOF
-python3 - "$T/fake-xcode.app" <<'EOF'
-import os, plistlib, sys
-app = sys.argv[1]
-with open(os.path.join(app, 'Contents/Resources/LicenseInfo.plist'), 'wb') as f:
-    plistlib.dump({'licenseID': 'EA2002', 'licenseType': 'GM'}, f)
-with open(os.path.join(app, 'Contents/Info.plist'), 'wb') as f:
-    plistlib.dump({'CFBundleShortVersionString': '27.0'}, f)
-EOF
 cat > "$T/pywrap/sitecustomize.py" <<'EOF'
 import os
 if os.geteuid() != 0:
     os.chown = lambda *a, **kw: None
 EOF
+cat > "$T/repo/tools/hosted/gui-user.py" <<'EOF'
+print('gui-user: the stand-in')
+EOF
 cat > "$T/repo/scripts/extract-trustcache.py" <<'EOF'
-import sys
+import os, sys
+if os.environ.get('TRUSTCACHE_FAILS'):
+    sys.exit('extract-trustcache: the stand-in was told to fail')
 open(sys.argv[1], 'wb').write(b'FAKE-TC')
 EOF
 cat > "$T/repo/scripts/vm.sh" <<'EOF'
@@ -165,39 +136,6 @@ stub ditto <<'EOF'
 [ -z "${DITTO_CX_FAILS:-}" ] || [ "${1##*/}" != cx ] || { echo 'ditto: the stand-in was told to fail on a cryptex' >&2; exit 1; }
 mkdir -p "$2"
 exec /bin/cp -Rp "$1/." "$2/"
-EOF
-stub pkgutil <<'EOF'
-[ "$1" = "--expand-full" ] || exit 1
-[ ! -e "$3" ] || { echo "pkgutil: destination exists: $3" >&2; exit 1; }
-mkdir -p "$3"
-exec /bin/cp -Rp "$T/fake-clt-src/." "$3/"
-EOF
-stub dd <<'EOF'
-for a in "$@"; do
-  case "$a" in of=*) : > "${a#of=}" ;; esac
-done
-echo "${DD_FAKE_ERR:-dd: error writing file: No space left on device}" >&2
-exit 1
-EOF
-stub fsck_apfs <<'EOF'
-exit 0
-EOF
-stub install <<'EOF'
-# what is installed is root's: said in the call (checked below), not done here, where nobody is root
-args=(); while [ $# -gt 0 ]; do case $1 in -o|-g) shift 2;; *) args+=("$1"); shift;; esac; done
-exec /usr/bin/install "${args[@]}"
-EOF
-stub codesign <<'EOF'
-exit 0
-EOF
-stub make <<'EOF'
-# tools/agent's programs for the hosted system: built where O= says, as make reads it: from the directory of -C, and
-# as the targets' directory, which a name with a space in it cannot be
-o=; for a in "$@"; do case $a in O=*) o=${a#O=};; esac; done
-case " $* " in *" -C tools/agent hosted "*) ;; *) exit 2;; esac
-case $o in *[[:space:]]*) echo "make: *** No rule to make target '${o%%[[:space:]]*}'.  Stop." >&2; exit 2;; esac
-[ -z "${MAKE_FAILS:-}" ] || { echo 'make: the stand-in was told to fail' >&2; exit 2; }
-cd tools/agent && printf 'built-agentd\n' > "$o/xnu-agentd" && printf 'built-helper\n' > "$o/xnu-mount-workspace"
 EOF
 stub sudo <<'EOF'
 if [ "${1:-}" = "-n" ]; then shift; fi
@@ -265,97 +203,49 @@ X
 esac
 EOF
 
+
 : > "$T/calls"
 OUT_STAGE="$T/stage-out"
-mkdir -p "$T/work-prebuilt"
-printf 'keep-w-conf\n' > "$T/work-prebuilt/mac.conf"
-printf 'keep-w-tc\n' > "$T/work-prebuilt/trustcache.bin"
-W="$T/work-prebuilt" SRC="$V/xnumac/disk.img" APPS="$T/fake-apps" PREBUILT=1 OUT_DIR="$OUT_STAGE" \
-  XCODE_APP="$T/fake-xcode.app" CLT_PKG="$T/fake-clt.pkg" ZERO_FREE=1 MERGE_OS_CRYPTEX=0 \
-  /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" > "$T/prebuilt.out" 2>&1
+mkdir -p "$T/work-out"
+printf 'keep-w-conf\n' > "$T/work-out/mac.conf"
+printf 'keep-w-tc\n' > "$T/work-out/trustcache.bin"
+W="$T/work-out" SRC="$V/xnumac/disk.img" APPS="$T/fake-apps" OUT_DIR="$OUT_STAGE" MERGE_OS_CRYPTEX=0 \
+  /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" > "$T/staged.out" 2>&1
 rc=$?
-check 'PREBUILT=1 OUT_DIR staging exits 0' [ "$rc" = 0 ]
+check 'OUT_DIR staging exits 0' [ "$rc" = 0 ]
 check 'scripts/vm.sh not called when OUT_DIR is set' not called '^vm\.sh '
 check 'staged mac.img, mac.conf, trustcache.bin exist and are non-empty (no leftover mount or .mk-macvm-disk.* dirs)' bash -c 'test -s "$1/mac.img" -a -s "$1/mac.conf" -a -s "$1/trustcache.bin" && [ "$(ls -A "$1" | sort | tr "\n" " ")" = "mac.conf mac.img trustcache.bin " ] && [ -z "$(ls -A "$(dirname "$1")" | grep "^\.mk-macvm-disk\.")" ]' _ "$OUT_STAGE"
-check 'OUT_DIR mode did not overwrite existing W/mac.conf or W/trustcache.bin' bash -c '[ "$(cat "$1/mac.conf")" = "keep-w-conf" ] && [ "$(cat "$1/trustcache.bin")" = "keep-w-tc" ]' _ "$T/work-prebuilt"
-check 'PREBUILT=1 removed xnulinux.shell.plist' test ! -e "$T/vols/data/Library/LaunchDaemons/xnulinux.shell.plist"
-check 'PREBUILT=1 omitted /private/etc/kcpassword' test ! -e "$T/vols/data/private/etc/kcpassword"
-check 'ZERO_FREE=1 cleaned caches/logs/dotfiles and removed zero-fill file' test ! -e "$T/vols/data/.fseventsd" -a ! -e "$T/vols/data/.Spotlight-V100" -a ! -e "$T/vols/data/private/var/folders/.hidden" -a ! -e "$T/vols/data/private/var/vm/sleepimage" -a ! -e "$T/vols/data/private/var/log/system.log" -a ! -e "$T/vols/data/Library/Caches/com.example" -a ! -e "$T/vols/data/.xnulinux-zero-free"
-check 'ZERO_FREE=1 ran dd zero-fill and fsck_apfs -n on container' bash -c 'grep -q "^dd if=/dev/zero of=.*\.xnulinux-zero-free " "$1" && grep -q "^fsck_apfs -n /dev/disk25s2$" "$1"' _ "$T/calls"
-check 'XCODE_APP installed over APPS/Xcode.app and /private/var/db/xcode_select_link wired' test -f "$T/vols/data/Applications/Xcode.app/Contents/marker" -a ! -e "$T/vols/data/Applications/Xcode.app/marker" -a "$(readlink "$T/vols/data/private/var/db/xcode_select_link")" = "/Applications/Xcode.app/Contents/Developer"
-check 'CLT_PKG payload installed under CommandLineTools' test -f "$T/vols/data/Library/Developer/CommandLineTools/usr/bin/clang"
-check 'PREBUILT plists (no ShadowHashData, disabled daemons, literal sRGB ByHost UUID, GM Xcode license) verified' python3 - "$T/vols/data" <<'EOF'
-import plistlib, sys
-D = sys.argv[1]
-u = plistlib.load(open(f'{D}/private/var/db/dslocal/nodes/Default/users/xnu.plist', 'rb'))
-assert 'ShadowHashData' not in u and u['passwd'] == ['*'], u
-dis = plistlib.load(open(f'{D}/private/var/db/com.apple.xpc.launchd/disabled.plist', 'rb'))
-for k in ('com.apple.WindowServer', 'com.apple.loginwindow', 'com.apple.softwareupdated', 'com.apple.metadata.mds', 'com.apple.watchdogd'):
-    assert dis.get(k) is True, (k, dis)
-xc = plistlib.load(open(f'{D}/Library/Preferences/com.apple.dt.Xcode.plist', 'rb'))
-assert xc['IDELastGMLicenseAgreedTo'] == 'EA2002' and xc['IDEXcodeVersionForAgreedToGMLicense'] == '27.0', xc
-assert 'IDELastPTRLicenseAgreedTo' not in xc and 'IDEXcodeVersionForAgreedToPTRLicense' not in xc, xc
-gp = plistlib.load(open(f'{D}/Users/xnu/Library/Preferences/ByHost/.GlobalPreferences.9C32E161-193A-5085-ADB1-9AB8299D1FC0.plist', 'rb'))
-dev = gp['com.apple.ColorSync.Devices']['Device.mntr.44726F69-6456-4D00-0000-000000000001']
-assert dev['CustomProfiles']['1'] == '/System/Library/ColorSync/Profiles/sRGB Profile.icc', gp
-EOF
-
-# PREBUILT=1: the host's commands and the boot's session are on the disk, root's alone to write
-mode() { python3 -c 'import os, stat, sys; print(oct(stat.S_IMODE(os.stat(sys.argv[1]).st_mode)))' "$1"; }
-DV=$T/vols/data
-check 'PREBUILT=1 built xnu-agentd and the workspace helper for the hosted system, and installed them' eval \
-  'called "^make -s -C tools/agent hosted O=" && [ "$(cat "$DV/usr/local/libexec/xnu-agentd")" = built-agentd ] &&
-   [ "$(cat "$DV/usr/local/libexec/xnu-mount-workspace")" = built-helper ] &&
-   [ "$(mode "$DV/usr/local/libexec/xnu-agentd")$(mode "$DV/usr/local/libexec/xnu-mount-workspace")" = 0o7550o755 ]'
-check '... with the session job, as the repository has it, and its launchd job' eval \
-  'cmp -s "$REPO/tools/hosted/xnulinux-session" "$DV/usr/local/libexec/xnulinux-session" && [ "$(mode "$DV/usr/local/libexec/xnulinux-session")" = 0o755 ] &&
-   cmp -s "$REPO/tools/hosted/launchd/org.xnulinux.session.plist" "$DV/Library/LaunchDaemons/org.xnulinux.session.plist"'
-check "... the agent's job for a login session where launchd looks, the one for a boot without a display where it does not" eval \
-  'cmp -s "$REPO/tools/hosted/launchd/org.xnulinux.agentd.gui.plist" "$DV/Library/LaunchAgents/org.xnulinux.agentd.gui.plist" &&
-   cmp -s "$REPO/tools/hosted/launchd/org.xnulinux.agentd.tui.plist" "$DV/usr/local/share/xnulinux/org.xnulinux.agentd.tui.plist" &&
-   [ -z "$(find "$DV/Library" -name "org.xnulinux.agentd.tui.plist")" ]'
-check "... the sudoers rule for the helper, readable by root alone" eval \
-  'cmp -s "$REPO/tools/agent/sudoers.d/xnulinux-workspace" "$DV/private/etc/sudoers.d/xnulinux-workspace" && [ "$(mode "$DV/private/etc/sudoers.d/xnulinux-workspace")" = 0o440 ]'
-check '... /workspace among the names made in the root at boot, once' [ "$(cat "$DV/private/etc/synthetic.conf")" = workspace ]
+check 'OUT_DIR mode did not overwrite existing W/mac.conf or W/trustcache.bin' bash -c '[ "$(cat "$1/mac.conf")" = "keep-w-conf" ] && [ "$(cat "$1/trustcache.bin")" = "keep-w-tc" ]' _ "$T/work-out"
 ST="$T/\.mk-macvm-disk\.[A-Za-z0-9_]*"	# the run's staging directory, as a pattern: its volumes and its work are in it
-check "... all of it root's, file by file: every install says so" eval \
-  '[ "$(grep -c "^install " "$T/calls")" = 6 ] && [ "$(grep -c "^install .*-o root -g wheel " "$T/calls")" = 6 ]'
-check "... and the directories that lead to the programs, each one itself" called \
-  "^install -d -m 755 -o root -g wheel $ST/data/usr/local $ST/data/usr/local/libexec $ST/data/usr/local/share $ST/data/usr/local/share/xnulinux\$"
-check '... with nothing given away below a directory that was there' not called '^chown -R [^ ]* .*/(usr/local|private/etc)'
-check '... the two programs signed where they are installed' called \
-  "^codesign -f -s - $ST/data/usr/local/libexec/xnu-agentd $ST/data/usr/local/libexec/xnu-mount-workspace\$"
-check '... before the trust cache is taken' eval \
-  '[ "$(grep -n -m1 "^codesign " "$T/calls" | cut -d: -f1)" -lt "$(grep -n -m1 "extract-trustcache.py" "$T/calls" | cut -d: -f1)" ]'
-built_in() { sed -n 's/^make .* O=//p' "$T/calls"; }	# the directory make was told to build in
-check '... built in a directory of its own, which is gone' eval \
-  '[[ $(built_in) =~ ^/tmp/mk-macvm-agent\.[A-Za-z0-9]{6}$ ]] && [ ! -e "$(built_in)" ]'
-check '... and every plist of it is one' python3 - "$DV" <<'EOF'
+check "the disk's configuration is the system volume's and Preboot's, with the macOS build" [ "$(tr '\n' ' ' < "$OUT_STAGE/mac.conf")" = \
+  'ROOT_UUID=AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE BOOT_UUID=11111111-2222-3333-4444-555555555555 MACOS=26B123 ' ]
+check "the user is set up on the Data volume from the system volume's template, with a password as before" called \
+  "^sudo -n python3 tools/hosted/gui-user.py $ST/data $ST/sys/System/Library/User Template\$"
+check 'the old keybag is gone, and the app of $APPS (taken beside the caller'"'"'s W, not the staging directory) is installed' eval \
+  '[ ! -e "$T/vols/data/private/var/keybags/old.kb" ] && [ "$(cat "$T/vols/data/Applications/Example.app/marker")" = "an app" ]'
+check 'the console shell job, the other jobs, the disabled daemons, the keyboard type and sysctl.conf are on the disk' python3 - "$T/vols/data" <<'EOF'
 import plistlib, sys
 D = sys.argv[1]
-for p, label in (('Library/LaunchDaemons/org.xnulinux.session.plist', 'org.xnulinux.session'),
-                 ('Library/LaunchAgents/org.xnulinux.agentd.gui.plist', 'org.xnulinux.agentd.gui'),
-                 ('usr/local/share/xnulinux/org.xnulinux.agentd.tui.plist', 'org.xnulinux.agentd.tui')):
-    assert plistlib.load(open(f'{D}/{p}', 'rb'))['Label'] == label, p
-gui = plistlib.load(open(f'{D}/Library/LaunchAgents/org.xnulinux.agentd.gui.plist', 'rb'))
-assert gui['LimitLoadToSessionType'] == 'Aqua' and gui['ProgramArguments'] == ['/usr/local/libexec/xnu-agentd', '--gui'], gui
+load = lambda p: plistlib.load(open(f'{D}/{p}', 'rb'))
+shell = load('Library/LaunchDaemons/xnulinux.shell.plist')
+assert shell['Label'] == 'xnulinux.shell' and shell['ProgramArguments'] == ['/bin/bash', '-i'] and shell['StandardInPath'] == '/dev/console', shell
+for p, label in (('Library/LaunchDaemons/xnulinux.awake.plist', 'xnulinux.awake'), ('Library/LaunchDaemons/xnulinux.preboot.plist', 'xnulinux.preboot'),
+                 ('Library/LaunchAgents/xnulinux.nosaver.plist', 'xnulinux.nosaver')):
+    assert load(p)['Label'] == label, p
+dis = load('private/var/db/com.apple.xpc.launchd/disabled.plist')
+assert dis.get('com.apple.watchdogd') is True and dis.get('com.apple.bluetoothd') is True, dis
+assert 'com.apple.WindowServer' not in dis and 'com.apple.loginwindow' not in dis, dis
+assert load('Library/Preferences/com.apple.keyboardtype.plist') == {'keyboardtype': {'22529-4617-0': 40}}
+assert open(f'{D}/private/etc/sysctl.conf').read() == 'kern.memorystatus_highwater_enabled=0\n'
 EOF
 
-# OUT_DIR as a relative path with a space in it (the script's directories are then such ones, from the repository):
-# the agent is built where make can build and the script then takes it from, which is none of them
-: > "$T/calls"; rm -f "$DV/usr/local/libexec/xnu-agentd"
-SRC="$V/xnumac/disk.img" PREBUILT=1 OUT_DIR='Release Images/out' MERGE_OS_CRYPTEX=0 /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" > "$T/relative.out" 2>&1
-rc=$?
-check 'PREBUILT=1 with a relative OUT_DIR that has a space in it exits 0, the disk staged there from the repository' eval \
-  '[ "$rc" = 0 ] && [ "$(ls -A "$T/repo/Release Images/out" | sort | tr "\n" " ")" = "mac.conf mac.img trustcache.bin " ]'
-check '... the agent built in a directory of its own again, installed from it, and the directory gone' eval \
-  '[[ $(built_in) =~ ^/tmp/mk-macvm-agent\.[A-Za-z0-9]{6}$ ]] && [ "$(cat "$DV/usr/local/libexec/xnu-agentd")" = built-agentd ] && [ ! -e "$(built_in)" ]'
-check '... and nothing but the disk left beside it' [ "$(ls -A "$T/repo/Release Images")" = out ]
-# ... and a build that fails ends the run, with its directory gone as well
+# OUT_DIR as a relative path with a space in it: the disk is staged there, from the repository
 : > "$T/calls"
-check 'PREBUILT=1 with a make that fails: the run fails' not env MAKE_FAILS=1 SRC="$V/xnumac/disk.img" PREBUILT=1 OUT_DIR="$T/stage-nomake" MERGE_OS_CRYPTEX=0 \
-  /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" > "$T/nomake.out" 2>&1
-check '... and leaves neither its build directory nor a disk' eval '[ -n "$(built_in)" ] && [ ! -e "$(built_in)" ] && [ ! -e "$T/stage-nomake" ] && [ -z "$(ls -A "$T" | grep "^\.mk-macvm-disk\.")" ]'
+SRC="$V/xnumac/disk.img" OUT_DIR='Release Images/out' MERGE_OS_CRYPTEX=0 /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" > "$T/relative.out" 2>&1
+rc=$?
+check 'a relative OUT_DIR that has a space in it exits 0, the disk staged there from the repository' eval \
+  '[ "$rc" = 0 ] && [ "$(ls -A "$T/repo/Release Images/out" | sort | tr "\n" " ")" = "mac.conf mac.img trustcache.bin " ]'
+check '... and nothing but the disk left beside it' [ "$(ls -A "$T/repo/Release Images")" = out ]
 
 # OUT_DIR=/ is an output directory that exists, not "no OUT_DIR": refused before any disk tool or the VM is reached
 : > "$T/calls"
@@ -363,17 +253,16 @@ check 'OUT_DIR=/ is refused' not env SRC="$HOME/fresh.img" OUT_DIR=/ /bin/bash "
 check 'OUT_DIR=/ is reported as existing' grep -q '^OUT_DIR=/: already exists$' "$T/root.out"
 check 'OUT_DIR=/ never calls hdiutil, diskutil or vm.sh' not called '^(hdiutil|diskutil|vm\.sh) '
 
-# ZERO_FREE=1 must propagate non-ENOSPC dd errors instead of swallowing them
-rm -rf "$T/work-dderr" "$T/stage-dderr"
+# A run that fails with its volumes mounted takes down what it had mounted then (the cryptex images were detached
+# already), last first, and its staging directory
 : > "$T/calls"
-check 'ZERO_FREE=1 propagates non-ENOSPC dd errors' not env DD_FAKE_ERR="dd: Permission denied" \
-  W="$T/work-dderr" SRC="$V/xnumac/disk.img" PREBUILT=1 OUT_DIR="$T/stage-dderr" ZERO_FREE=1 MERGE_OS_CRYPTEX=0 \
-  /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" > "$T/dderr.out" 2>&1
-# ... and the failed run takes down what it had mounted then (the cryptex images were detached already), last first
+check 'a failing trust cache step fails the run' not env TRUSTCACHE_FAILS=1 SRC="$V/xnumac/disk.img" OUT_DIR="$T/stage-tc" MERGE_OS_CRYPTEX=0 \
+  /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" > "$T/tc.out" 2>&1
 released() { grep -E '^(diskutil unmount force|hdiutil detach .* -force)' "$T/calls" | sed 's|/[^ ]*/\.mk-macvm-disk\.[^/]*/||' | paste -sd, -; }
 staged() { ls -A "$T" | grep '^\.mk-macvm-disk\.'; }	# the staging directory of a run with OUT_DIR=$T/...
 volumes='diskutil unmount force preboot,diskutil unmount force sys,diskutil unmount force data,hdiutil detach /dev/disk25 -force'
-check 'a run failing with volumes mounted force-unmounts exactly those and detaches its image' [ "$(released)" = "$volumes" ]
+check '... which force-unmounts exactly the volumes it had mounted and detaches its image' [ "$(released)" = "$volumes" ]
+check '... and leaves neither a disk nor its staging directory' eval '[ ! -e "$T/stage-tc" ] && not staged'
 
 # A run failing with a cryptex image attached detaches that first (an unmount would leave Preboot, which has the image's
 # file, busy), then removes its staging directory. With something that cannot be released, the directory is kept.
@@ -383,7 +272,6 @@ cx_fails() {	# cx_fails [the release that fails too, as a pattern of its command
     /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" > "$T/cx.out" 2>&1
 }
 check 'a failing cryptex copy fails the run' not cx_fails
-check '... which, not being PREBUILT=1, built no agent' not called '^make '
 check '... which force-detaches the cryptex image before it unmounts Preboot' [ "$(released)" = "hdiutil detach cx -force,$volumes" ]
 check '... and removes its staging directory' not staged
 for held in 'diskutil unmount force */preboot' 'hdiutil detach */cx -force' 'hdiutil detach /dev/disk25 -force'; do
@@ -393,14 +281,5 @@ for held in 'diskutil unmount force */preboot' 'hdiutil detach */cx -force' 'hdi
   rm -rf "$T"/.mk-macvm-disk.*
 done
 
-# CLT_PKG must reject install-location containing ..
-cat > "$T/fake-clt-src/CLTools_Executables.pkg/PackageInfo" <<'EOF'
-<pkg-info install-location="/Library/../../etc"/>
-EOF
-rm -rf "$T/work-cltbad" "$T/stage-cltbad"
-check 'CLT_PKG rejects install-location with ..' not env \
-  W="$T/work-cltbad" SRC="$V/xnumac/disk.img" PREBUILT=1 OUT_DIR="$T/stage-cltbad" CLT_PKG="$T/fake-clt.pkg" MERGE_OS_CRYPTEX=0 \
-  /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" > "$T/cltbad.out" 2>&1
-
-[ $FAILED = 0 ] || sed 's/^/    | /' "$T/out" "$T/link.out" "$T/prebuilt.out" "$T/relative.out" "$T/nomake.out" "$T/root.out" "$T/dderr.out" "$T/cx.out" "$T/calls"
+[ $FAILED = 0 ] || sed 's/^/    | /' "$T/out" "$T/link.out" "$T/staged.out" "$T/relative.out" "$T/root.out" "$T/tc.out" "$T/cx.out" "$T/calls"
 finish

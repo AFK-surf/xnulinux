@@ -8,18 +8,12 @@ on:
     paths:
       - .github/workflows/puredarwin-disk.yml
       - scripts/mk-puredarwin-disk.sh
-      - scripts/build-mount-nfs.sh
-      - tools/puredarwin/**
       - tests/puredarwin-disk/**
-      - tools/hosted/launchd/org.xnulinux.agentd.plist
   pull_request:
     paths:
       - .github/workflows/puredarwin-disk.yml
       - scripts/mk-puredarwin-disk.sh
-      - scripts/build-mount-nfs.sh
-      - tools/puredarwin/**
       - tests/puredarwin-disk/**
-      - tools/hosted/launchd/org.xnulinux.agentd.plist
 jobs:
   disk:
     strategy:
@@ -29,11 +23,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: HFS+ tools, cross-compiler, and the hfsplus module (Linux)
+      - name: HFS+ tools and the hfsplus module (Linux)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q hfsprogs gdisk uuid-runtime clang lld
+          sudo apt-get install -y -q hfsprogs gdisk uuid-runtime
           # the module comes with the kernel's own modules on newer kernels and in linux-modules-extra on older ones
           sudo modprobe hfsplus || { sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" && sudo modprobe hfsplus; }
           grep -w hfsplus /proc/filesystems

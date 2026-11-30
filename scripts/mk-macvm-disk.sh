@@ -14,32 +14,17 @@
 #  - launchd's disabled list for daemons of hardware the hosted system has not (watchdog, audio, ...) and Rosetta's
 # and the static trust cache of that macOS build, for xnu.ko trustcache=. Apple's files stay on this host and in the VM.
 # SRC: the installed disk (default ~/.tart/vms/xnumac/disk.img: a VM of another NAME needs SRC=~/.tart/vms/NAME/disk.img).
-# Optional offline prebuilt factory knobs (defaults preserve the local dev-VM flow):
-#  - OUT_DIR=<dir>              : stage mac.img, mac.conf and trustcache.bin locally (skip scripts/vm.sh)
-#  - PREBUILT=1                 : golden-disk mode (gui-user.py --no-password, no xnulinux.shell; disables WindowServer
-#                                 and loginwindow by default for zero-overhead headless boots, while pre-writing the ByHost
-#                                 sRGB profile for the hosted unique-chip-id so on-demand GUI sessions get sRGB immediately).
-#                                 The disk runs the host's commands and serves boots with and without a display:
-#                                 xnu-agentd, the workspace's helper with its sudoers rule and mount point (tools/agent),
-#                                 and the job that makes each boot's session (tools/hosted/xnulinux-session)
-#  - XCODE_APP=<path/Xcode.app> : copy Xcode.app into /Applications, link xcode-select, write license acceptance keys
-#  - CLT_PKG=<path/CLT.pkg>     : expand Command Line Tools package into /Library/Developer/CommandLineTools
-#  - ZERO_FREE=1                : purge caches/logs, zero free space on Data before unmount, verify with fsck_apfs -n
+# OUT_DIR=<dir>: the disk, its configuration and the trust cache (mac.img, mac.conf, trustcache.bin) are left in that
+# new directory on this host, and nothing is sent to the VM (scripts/vm.sh is not called).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 V="bash scripts/vm.sh"
 SRC=${SRC:-$HOME/.tart/vms/xnumac/disk.img}; W=${W:-$PWD/../macvm}; IMG=$W/mac.img
 APPS_DIR=${APPS:-$W/../apps}
-PREBUILT=${PREBUILT:-0}
 OUT_DIR=${OUT_DIR:-}
 # "/" keeps its slash: stripped to nothing it would read as "no OUT_DIR" and the run would send to the VM instead of
 # refusing an output directory that exists.
 [ "$OUT_DIR" = / ] || OUT_DIR=${OUT_DIR%/}
-XCODE_APP=${XCODE_APP:-}
-CLT_PKG=${CLT_PKG:-}
-ZERO_FREE=${ZERO_FREE:-0}
-CLT_TMP=""
-AGENT_TMP=""
 STAGE_DIR=""
 IMG_TMP=""
 DEV=""
@@ -60,8 +45,6 @@ if [ ! -f "$SRC" ] || [ ! -r "$SRC" ]; then echo "SRC=$SRC: not a readable file"
 # GPU is this host's own setting: an explicitly given path that does not hold a bundle is a mistake, not "build
 # without one" (that is what leaving GPU unset is for).
 if [ -n "${GPU-}" ] && [ ! -d "$GPU" ]; then echo "GPU=$GPU: no such bundle" >&2; exit 1; fi
-if [ -n "$XCODE_APP" ] && [ ! -d "$XCODE_APP" ]; then echo "XCODE_APP=$XCODE_APP: no such app bundle" >&2; exit 1; fi
-if [ -n "$CLT_PKG" ] && [ ! -f "$CLT_PKG" ]; then echo "CLT_PKG=$CLT_PKG: no such package" >&2; exit 1; fi
 if [ -n "$OUT_DIR" ] && [ -e "$OUT_DIR" ]; then echo "OUT_DIR=$OUT_DIR: already exists" >&2; exit 1; fi
 # Refuse to overwrite SRC with any artifact path in $W or $OUT_DIR.
 python3 - "$SRC" \
@@ -79,12 +62,8 @@ for dst in sys.argv[2:]:
 PY
 GPU=${GPU:-$PWD/gpu/xnu-cpu-metal/dist/XnuCpuMetal.bundle}
 # bluetoothd: no Bluetooth controller; it fails to boot the chip and exits, and launchd starts it again every few seconds
-DISABLE_BASE="com.apple.watchdogd com.apple.iomfb_bics_daemon com.apple.audiomxd com.apple.audio.coreaudiod com.apple.PerfPowerServices
- com.apple.PerfPowerServicesExtended com.apple.oahd com.apple.oahd-root-helper com.apple.bluetoothd"
-if [ "$PREBUILT" = 1 ]; then
-  DISABLE_BASE="$DISABLE_BASE com.apple.WindowServer com.apple.loginwindow com.apple.softwareupdated com.apple.metadata.mds"
-fi
-DISABLE="$DISABLE_BASE ${DISABLE:-}"
+DISABLE="com.apple.watchdogd com.apple.iomfb_bics_daemon com.apple.audiomxd com.apple.audio.coreaudiod com.apple.PerfPowerServices
+ com.apple.PerfPowerServicesExtended com.apple.oahd com.apple.oahd-root-helper com.apple.bluetoothd ${DISABLE:-}"
 # Runs only when the run has failed (a run that succeeds takes the trap off first), so the exit status is not 0 already.
 cleanup() {
   local i m held=0
@@ -101,12 +80,6 @@ cleanup() {
   fi
   if [ -n "${IMG_TMP:-}" ]; then
     rm -f "$IMG_TMP" || true
-  fi
-  if [ -n "${CLT_TMP:-}" ]; then
-    rm -rf "$CLT_TMP" || true
-  fi
-  if [ -n "${AGENT_TMP:-}" ]; then
-    rm -rf "$AGENT_TMP" || true
   fi
   if [ -n "${STAGE_DIR:-}" ]; then
     if [ $held = 0 ]; then
@@ -174,11 +147,7 @@ D=$W/data
 # applekeystored would wait on a bag it cannot open. Without one it makes a new bag on first boot, as after a restore.
 echo "keybags: $(sudo -n ls "$D/private/var/keybags" 2>/dev/null | tr '\n' ' ')"
 sudo -n rm -f "$D"/private/var/keybags/*
-if [ "$PREBUILT" = 1 ]; then
-  sudo -n python3 tools/hosted/gui-user.py --no-password "$D" "$W/sys/System/Library/User Template"
-else
-  sudo -n python3 tools/hosted/gui-user.py "$D" "$W/sys/System/Library/User Template"
-fi
+sudo -n python3 tools/hosted/gui-user.py "$D" "$W/sys/System/Library/User Template"
 sudo -n mkdir -p "$D/Library/GPUBundles" "$D/Library/LaunchDaemons" "$D/private/var/db/com.apple.xpc.launchd"
 # The disk is a clone of a configurable SRC, which may already carry a bundle: clear it either way, so the disk has
 # exactly the bundle this run was told about.
@@ -189,134 +158,24 @@ if [ -d "$GPU" ]; then
 else
   echo "no GPU bundle at $GPU: the hosted system runs without a Metal device"
 fi
-# PREBUILT=1: the host's commands and the boot's session. xnu-agentd and the workspace's helper are built here, for
-# this Mac's architecture, which is the hosted system's. Everything is root's and nobody else's to write: the helper is
-# what the user may run as root, and the session job runs as root at every boot. So are the directories that lead to
-# them (each one itself: what else is in them is not this script's). The two programs are signed where they are
-# installed (ad hoc, over the linker's own signature), before the trust cache is taken further down.
-if [ "$PREBUILT" = 1 ]; then
-  # (not in $W, which is the caller's: make reads O= from tools/agent, and as targets, which a name with a space in it
-  # is not)
-  AGENT_TMP=$(mktemp -d /tmp/mk-macvm-agent.XXXXXX)
-  make -s -C tools/agent hosted O="$AGENT_TMP"
-  L=$D/usr/local
-  sudo -n install -d -m 755 -o root -g wheel "$L" "$L/libexec" "$L/share" "$L/share/xnulinux"
-  sudo -n mkdir -p "$D/Library/LaunchAgents" "$D/private/etc/sudoers.d"
-  sudo -n install -m 755 -o root -g wheel "$AGENT_TMP/xnu-agentd" "$AGENT_TMP/xnu-mount-workspace" tools/hosted/xnulinux-session "$L/libexec/"
-  sudo -n codesign -f -s - "$L/libexec/xnu-agentd" "$L/libexec/xnu-mount-workspace"
-  sudo -n install -m 644 -o root -g wheel tools/hosted/launchd/org.xnulinux.session.plist "$D/Library/LaunchDaemons/"
-  sudo -n install -m 644 -o root -g wheel tools/hosted/launchd/org.xnulinux.agentd.gui.plist "$D/Library/LaunchAgents/"
-  # (not where launchd looks by itself: the session job loads it, in a boot without a display)
-  sudo -n install -m 644 -o root -g wheel tools/hosted/launchd/org.xnulinux.agentd.tui.plist "$L/share/xnulinux/"
-  sudo -n install -m 440 -o root -g wheel tools/agent/sudoers.d/xnulinux-workspace "$D/private/etc/sudoers.d/"
-  # /workspace, where the helper mounts: the system volume's root is read-only, and synthetic.conf's names are made
-  # in it at each boot
-  sudo -n grep -qx workspace "$D/private/etc/synthetic.conf" 2>/dev/null ||
-    echo workspace | sudo -n tee -a "$D/private/etc/synthetic.conf" >/dev/null
-  rm -rf "$AGENT_TMP"
-  AGENT_TMP=""
-  echo "agent: xnu-agentd, xnu-mount-workspace, the session job"
-fi
 # Third-party applications for the hosted system (e.g. Google Chrome, fetched from its vendor on this host; never in the
 # repo): every *.app in $APPS goes to /Applications on the Data volume.
 for a in "$APPS_DIR"/*.app; do
   [ -d "$a" ] || continue
-  app_name=$(basename "$a")
-  if [ -n "$XCODE_APP" ] && [ "$app_name" = "Xcode.app" ]; then continue; fi
-  sudo -n rm -rf "$D/Applications/$app_name"; sudo -n ditto "$a" "$D/Applications/$app_name"
-  sudo -n chown -R root:admin "$D/Applications/$app_name"; echo "app: $app_name"
+  sudo -n rm -rf "$D/Applications/$(basename "$a")"; sudo -n ditto "$a" "$D/Applications/$(basename "$a")"
+  sudo -n chown -R root:admin "$D/Applications/$(basename "$a")"; echo "app: $(basename "$a")"
 done
-# Optional offline Xcode.app injection (after $APPS so an explicit XCODE_APP is never overwritten):
-# copy bundle, wire /private/var/db/xcode_select_link (macOS 27 xcode-select path), record license acceptance keys.
-if [ -n "$XCODE_APP" ]; then
-  sudo -n rm -rf "$D/Applications/Xcode.app"
-  sudo -n ditto "$XCODE_APP" "$D/Applications/Xcode.app"
-  sudo -n chown -R root:wheel "$D/Applications/Xcode.app"
-  sudo -n mkdir -p "$D/private/var/db" "$D/Library/Preferences"
-  sudo -n ln -sfn /Applications/Xcode.app/Contents/Developer "$D/private/var/db/xcode_select_link"
-  sudo -n D="$D" XCODE_APP="$XCODE_APP" python3 - <<'PY'
+sudo -n D="$D" DISABLE="$DISABLE" python3 - <<'PY'
 import os, plistlib
-
-D, app = os.environ["D"], os.environ["XCODE_APP"]
-with open(os.path.join(app, "Contents", "Resources", "LicenseInfo.plist"), "rb") as f:
-    lic = plistlib.load(f)
-lic_id, lic_type = lic["licenseID"], lic.get("licenseType", "GM")
-with open(os.path.join(app, "Contents", "Info.plist"), "rb") as f:
-    ver = plistlib.load(f)["CFBundleShortVersionString"]
-p = os.path.join(D, "Library", "Preferences", "com.apple.dt.Xcode.plist")
-if os.path.exists(p):
-    with open(p, "rb") as f:
-        prefs = plistlib.load(f)
-else:
-    prefs = {}
-if lic_type == "GM":
-    prefs["IDELastGMLicenseAgreedTo"] = lic_id
-    prefs["IDEXcodeVersionForAgreedToGMLicense"] = ver
-else:
-    prefs["IDELastPTRLicenseAgreedTo"] = lic_id
-    prefs["IDEXcodeVersionForAgreedToPTRLicense"] = ver
-with open(p, "wb") as f:
-    plistlib.dump(prefs, f, fmt=plistlib.FMT_BINARY)
-os.chown(p, 0, 0)
-os.chmod(p, 0o644)
-print(f"xcode: {ver} ({lic_type} license {lic_id})")
-PY
-fi
-# Optional offline Command Line Tools package injection.
-if [ -n "$CLT_PKG" ]; then
-  CLT_TMP=$(mktemp -d "$W/clt.XXXXXX")
-  pkgutil --expand-full "$CLT_PKG" "$CLT_TMP/exp"
-  sudo -n D="$D" CLT_DIR="$CLT_TMP/exp" python3 - <<'PY'
-import os, subprocess, sys, xml.etree.ElementTree as ET
-
-D, clt_dir = os.environ["D"], os.environ["CLT_DIR"]
-d_real = os.path.realpath(D)
-payloads = []
-for root, dirs, _ in os.walk(clt_dir):
-    if "Payload" in dirs:
-        payloads.append(root)
-        dirs.remove("Payload")
-if not payloads:
-    sys.exit(f"{clt_dir}: no Payload directory found in CLT_PKG")
-for pkg_root in sorted(payloads):
-    loc = "/"
-    pi = os.path.join(pkg_root, "PackageInfo")
-    if os.path.isfile(pi):
-        loc = ET.parse(pi).getroot().attrib.get("install-location", "/")
-    parts = [part for part in loc.split("/") if part]
-    if any(part == ".." for part in parts):
-        sys.exit(f"{pi}: unsafe install-location {loc!r}")
-    target = os.path.realpath(os.path.join(d_real, *parts)) if parts else d_real
-    if target != d_real and not target.startswith(d_real + os.sep):
-        sys.exit(f"{pi}: install-location {loc!r} escapes target volume")
-    os.makedirs(target, exist_ok=True)
-    subprocess.run(["ditto", os.path.join(pkg_root, "Payload"), target], check=True)
-clt_dst = os.path.join(D, "Library", "Developer", "CommandLineTools")
-clang = os.path.join(clt_dst, "usr", "bin", "clang")
-if not os.path.exists(clang):
-    sys.exit(f"{clt_dir}: CLT_PKG did not install {clang}")
-subprocess.run(["chown", "-R", "root:wheel", clt_dst], check=True)
-print(f"clt: installed {len(payloads)} payload(s)")
-PY
-  rm -rf "$CLT_TMP"
-  CLT_TMP=""
-fi
-sudo -n D="$D" DISABLE="$DISABLE" PREBUILT="$PREBUILT" python3 - <<'PY'
-import hashlib, os, plistlib, struct, uuid
 D = os.environ["D"]
-prebuilt = os.environ.get("PREBUILT") == "1"
-shell_plist = D + "/Library/LaunchDaemons/xnulinux.shell.plist"
-if prebuilt:
-    if os.path.lexists(shell_plist):
-        os.unlink(shell_plist)
-else:
-    shell = {"Label": "xnulinux.shell", "ProgramArguments": ["/bin/bash", "-i"], "RunAtLoad": True,
-             "StandardInPath": "/dev/console", "StandardOutPath": "/dev/console", "StandardErrorPath": "/dev/console",
-             "EnvironmentVariables": {"HOME": "/var/root", "LOGNAME": "root", "USER": "root", "SHELL": "/bin/bash", "TERM": "dumb",
-                                      "PATH": "/bin:/usr/bin:/sbin:/usr/sbin", "PS1": "xnulinux# "}}
-    with open(shell_plist, "wb") as f:
-        plistlib.dump(shell, f)
-    os.chown(shell_plist, 0, 0); os.chmod(shell_plist, 0o644)
+shell = {"Label": "xnulinux.shell", "ProgramArguments": ["/bin/bash", "-i"], "RunAtLoad": True,
+         "StandardInPath": "/dev/console", "StandardOutPath": "/dev/console", "StandardErrorPath": "/dev/console",
+         "EnvironmentVariables": {"HOME": "/var/root", "LOGNAME": "root", "USER": "root", "SHELL": "/bin/bash", "TERM": "dumb",
+                                  "PATH": "/bin:/usr/bin:/sbin:/usr/sbin", "PS1": "xnulinux# "}}
+p = D + "/Library/LaunchDaemons/xnulinux.shell.plist"
+with open(p, "wb") as f:
+    plistlib.dump(shell, f)
+os.chown(p, 0, 0); os.chmod(p, 0o644)
 # No display or system sleep: a hosted display has no one to wake it, and its sleep locks the screen after ten idle
 # minutes (loginwindow's lock-screen request, reason 5), taking the session to the lock screen.
 awake = {"Label": "xnulinux.awake", "RunAtLoad": True,
@@ -361,33 +220,6 @@ os.makedirs(os.path.dirname(p), exist_ok=True)
 with open(p, "wb") as f:
     plistlib.dump({"keyboardtype": {"22529-4617-0": 40}}, f)
 os.chown(p, 0, 0); os.chmod(p, 0o644)
-# Offline ColorSync sRGB binding for the hosted display (tools/hosted/display-srgb.sh), keyed by the IOPlatformUUID
-# XNU's IOPlatformExpertDevice::generatePlatformUUID derives from xnu_main.c's fixed chip-id (0xfe00) and unique-chip-id.
-# PREBUILT=1 disables WindowServer/loginwindow by default for zero-overhead headless boots, while pre-writing this ByHost
-# sRGB binding so graphical sessions that enable WindowServer on demand get sRGB immediately.
-if prebuilt:
-    space = bytes.fromhex("A6DD4CCBB5E84AF5ACDDB6DC6A0542B8")
-    digest = bytearray(hashlib.sha1(space + struct.pack("<QI", 0x0000584e554c4e58, 0xfe00)).digest()[:16])
-    digest[6] = (digest[6] & 0x0F) | 0x50
-    digest[8] = (digest[8] & 0x3F) | 0x80
-    host_uuid = str(uuid.UUID(bytes=bytes(digest))).upper()
-    byhost = D + "/Users/xnu/Library/Preferences/ByHost"
-    os.makedirs(byhost, exist_ok=True)
-    os.chown(byhost, 501, 20); os.chmod(byhost, 0o700)
-    gp_path = f"{byhost}/.GlobalPreferences.{host_uuid}.plist"
-    if os.path.exists(gp_path):
-        with open(gp_path, "rb") as f:
-            gp = plistlib.load(f)
-    else:
-        gp = {}
-    devs = dict(gp.get("com.apple.ColorSync.Devices", {}))
-    devs["Device.mntr.44726F69-6456-4D00-0000-000000000001"] = {
-        "CustomProfiles": {"1": "/System/Library/ColorSync/Profiles/sRGB Profile.icc"}
-    }
-    gp["com.apple.ColorSync.Devices"] = devs
-    with open(gp_path, "wb") as f:
-        plistlib.dump(gp, f, fmt=plistlib.FMT_BINARY)
-    os.chown(gp_path, 501, 20); os.chmod(gp_path, 0o600)
 # Per-process memory limits (jetsam high-water marks) off: the CPU Metal device does a GPU's work in the process that asks
 # for it (WebKit's GPU process, WindowServer), over the limits set for a real GPU's clients. launchd applies sysctl.conf.
 p = D + "/private/etc/sysctl.conf"
@@ -395,8 +227,7 @@ os.makedirs(os.path.dirname(p), exist_ok=True)
 with open(p, "w") as f:
     f.write("kern.memorystatus_highwater_enabled=0\n")
 os.chown(p, 0, 0); os.chmod(p, 0o644)
-summary = "prebuilt (no console shell, sRGB ByHost)" if prebuilt else "console shell job"
-print("%s, no screen saver, %d daemons disabled, keyboard type, sysctl.conf" % (summary, len(disabled)))
+print("console shell job, no screen saver, %d daemons disabled, keyboard type, sysctl.conf" % len(disabled))
 PY
 # The boot cryptexes' contents where dyld finds them without a graft: on a Mac, dyld in launchd grafts the OS and App
 # cryptexes (Preboot/<group>/cryptex1/current/{os,app}.dmg) onto Preboot/Cryptexes/{OS,App} from the ignition blob
@@ -447,30 +278,9 @@ sudo -n python3 scripts/extract-trustcache.py "$W/trustcache.bin" "$W/preboot"
   grep -h -A1 ProductVersion "$W/sys/System/Library/CoreServices/SystemVersion.plist" | tr -d '\t\n' | sed 's/.*<string>\(.*\)<\/string>.*/MACOS=\1\n/'
 } > "$W/mac.conf"; cat "$W/mac.conf"
 grep -h -A1 ProductVersion "$W/sys/System/Library/CoreServices/SystemVersion.plist" | tr -d '\t\n'; echo
-if [ "$ZERO_FREE" = 1 ]; then
-  sudo -n rm -rf "$D/.fseventsd" "$D/.Spotlight-V100"
-  for d in "$D/private/var/folders" "$D/private/var/vm" "$D/private/var/log" "$D/Library/Caches"; do
-    [ -d "$d" ] && sudo -n find "$d" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
-  done
-  dd_err=$(mktemp)
-  dd_rc=0
-  sudo -n dd if=/dev/zero of="$D/.xnulinux-zero-free" bs=1048576 2>"$dd_err" || dd_rc=$?
-  if [ "$dd_rc" != 0 ] && ! grep -qi 'No space left on device' "$dd_err"; then
-    cat "$dd_err" >&2
-    rm -f "$dd_err"
-    sudo -n rm -f "$D/.xnulinux-zero-free" || true
-    exit "$dd_rc"
-  fi
-  rm -f "$dd_err"
-  sudo -n rm -f "$D/.xnulinux-zero-free"
-  sync
-fi
 diskutil unmount "$W/data" >/dev/null; unmounted "$W/data"
 diskutil unmount "$W/sys" >/dev/null; unmounted "$W/sys"
 diskutil unmount "$W/preboot" >/dev/null; unmounted "$W/preboot"
-if [ "$ZERO_FREE" = 1 ]; then
-  sudo -n fsck_apfs -n "${DEV}s2"
-fi
 hdiutil detach "$DEV" >/dev/null
 DEV=""
 if [ -n "$OUT_DIR" ]; then
