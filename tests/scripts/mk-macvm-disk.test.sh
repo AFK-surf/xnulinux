@@ -5,11 +5,14 @@
 # which ends the script there (on Linux its `cp -c` does, one line earlier). No image is touched; diskutil and sudo
 # are stand-ins that fail, should the script ever get to them.
 . "$(dirname "$0")/lib.sh"
-sandbox_repo
-V=$HOME/.tart/vms; mkdir -p "$V/xnumac" "$V/xnupoc"; : > "$V/xnumac/disk.img"; : > "$V/xnupoc/disk.img"; : > "$HOME/installed.img"
-# attached: disk21 an earlier run's clone, disk22 the installed disk (the default SRC), disk23 another VM's disk, which
-# is called disk.img as every tart VM's is, disk24 an image under another name
-python3 - "$T/macvm/mac.img" "$V/xnumac/disk.img" "$V/xnupoc/disk.img" "$HOME/installed.img" > "$T/info.plist" <<'EOF'
+sandbox_repo tools/hosted/gui-user.py
+check 'mk-macvm-disk.sh syntax ok' bash -n "$REPO/scripts/mk-macvm-disk.sh"
+check 'mk-puredarwin-disk.sh syntax ok' bash -n "$REPO/scripts/mk-puredarwin-disk.sh"
+
+V=$HOME/.tart/vms; mkdir -p "$V/xnumac" "$V/xnupoc" "$T/other"; printf 'fake-disk\n' > "$V/xnumac/disk.img"; : > "$V/xnupoc/disk.img"; : > "$HOME/installed.img"; : > "$T/other/mac.img"
+# attached: disk21 an earlier run's clone ($T/macvm/mac.img), disk22 the installed disk (default SRC),
+# disk23 another VM's disk.img, disk24 an image under another name, disk25 another directory's mac.img (must NOT be detached)
+python3 - "$T/macvm/mac.img" "$V/xnumac/disk.img" "$V/xnupoc/disk.img" "$HOME/installed.img" "$T/other/mac.img" > "$T/info.plist" <<'EOF'
 import plistlib, sys
 image = lambda path, n: {'image-path': path, 'system-entities': [
     {'dev-entry': f'/dev/disk{n}', 'content-hint': 'GUID_partition_scheme'}, {'dev-entry': f'/dev/disk{n}s2', 'content-hint': 'Apple_APFS'}]}
@@ -25,8 +28,205 @@ done
 detached() { grep '^hdiutil detach ' "$T/calls" | sed 's|.*/dev/||; s| .*||' | sort | tr '\n' ' '; }
 
 /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" > "$T/out" 2>&1
-check "detached first: the clone an earlier run left (mac.img) and the installed disk, not another VM's disk.img" [ "$(detached)" = 'disk21 disk22 ' ]
+check "detached first: only this run's mac.img and SRC (not another VM's disk.img or /other/mac.img)" [ "$(detached)" = 'disk21 disk22 ' ]
 : > "$T/calls"; SRC=$HOME/installed.img /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" >> "$T/out" 2>&1
-check 'with SRC=<an image of another name>: the clone and that image, and no disk.img' [ "$(detached)" = 'disk21 disk24 ' ]
-[ $FAILED = 0 ] || sed 's/^/    | /' "$T/out" "$T/calls"
+check 'with SRC=<an image of another name>: only this run mac.img and that image, not /other/mac.img' [ "$(detached)" = 'disk21 disk24 ' ]
+
+# Fast fail on invalid optional toolchain paths and SRC overlap (including mac.conf / trustcache.bin)
+check 'missing XCODE_APP fails fast' not env XCODE_APP="$T/no-such-xcode.app" /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" >> "$T/out" 2>&1
+check 'missing CLT_PKG fails fast' not env CLT_PKG="$T/no-such-clt.pkg" /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" >> "$T/out" 2>&1
+mkdir -p "$T/overlap"
+: > "$T/overlap/mac.img"; : > "$T/overlap/mac.conf"; : > "$T/overlap/trustcache.bin"
+check 'SRC overlapping W/mac.img fails fast' not env SRC="$T/overlap/mac.img" W="$T/overlap" /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" >> "$T/out" 2>&1
+check 'SRC overlapping W/mac.conf fails fast' not env SRC="$T/overlap/mac.conf" W="$T/overlap" /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" >> "$T/out" 2>&1
+check 'SRC overlapping OUT_DIR/trustcache.bin fails fast' not env SRC="$T/overlap/trustcache.bin" OUT_DIR="$T/overlap" /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" >> "$T/out" 2>&1
+
+# Full offline prebuilt staging run (PREBUILT=1, OUT_DIR, XCODE_APP, CLT_PKG, ZERO_FREE=1)
+# Build fake mounted APFS volumes, fake Xcode.app (plus a decoy $APPS/Xcode.app), fake CLT.pkg, and stubs for macOS disk tools.
+mkdir -p "$T/pywrap" "$T/vols/data/private/var/db/dslocal/nodes/Default/users" \
+  "$T/vols/data/private/var/db/dslocal/nodes/Default/groups" \
+  "$T/vols/data/private/var/keybags" "$T/vols/data/private/etc" \
+  "$T/vols/data/private/var/folders/.hidden" "$T/vols/data/private/var/folders/zz" \
+  "$T/vols/data/private/var/vm" "$T/vols/data/private/var/log" \
+  "$T/vols/data/Library/Caches/com.example" "$T/vols/data/Library/LaunchDaemons" \
+  "$T/vols/data/.fseventsd" "$T/vols/data/.Spotlight-V100" \
+  "$T/vols/sys/System/Library/User Template/Non_localized/Desktop" \
+  "$T/vols/sys/System/Library/CoreServices" \
+  "$T/vols/preboot/11111111-2222-3333-4444-555555555555/cryptex1/current" \
+  "$T/fake-xcode.app/Contents/Resources" "$T/fake-xcode.app/Contents/Developer" \
+  "$T/fake-apps/Xcode.app" \
+  "$T/fake-clt-src/CLTools_Executables.pkg/Payload/usr/bin"
+: > "$T/vols/data/private/var/keybags/old.kb"
+: > "$T/vols/data/private/var/folders/.hidden/dotfile"
+: > "$T/vols/data/private/var/folders/zz/tmpfile"
+: > "$T/vols/data/private/var/vm/sleepimage"
+: > "$T/vols/data/private/var/log/system.log"
+: > "$T/vols/data/Library/Caches/com.example/cache"
+: > "$T/vols/data/.fseventsd/0001"
+: > "$T/vols/data/.Spotlight-V100/store"
+: > "$T/vols/data/Library/LaunchDaemons/xnulinux.shell.plist"
+: > "$T/vols/preboot/11111111-2222-3333-4444-555555555555/cryptex1/current/os.dmg"
+: > "$T/vols/preboot/11111111-2222-3333-4444-555555555555/cryptex1/current/app.dmg"
+: > "$T/fake-clt.pkg"
+printf 'explicit-xcode\n' > "$T/fake-xcode.app/Contents/marker"
+printf 'stale-apps-xcode\n' > "$T/fake-apps/Xcode.app/marker"
+printf '#!/bin/sh\n' > "$T/fake-clt-src/CLTools_Executables.pkg/Payload/usr/bin/clang"
+cat > "$T/fake-clt-src/CLTools_Executables.pkg/PackageInfo" <<'EOF'
+<pkg-info install-location="/Library/Developer/CommandLineTools"/>
+EOF
+cat > "$T/vols/sys/System/Library/CoreServices/SystemVersion.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>ProductVersion</key><string>27.2</string>
+  <key>ProductBuildVersion</key><string>26B123</string>
+</dict></plist>
+EOF
+python3 - "$T/fake-xcode.app" <<'EOF'
+import os, plistlib, sys
+app = sys.argv[1]
+with open(os.path.join(app, 'Contents/Resources/LicenseInfo.plist'), 'wb') as f:
+    plistlib.dump({'licenseID': 'EA2002', 'licenseType': 'GM'}, f)
+with open(os.path.join(app, 'Contents/Info.plist'), 'wb') as f:
+    plistlib.dump({'CFBundleShortVersionString': '27.0'}, f)
+EOF
+cat > "$T/pywrap/sitecustomize.py" <<'EOF'
+import os
+if os.geteuid() != 0:
+    os.chown = lambda *a, **kw: None
+EOF
+cat > "$T/repo/scripts/extract-trustcache.py" <<'EOF'
+import sys
+open(sys.argv[1], 'wb').write(b'FAKE-TC')
+EOF
+cat > "$T/repo/scripts/vm.sh" <<'EOF'
+#!/bin/bash
+echo "vm.sh $*" >> "$T/calls"
+exit 99
+EOF
+chmod +x "$T/repo/scripts/vm.sh"
+
+stub sleep <<'EOF'
+exit 0
+EOF
+stub chown <<'EOF'
+exit 0
+EOF
+stub cp <<'EOF'
+if [ "${1:-}" = "-c" ]; then shift; fi
+exec /bin/cp "$@"
+EOF
+stub ditto <<'EOF'
+mkdir -p "$2"
+exec /bin/cp -Rp "$1/." "$2/"
+EOF
+stub pkgutil <<'EOF'
+[ "$1" = "--expand-full" ] || exit 1
+[ ! -e "$3" ] || { echo "pkgutil: destination exists: $3" >&2; exit 1; }
+mkdir -p "$3"
+exec /bin/cp -Rp "$T/fake-clt-src/." "$3/"
+EOF
+stub dd <<'EOF'
+for a in "$@"; do
+  case "$a" in of=*) : > "${a#of=}" ;; esac
+done
+echo "${DD_FAKE_ERR:-dd: error writing file: No space left on device}" >&2
+exit 1
+EOF
+stub fsck_apfs <<'EOF'
+exit 0
+EOF
+stub sudo <<'EOF'
+if [ "${1:-}" = "-n" ]; then shift; fi
+env_vars=()
+while [[ "${1:-}" == *=* ]]; do env_vars+=("$1"); shift; done
+PYTHONPATH="$T/pywrap${PYTHONPATH:+:$PYTHONPATH}" env "${env_vars[@]}" "$@"
+EOF
+stub hdiutil <<'EOF'
+case $1 in
+  info) printf '<?xml version="1.0"?><plist version="1.0"><dict><key>images</key><array/></dict></plist>\n' ;;
+  attach)
+    if [[ "$*" == *"-mountpoint"* ]]; then
+      mp=""; while [ $# -gt 0 ]; do [ "$1" = "-mountpoint" ] && { mp="$2"; break; }; shift; done
+      mkdir -p "$mp"
+    else
+      echo "/dev/disk25          GUID_partition_scheme"
+    fi ;;
+  detach) exit 0 ;;
+esac
+EOF
+stub diskutil <<'EOF'
+case $1 in
+  list)
+    printf '   1: APFS Volume Macintosh HD disk25s1\n   2: APFS Volume Data disk25s2\n   3: APFS Volume Preboot disk25s3\n' ;;
+  info)
+    case $2 in
+      disk25s1) printf '   APFS Physical Store: disk25s2\n   Volume Name: Macintosh HD\n   Volume UUID: AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE\n' ;;
+      disk25s2) printf '   APFS Physical Store: disk25s2\n   Volume Name: Data\n' ;;
+      disk25s3) printf '   APFS Physical Store: disk25s2\n   Volume Name: Preboot\n' ;;
+    esac ;;
+  mount)
+    mp=""; dev=""; while [ $# -gt 0 ]; do
+      case $1 in -mountPoint) mp="$2"; shift 2;; readOnly) shift;; *) dev="$1"; shift;; esac
+    done
+    case "$dev" in
+      disk25s1) rmdir "$mp" 2>/dev/null || true; ln -s "$T/vols/sys" "$mp" ;;
+      disk25s2) rmdir "$mp" 2>/dev/null || true; ln -s "$T/vols/data" "$mp" ;;
+      disk25s3) rmdir "$mp" 2>/dev/null || true; ln -s "$T/vols/preboot" "$mp" ;;
+    esac ;;
+  unmount|enableOwnership) exit 0 ;;
+esac
+EOF
+
+: > "$T/calls"
+OUT_STAGE="$T/stage-out"
+mkdir -p "$T/work-prebuilt"
+printf 'keep-w-conf\n' > "$T/work-prebuilt/mac.conf"
+printf 'keep-w-tc\n' > "$T/work-prebuilt/trustcache.bin"
+W="$T/work-prebuilt" SRC="$V/xnumac/disk.img" APPS="$T/fake-apps" PREBUILT=1 OUT_DIR="$OUT_STAGE" \
+  XCODE_APP="$T/fake-xcode.app" CLT_PKG="$T/fake-clt.pkg" ZERO_FREE=1 MERGE_OS_CRYPTEX=0 \
+  /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" > "$T/prebuilt.out" 2>&1
+rc=$?
+check 'PREBUILT=1 OUT_DIR staging exits 0' [ "$rc" = 0 ]
+check 'scripts/vm.sh not called when OUT_DIR is set' not called '^vm\.sh '
+check 'staged mac.img, mac.conf, trustcache.bin exist and are non-empty (no leftover .stage.*)' bash -c 'test -s "$1/mac.img" -a -s "$1/mac.conf" -a -s "$1/trustcache.bin" && [ -z "$(ls -A "$1" | grep "^\.stage\.")" ]' _ "$OUT_STAGE"
+check 'OUT_DIR mode did not overwrite existing W/mac.conf or W/trustcache.bin' bash -c '[ "$(cat "$1/mac.conf")" = "keep-w-conf" ] && [ "$(cat "$1/trustcache.bin")" = "keep-w-tc" ]' _ "$T/work-prebuilt"
+check 'PREBUILT=1 removed xnulinux.shell.plist' test ! -e "$T/vols/data/Library/LaunchDaemons/xnulinux.shell.plist"
+check 'PREBUILT=1 omitted /private/etc/kcpassword' test ! -e "$T/vols/data/private/etc/kcpassword"
+check 'ZERO_FREE=1 cleaned caches/logs/dotfiles and removed zero-fill file' test ! -e "$T/vols/data/.fseventsd" -a ! -e "$T/vols/data/.Spotlight-V100" -a ! -e "$T/vols/data/private/var/folders/.hidden" -a ! -e "$T/vols/data/private/var/vm/sleepimage" -a ! -e "$T/vols/data/private/var/log/system.log" -a ! -e "$T/vols/data/Library/Caches/com.example" -a ! -e "$T/vols/data/.xnulinux-zero-free"
+check 'ZERO_FREE=1 ran dd zero-fill and fsck_apfs -n on container' bash -c 'grep -q "^dd if=/dev/zero of=.*\.xnulinux-zero-free " "$1" && grep -q "^fsck_apfs -n /dev/disk25s2$" "$1"' _ "$T/calls"
+check 'XCODE_APP installed over APPS/Xcode.app and /private/var/db/xcode_select_link wired' test -f "$T/vols/data/Applications/Xcode.app/Contents/marker" -a ! -e "$T/vols/data/Applications/Xcode.app/marker" -a "$(readlink "$T/vols/data/private/var/db/xcode_select_link")" = "/Applications/Xcode.app/Contents/Developer"
+check 'CLT_PKG payload installed under CommandLineTools' test -f "$T/vols/data/Library/Developer/CommandLineTools/usr/bin/clang"
+check 'PREBUILT plists (no ShadowHashData, disabled daemons, literal sRGB ByHost UUID, GM Xcode license) verified' python3 - "$T/vols/data" <<'EOF'
+import plistlib, sys
+D = sys.argv[1]
+u = plistlib.load(open(f'{D}/private/var/db/dslocal/nodes/Default/users/xnu.plist', 'rb'))
+assert 'ShadowHashData' not in u and u['passwd'] == ['*'], u
+dis = plistlib.load(open(f'{D}/private/var/db/com.apple.xpc.launchd/disabled.plist', 'rb'))
+for k in ('com.apple.WindowServer', 'com.apple.loginwindow', 'com.apple.softwareupdated', 'com.apple.metadata.mds', 'com.apple.watchdogd'):
+    assert dis.get(k) is True, (k, dis)
+xc = plistlib.load(open(f'{D}/Library/Preferences/com.apple.dt.Xcode.plist', 'rb'))
+assert xc['IDELastGMLicenseAgreedTo'] == 'EA2002' and xc['IDEXcodeVersionForAgreedToGMLicense'] == '27.0', xc
+assert 'IDELastPTRLicenseAgreedTo' not in xc and 'IDEXcodeVersionForAgreedToPTRLicense' not in xc, xc
+gp = plistlib.load(open(f'{D}/Users/xnu/Library/Preferences/ByHost/.GlobalPreferences.9C32E161-193A-5085-ADB1-9AB8299D1FC0.plist', 'rb'))
+dev = gp['com.apple.ColorSync.Devices']['Device.mntr.44726F69-6456-4D00-0000-000000000001']
+assert dev['CustomProfiles']['1'] == '/System/Library/ColorSync/Profiles/sRGB Profile.icc', gp
+EOF
+
+# ZERO_FREE=1 must propagate non-ENOSPC dd errors instead of swallowing them
+rm -rf "$T/work-dderr" "$T/stage-dderr"
+check 'ZERO_FREE=1 propagates non-ENOSPC dd errors' not env DD_FAKE_ERR="dd: Permission denied" \
+  W="$T/work-dderr" SRC="$V/xnumac/disk.img" PREBUILT=1 OUT_DIR="$T/stage-dderr" ZERO_FREE=1 MERGE_OS_CRYPTEX=0 \
+  /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" > "$T/dderr.out" 2>&1
+
+# CLT_PKG must reject install-location containing ..
+cat > "$T/fake-clt-src/CLTools_Executables.pkg/PackageInfo" <<'EOF'
+<pkg-info install-location="/Library/../../etc"/>
+EOF
+rm -rf "$T/work-cltbad" "$T/stage-cltbad"
+check 'CLT_PKG rejects install-location with ..' not env \
+  W="$T/work-cltbad" SRC="$V/xnumac/disk.img" PREBUILT=1 OUT_DIR="$T/stage-cltbad" CLT_PKG="$T/fake-clt.pkg" MERGE_OS_CRYPTEX=0 \
+  /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" > "$T/cltbad.out" 2>&1
+
+[ $FAILED = 0 ] || sed 's/^/    | /' "$T/out" "$T/prebuilt.out" "$T/calls"
 finish

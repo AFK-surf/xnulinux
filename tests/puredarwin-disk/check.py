@@ -22,6 +22,7 @@ import struct
 import sys
 import tarfile
 import uuid
+import zlib
 
 HFS_PLUS = uuid.UUID('48465300-0000-11AA-AA11-00306543ECAC')
 OWN = {'.journal', '.journal_info_block'}		# the journal's two files (Linux shows them, a Mac hides them)
@@ -69,25 +70,49 @@ def make_root(out):
     print(f'{out}: {len(members)} members')
 
 
-def partition(img, conf):
-    """The one Apple HFS+ partition of the GUID partition table: its first byte. Its GUID must be CONF's."""
-    with open(img, 'rb') as f:
-        f.seek(512)
-        head = f.read(92)
-        if head[:8] != b'EFI PART':
-            sys.exit(f'{img}: no GUID partition table')
-        lba, count, size = struct.unpack('<QII', head[72:88])
-        f.seek(lba * 512)
-        entries = [f.read(size) for _ in range(count)]
+def _check_gpt(f, img, hdr_lba):
+    f.seek(hdr_lba * 512)
+    hdr = bytearray(f.read(512))
+    if len(hdr) < 92 or hdr[:8] != b'EFI PART':
+        sys.exit(f'{img}: no GUID partition table at LBA {hdr_lba}')
+    hsize, hdr_crc = struct.unpack_from('<II', hdr, 12)
+    if hsize < 92 or hsize > 512:
+        sys.exit(f'{img}: invalid GPT header size {hsize} at LBA {hdr_lba}')
+    my_lba, alt_lba = struct.unpack_from('<QQ', hdr, 24)
+    if my_lba != hdr_lba:
+        sys.exit(f'{img}: GPT header at LBA {hdr_lba} claims my_lba={my_lba}')
+    check_hdr = bytearray(hdr[:hsize])
+    check_hdr[16:20] = b'\0\0\0\0'
+    if (zlib.crc32(check_hdr) & 0xffffffff) != hdr_crc:
+        sys.exit(f'{img}: GPT header CRC32 mismatch at LBA {hdr_lba}')
+    lba, count, size, part_crc = struct.unpack_from('<QIII', hdr, 72)
+    f.seek(lba * 512)
+    table = f.read(count * size)
+    if (zlib.crc32(table) & 0xffffffff) != part_crc:
+        sys.exit(f'{img}: GPT partition table CRC32 mismatch at LBA {hdr_lba}')
+    entries = [table[i * size:(i + 1) * size] for i in range(count)]
     hfs = [e for e in entries if uuid.UUID(bytes_le=e[:16]) == HFS_PLUS]
     if len(hfs) != 1:
-        sys.exit(f'{img}: {len(hfs)} Apple HFS+ partitions, expected 1')
+        sys.exit(f'{img}: {len(hfs)} Apple HFS+ partitions at LBA {hdr_lba}, expected 1')
     guid = str(uuid.UUID(bytes_le=hfs[0][16:32])).upper()
+    first_lba = struct.unpack('<Q', hfs[0][32:40])[0]
+    return guid, first_lba, alt_lba
+
+
+def partition(img, conf):
+    """The one Apple HFS+ partition of the primary and backup GUID partition tables: its first byte."""
+    with open(img, 'rb') as f:
+        guid, first_lba, alt_lba = _check_gpt(f, img, 1)
+        if alt_lba <= 1:
+            sys.exit(f'{img}: invalid backup GPT LBA {alt_lba}')
+        b_guid, b_first_lba, b_alt_lba = _check_gpt(f, img, alt_lba)
+    if b_alt_lba != 1 or b_guid != guid or b_first_lba != first_lba:
+        sys.exit(f'{img}: backup GPT disagrees with primary ({b_guid}@{b_first_lba} vs {guid}@{first_lba})')
     want = dict(line.split('=', 1) for line in open(conf).read().split())
     if set(want) != {'ROOT_UUID', 'BOOT_UUID'} or want['ROOT_UUID'] != guid or want['BOOT_UUID'] != guid:
         sys.exit(f"the partition's GUID is {guid}, the script printed {want}")
-    print(f'partition: Apple HFS+, GUID {guid} = ROOT_UUID = BOOT_UUID')
-    return struct.unpack('<Q', hfs[0][32:40])[0] * 512
+    print(f'partition: Apple HFS+, primary+backup GPT CRC ok, GUID {guid} = ROOT_UUID = BOOT_UUID')
+    return first_lba * 512
 
 
 def volume(img, start):
