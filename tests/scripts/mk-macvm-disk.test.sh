@@ -1,9 +1,10 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
-# scripts/mk-macvm-disk.sh, its first step only: which attached disk images it force-detaches before it makes its clone.
-# hdiutil is a stand-in: `info -plist` lists four attached images, `detach` is only written down, and `attach` fails,
+# scripts/mk-macvm-disk.sh, its first step first: which attached disk images it detaches before it makes its clone, and
+# that a run stopped there unmounts nothing (it has mounted nothing: what is mounted in $W then is another run's).
+# hdiutil is a stand-in: `info -plist` lists five attached images, `detach` is only written down, and `attach` fails,
 # which ends the script there (on Linux its `cp -c` does, one line earlier). No image is touched; diskutil and sudo
-# are stand-ins that fail, should the script ever get to them.
+# are stand-ins that fail, should the script ever get to them. The full run further down has stand-ins of its own.
 . "$(dirname "$0")/lib.sh"
 sandbox_repo tools/hosted/gui-user.py
 check 'mk-macvm-disk.sh syntax ok' bash -n "$REPO/scripts/mk-macvm-disk.sh"
@@ -19,7 +20,11 @@ image = lambda path, n: {'image-path': path, 'system-entities': [
 sys.stdout.buffer.write(plistlib.dumps({'images': [image(p, 21 + i) for i, p in enumerate(sys.argv[1:])]}))
 EOF
 stub hdiutil <<'EOF'
-case $1 in info) cat "$T/info.plist";; attach) exit 1;; esac
+case $1 in
+  info) [ -z "${INFO_FAILS:-}" ] || { echo 'hdiutil: info failed' >&2; exit 1; }; cat "$T/info.plist";;
+  detach) [ -z "${DETACH_FAILS:-}" ] || { echo 'hdiutil: detach failed - Resource busy' >&2; exit 1; };;
+  attach) exit 1;;
+esac
 EOF
 for c in diskutil sudo; do stub $c <<'EOF'
 exit 1
@@ -36,9 +41,31 @@ check 'missing SRC preserves existing W/mac.img' bash -c '[ "$(cat "$1")" = "exi
 : > "$T/calls"
 check 'attached SRC is refused' not /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" >> "$T/out" 2>&1
 check 'attached SRC never calls hdiutil detach' not called '^hdiutil detach '
+check 'attached SRC unmounts nothing' not called '^diskutil unmount'
+
+# 2a. ... also when SRC is another name (a hard link) of the attached image
+ln "$V/xnumac/disk.img" "$HOME/src-link.img"
+: > "$T/calls"
+check 'SRC attached under another hard link is refused' not env SRC="$HOME/src-link.img" /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" > "$T/link.out" 2>&1
+check 'hard-linked SRC is reported as attached' grep -q "^SRC=$HOME/src-link.img is currently attached" "$T/link.out"
+check 'hard-linked SRC never calls hdiutil detach' not called '^hdiutil detach '
+check 'hard-linked SRC unmounts nothing' not called '^diskutil unmount'
+
+printf 'fresh-src\n' > "$HOME/fresh.img"	# an SRC that is not attached
+# 2b. hdiutil info failing ends the run with nothing detached or unmounted
+: > "$T/calls"
+check 'failing hdiutil info fails the run' not env INFO_FAILS=1 SRC="$HOME/fresh.img" /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" >> "$T/out" 2>&1
+check 'failing hdiutil info never calls hdiutil detach' not called '^hdiutil detach '
+check 'failing hdiutil info unmounts nothing' not called '^diskutil unmount'
+
+# 2c. A busy old $W/mac.img (its detach fails) ends the run with W/mac.img as it was and nothing unmounted
+: > "$T/calls"
+check 'busy old W/mac.img fails the run' not env DETACH_FAILS=1 SRC="$HOME/fresh.img" /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" >> "$T/out" 2>&1
+check 'busy old W/mac.img is detached once, without -force, and not attached again' [ "$(grep -c '^hdiutil ' "$T/calls") $(grep '^hdiutil detach' "$T/calls")" = '2 hdiutil detach /dev/disk21' ]
+check 'busy old W/mac.img is preserved' bash -c '[ "$(cat "$1")" = "existing-work-img" ]' _ "$T/macvm/mac.img"
+check 'busy old W/mac.img unmounts nothing' not called '^diskutil unmount'
 
 # 3. Unattached SRC + attached old $W/mac.img + attached /other/mac.img: detach only $W/mac.img (without -force)
-printf 'fresh-src\n' > "$HOME/fresh.img"
 : > "$T/calls"
 SRC="$HOME/fresh.img" /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" >> "$T/out" 2>&1
 check 'detaches only this run W/mac.img (not /other/mac.img or other VMs)' [ "$(detached)" = 'disk21 ' ]
@@ -234,11 +261,20 @@ dev = gp['com.apple.ColorSync.Devices']['Device.mntr.44726F69-6456-4D00-0000-000
 assert dev['CustomProfiles']['1'] == '/System/Library/ColorSync/Profiles/sRGB Profile.icc', gp
 EOF
 
+# OUT_DIR=/ is an output directory that exists, not "no OUT_DIR": refused before any disk tool or the VM is reached
+: > "$T/calls"
+check 'OUT_DIR=/ is refused' not env SRC="$HOME/fresh.img" OUT_DIR=/ /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" > "$T/root.out" 2>&1
+check 'OUT_DIR=/ is reported as existing' grep -q '^OUT_DIR=/: already exists$' "$T/root.out"
+check 'OUT_DIR=/ never calls hdiutil, diskutil or vm.sh' not called '^(hdiutil|diskutil|vm\.sh) '
+
 # ZERO_FREE=1 must propagate non-ENOSPC dd errors instead of swallowing them
 rm -rf "$T/work-dderr" "$T/stage-dderr"
+: > "$T/calls"
 check 'ZERO_FREE=1 propagates non-ENOSPC dd errors' not env DD_FAKE_ERR="dd: Permission denied" \
   W="$T/work-dderr" SRC="$V/xnumac/disk.img" PREBUILT=1 OUT_DIR="$T/stage-dderr" ZERO_FREE=1 MERGE_OS_CRYPTEX=0 \
   /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" > "$T/dderr.out" 2>&1
+# ... and the failed run takes down what it had mounted then (the cryptex images were detached already), last first
+check 'a run failing with volumes mounted force-unmounts exactly those and detaches its image' [ "$(grep -E '^(diskutil unmount force|hdiutil detach .* -force)' "$T/calls" | sed 's|.*/\.mk-macvm-disk\.[^/]*/||' | tr '\n' ' ')" = 'preboot sys data hdiutil detach /dev/disk25 -force ' ]
 
 # CLT_PKG must reject install-location containing ..
 cat > "$T/fake-clt-src/CLTools_Executables.pkg/PackageInfo" <<'EOF'
@@ -249,5 +285,5 @@ check 'CLT_PKG rejects install-location with ..' not env \
   W="$T/work-cltbad" SRC="$V/xnumac/disk.img" PREBUILT=1 OUT_DIR="$T/stage-cltbad" CLT_PKG="$T/fake-clt.pkg" MERGE_OS_CRYPTEX=0 \
   /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" > "$T/cltbad.out" 2>&1
 
-[ $FAILED = 0 ] || sed 's/^/    | /' "$T/out" "$T/prebuilt.out" "$T/calls"
+[ $FAILED = 0 ] || sed 's/^/    | /' "$T/out" "$T/link.out" "$T/prebuilt.out" "$T/root.out" "$T/dderr.out" "$T/calls"
 finish
