@@ -9,17 +9,39 @@
 #        xnulinux-boot.sh --wait     boot it and stay until the run ends (systemd: scripts/install-service.sh); the run's
 #                                    kernel log goes to /var/log/xnulinux/, the exit status says how it ended
 #        xnulinux-boot.sh stop       end it (the disk synced first)
+#   with a start: --disk PATH (the disk, over any DISK), --bundle BOOT.json|DIRECTORY (below); any other argument
+#   is an error, and so is one beside stop
 #
 # Configuration: /etc/xnulinux.conf, then $MAC_CONF (/var/tmp/mac.conf, written by mk-macvm-disk.sh: ROOT_UUID, BOOT_UUID), then the
 # environment:
 #   DISK (/var/tmp/mac.img)  RAM_MB (7900)  BOOTARGS  INPUT_IN (/var/tmp/xnu-input)
 #   FB_DUMP (/var/tmp/xnu-fb.raw)  KEYSTORE (/var/tmp/xnu-keystore.bin)  TRUSTCACHE (xnu/trustcache-mac.bin; empty: none)
 #   IMAGE (xnu/kc.bin: the kernel collection under /lib/firmware)  GPU (auto|off|remote, with GPU_REMOTE=host:port: gpu/xnu-m2v-remote)  CPUS (1: the hosted system's CPUs, 32 at most)  XNU_ARGS (more xnu.ko parameters)
+#
+# With --bundle the system to boot is described by a boot.json (scripts/boot-bundle.py: the collection, the trust cache,
+# the disk's UUIDs, CPUs, memory, boot arguments, and a display or none), the same on every host: neither
+# /etc/xnulinux.conf nor $MAC_CONF is read, and what the bundle says is not the environment's to change. The host's own
+# settings still come from the environment: DISK (or --disk), GPU, KEYSTORE, XNU_ARGS, and INPUT_IN and FB_DUMP, which a
+# bundle's boot has only when they are set (no input file and no framebuffer dump otherwise).
 set -euo pipefail
+WAIT=0; BUNDLE=; DISK_ARG=	# the options of a start, wherever they stand ("stop" is said alone, as before)
+ARGS=("$@")
+for ((i = 0; i < ${#ARGS[@]}; i++)); do
+  case ${ARGS[i]} in
+    --wait) WAIT=1;;
+    --bundle|--disk)
+      [ $((i + 1)) -lt ${#ARGS[@]} ] && [ -n "${ARGS[i + 1]}" ] || { echo "xnulinux-boot.sh: ${ARGS[i]} needs a path" >&2; exit 2; }
+      [ "${ARGS[i]}" = --disk ] && DISK_ARG=${ARGS[i + 1]} || BUNDLE=${ARGS[i + 1]}
+      i=$((i + 1));;
+    stop) [ $i = 0 ] && [ ${#ARGS[@]} = 1 ] || { echo "xnulinux-boot.sh: stop is said alone" >&2; exit 2; };;
+    *) echo "xnulinux-boot.sh: unknown argument ${ARGS[i]}" >&2; exit 2;;
+  esac
+done
+for v in BUNDLE DISK_ARG; do [[ ${!v:-/} = /* ]] || printf -v "$v" %s "$PWD/${!v}"; done	# where the caller is, as below
 # a relative MAC_CONF or DISK in the environment is a file where the caller is (docs/free-kc.md: MAC_CONF=pd.conf DISK=pd.img)
 for v in MAC_CONF DISK; do [[ ${!v:-/} = /* ]] || printf -v "$v" %s "$PWD/${!v}"; done
 cd "$(dirname "$0")/.."
-[ -f /etc/xnulinux.conf ] && . /etc/xnulinux.conf
+[ -n "$BUNDLE" ] || { [ ! -f /etc/xnulinux.conf ] || . /etc/xnulinux.conf; }
 irqs_back() {	# Linux's device interrupts back on the CPUs they had before the start took them off XNU's (/run: gone at a reboot, as they are)
   local f v; [ -s /run/xnu-irq-affinity ] || return 0
   while read -r f v; do [ -n "$v" ] && [ -e "$f" ] && echo "$v" | sudo tee "$f" >/dev/null 2>&1 || true; done < /run/xnu-irq-affinity
@@ -46,14 +68,23 @@ if [ "${1:-}" = stop ]; then	# end the running hosted system (its disk synced fi
   echo "hosted system stopped"
   exit
 fi
-WAIT=0; [ "${1:-}" = --wait ] && WAIT=1
-MAC_CONF=${MAC_CONF:-/var/tmp/mac.conf}	# the disk's UUIDs: mk-macvm-disk.sh's, or mk-puredarwin-disk.sh's output
-[ -f "$MAC_CONF" ] && . "$MAC_CONF"
-DISK=${DISK:-/var/tmp/mac.img}; RAM_MB=${RAM_MB:-7900}; GPU=${GPU:-auto}; CPUS=${CPUS:-1}
-INPUT_IN=${INPUT_IN:-/var/tmp/xnu-input}; FB_DUMP=${FB_DUMP:-/var/tmp/xnu-fb.raw}
-KEYSTORE=${KEYSTORE:-/var/tmp/xnu-keystore.bin}; TRUSTCACHE=${TRUSTCACHE-xnu/trustcache-mac.bin}; IMAGE=${IMAGE:-xnu/kc.bin}
-BOOTARGS=${BOOTARGS:-amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10}
-: "${ROOT_UUID:?no ROOT_UUID (/var/tmp/mac.conf from mk-macvm-disk.sh)}" "${BOOT_UUID:?no BOOT_UUID}"
+if [ -n "$BUNDLE" ]; then	# the bundle's settings, checked whole before anything is built or loaded
+  B=$(python3 scripts/boot-bundle.py "$BUNDLE")
+  eval "$B"
+  INPUT_IN=${INPUT_IN:-}; FB_DUMP=${FB_DUMP:-}
+else
+  MAC_CONF=${MAC_CONF:-/var/tmp/mac.conf}	# the disk's UUIDs: mk-macvm-disk.sh's, or mk-puredarwin-disk.sh's output
+  [ -f "$MAC_CONF" ] && . "$MAC_CONF"
+  RAM_MB=${RAM_MB:-7900}; CPUS=${CPUS:-1}
+  INPUT_IN=${INPUT_IN:-/var/tmp/xnu-input}; FB_DUMP=${FB_DUMP:-/var/tmp/xnu-fb.raw}
+  TRUSTCACHE=${TRUSTCACHE-xnu/trustcache-mac.bin}; IMAGE=${IMAGE:-xnu/kc.bin}
+  BOOTARGS=${BOOTARGS:-amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10}
+  : "${ROOT_UUID:?no ROOT_UUID (/var/tmp/mac.conf from mk-macvm-disk.sh)}" "${BOOT_UUID:?no BOOT_UUID}"
+  PREBOOT_UUID=$BOOT_UUID	# the volume group's folder in Preboot
+  FB_WIDTH=	# xnu.ko's own display size
+fi
+# --disk is said for this start: it is the disk whatever a configuration file or the environment has for DISK
+DISK=${DISK_ARG:-${DISK:-/var/tmp/mac.img}}; GPU=${GPU:-auto}; KEYSTORE=${KEYSTORE:-/var/tmp/xnu-keystore.bin}
 [ -d /sys/module/xnu ] && { echo "xnu.ko is loaded: a hosted system is running (sudo rmmod xnu first)" >&2; exit 1; }
 
 K=/lib/modules/$(uname -r)/build
@@ -103,7 +134,8 @@ bash scripts/vm-net-up.sh
 
 # the hosted system's files on the host: the input queue, the framebuffer xnu.ko writes, the keystore (its console's
 # input is no file: what is written to /dev/xnu-chan0, fki's channel 0, while it runs)
-: > "$INPUT_IN"; : > "$FB_DUMP"
+[ -z "$INPUT_IN" ] || : > "$INPUT_IN"
+[ -z "$FB_DUMP" ] || : > "$FB_DUMP"
 rm -f "$KEYSTORE"; truncate -s 1M "$KEYSTORE"	# fresh each boot, as the disk was made (persisting it: production.md)
 # XNU's DRAM is one physically contiguous block (GBs, from CMA): free the page cache and compact first. Right after the VM
 # boots the allocation can still fail with the area free (a page in the way not yet migratable): wait and try again,
@@ -201,8 +233,9 @@ for try in 1 2 3 4 5 6 7 8 9; do
   sync; echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null; echo 1 | sudo tee /proc/sys/vm/compact_memory >/dev/null
   sudo dmesg -C
   sudo setsid nohup insmod xnu-ko/xnu.ko mode=3 cpus="$CPUS" ram_mb="$RAM_MB" image="$IMAGE" \
-    ${TRUSTCACHE:+trustcache="$TRUSTCACHE"} disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
-    input_in="$INPUT_IN" fb_dump="$FB_DUMP" keystore="$KEYSTORE" bootargs="\"$BOOTARGS\"" "${NAMES[@]}" ${VM16K:-} ${XNU_ARGS:-} \
+    ${TRUSTCACHE:+trustcache="$TRUSTCACHE"} disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$PREBOOT_UUID" \
+    ${FB_WIDTH:+fb_width="$FB_WIDTH" fb_height="$FB_HEIGHT"} ${INPUT_IN:+input_in="$INPUT_IN"} ${FB_DUMP:+fb_dump="$FB_DUMP"} \
+    keystore="$KEYSTORE" bootargs="\"$BOOTARGS\"" "${NAMES[@]}" ${VM16K:-} ${XNU_ARGS:-} \
     > /var/tmp/xnu-insmod.log 2>&1 < /dev/null &
   sleep 5
   if sudo dmesg | grep -aE "fki: carve-out .* (overlaps|is not all RAM)" >/dev/null; then	# a configuration error: no retry
@@ -232,7 +265,7 @@ if ! pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null && [ ! -d /sys/module/xnu ]; the
   fi
   # --wait has said why as well, and goes on to keep the run's log and to end with 3, as for any run that ended
 else
-  echo "booting: console scripts/xnu-console.sh, screen tools/hosted/fb2png.py $FB_DUMP"
+  echo "booting: console scripts/xnu-console.sh${FB_DUMP:+, screen tools/hosted/fb2png.py $FB_DUMP}"
   [ $WAIT = 1 ] || exit 0
 fi
 

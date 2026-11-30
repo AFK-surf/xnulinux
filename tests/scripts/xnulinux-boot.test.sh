@@ -208,6 +208,72 @@ check 'no Module.symvers: the start fails before any build, saying which file' \
 FKI=no host; : > "$T/no-srcversion"; boot; s=$?; boot stop
 check 'fki.ko not loaded and no srcversion anywhere: it is loaded, once' [ $s = 0 -a "$(grep -c '^insmod fki-ko/fki.ko' "$T/calls")" = 1 ]
 
+# ---- --bundle: the system to boot is a boot.json's, and no configuration file is read
+bundle() {	# bundle DISPLAY [FILE]: a boot.json with that display
+  mkdir -p "$R/etc/xnu"
+  cat > "${2:-$R/etc/xnu/boot.json}" <<EOF
+{"schema_version": 1, "image": "xnu/kc-b.bin", "trustcache": "xnu/tc-b.bin", "root_uuid": "AAAAAAAA-0000-0000-0000-000000000001",
+ "boot_uuid": "AAAAAAAA-0000-0000-0000-000000000002", "preboot_uuid": "AAAAAAAA-0000-0000-0000-000000000003",
+ "cpus": 3, "ram_mb": 5000, "bootargs": "amfi_get_out_of_my_way=1 -v", "display": $1}
+EOF
+}
+loaded() { grep '^insmod xnu-ko/xnu.ko ' "$T/calls" | tail -1; }	# xnu.ko's parameters, as insmod was given them
+has() { case " $(loaded) " in *" $1 "*) return 0;; esac; return 1; }
+host; rm "$R/var/tmp/mac.conf"; echo 'CPUS=9; RAM_MB=1; DISK=/from/the/conf; BOOTARGS=from-the-conf' > "$R/etc/xnulinux.conf"
+bundle null
+CPUS=8 BOOTARGS=from-the-environment boot --bundle "$R/etc/xnu/boot.json" --disk /dev/mapper/xnusys; s=$?
+check '--bundle with no display, and neither /etc/xnulinux.conf nor a mac.conf: the start runs' [ $s = 0 -a "$(grep -c '^booting: ' "$T/out")" = 1 ]
+boot stop
+check "... with the bundle's collection, trust cache and three UUIDs" eval \
+  'has image=xnu/kc-b.bin && has trustcache=xnu/tc-b.bin && has root_uuid=AAAAAAAA-0000-0000-0000-000000000001 &&
+   has boot_uuid=AAAAAAAA-0000-0000-0000-000000000002 && has preboot_uuid=AAAAAAAA-0000-0000-0000-000000000003'
+check "... its CPUs and memory, not the configuration file's nor the environment's" eval 'has cpus=3 && has ram_mb=5000'
+check '... its boot arguments, as they are' has 'bootargs="amfi_get_out_of_my_way=1 -v"'
+check '... the disk of --disk' has disk=/dev/mapper/xnusys
+check '... no display: fb_width=0 fb_height=0' eval 'has fb_width=0 && has fb_height=0'
+check '... and neither an input file nor a framebuffer dump' eval '! loaded | grep -Eq "input_in=|fb_dump="'
+host; rm "$R/var/tmp/mac.conf"; bundle '{"width": 1280, "height": 800, "hz": 30}'
+FB_DUMP="$R/var/tmp/fb.raw" /bin/bash "$P/scripts/xnulinux-boot.sh" --bundle "$R/etc/xnu" --wait --disk /dev/mapper/xnusys > "$T/out" 2>&1 & w=$!
+wait_for 10 grep -q '^booting' "$T/out"
+/bin/bash "$P/scripts/xnulinux-boot.sh" stop > "$T/out.stop" 2>&1; kill -TERM $w 2>/dev/null; wait $w; s=$?
+check '--bundle DIRECTORY, a display, --wait among the options: the run is waited for, and ends with status 0 at a stop' [ $s = 0 ]
+check '... fb_width=1280 fb_height=800' eval 'has fb_width=1280 && has fb_height=800'
+check '... its refresh rate after the boot arguments' has 'bootargs="amfi_get_out_of_my_way=1 -v droidvm-display-hz=30"'
+check '... a framebuffer dump where the environment asks for one, and still no input file' eval 'has "fb_dump=$R/var/tmp/fb.raw" && ! loaded | grep -q input_in='
+host; bundle null; (cd "$R/etc/xnu" && /bin/bash "$P/scripts/xnulinux-boot.sh" --bundle boot.json > "$T/out" 2>&1); s=$?; boot stop
+check "--bundle with a relative path is the caller's file; without --disk the disk is DISK's default" eval '[ $s = 0 ] && has "disk=$R/var/tmp/mac.img"'
+host; bundle '{"width": 1280}'; boot --bundle "$R/etc/xnu/boot.json"; s=$?
+check 'a bundle that is not right: the start fails, saying what, before anything is built' \
+  [ $s != 0 -a "$(grep -c '^boot.json: display has no height' "$T/out")" = 1 -a "$(grep -c '^make ' "$T/calls")" = 0 ]
+for bad in --bundle --disk '--bundle ""' '--disk ""'; do
+  host; eval "boot $bad"; s=$?
+  check "$bad with no path is refused before anything is built" [ $s = 2 -a "$(grep -c 'needs a path' "$T/out")" = 1 -a "$(grep -c '^make ' "$T/calls")" = 0 ]
+done
+host; echo 'DISK=/from/the/conf' > "$R/etc/xnulinux.conf"; echo 'DISK=/from/mac.conf' >> "$R/var/tmp/mac.conf"
+DISK=/from/the/environment boot --disk /dev/mapper/said; s=$?; boot stop
+check "--disk is the disk, whatever /etc/xnulinux.conf, the disk's own configuration and the environment say" eval '[ $s = 0 ] && has disk=/dev/mapper/said'
+host; echo 'DISK=/from/the/conf' > "$R/etc/xnulinux.conf"; boot; s=$?; boot stop
+check '... and without it the configuration file still says' eval '[ $s = 0 ] && has disk=/from/the/conf'
+host; (cd "$R/var/tmp" && /bin/bash "$P/scripts/xnulinux-boot.sh" --disk here.img > "$T/out" 2>&1); s=$?; boot stop
+check "--disk with a relative path is the caller's file" eval '[ $s = 0 ] && has "disk=$R/var/tmp/here.img"'
+host; boot --wiat; s=$?
+check 'an argument it does not know is refused, not ignored' [ $s = 2 -a "$(grep -c 'unknown argument --wiat' "$T/out")" = 1 ]
+host; boot
+for more in extra --wait '--disk /dev/null' "--bundle $R/etc/xnu/boot.json"; do
+  boot stop $more; s=$?
+  check "stop with anything after it ($more) is refused, and the hosted system runs on" [ $s = 2 -a -d "$R/sys/module/xnu" -a "$(grep -c 'stop is said alone' "$T/out")" = 1 ]
+done
+for before in --wait '--disk /dev/null'; do
+  boot $before stop; s=$?
+  check "... as is stop after an option ($before)" [ $s = 2 -a -d "$R/sys/module/xnu" -a "$(grep -c 'stop is said alone' "$T/out")" = 1 ]
+done
+boot stop; s=$?
+check '... and stop alone stops it' [ $s = 0 -a ! -d "$R/sys/module/xnu" ]
+host; boot; s=$?; boot stop
+check "without --bundle xnu.ko's own display size stays (no fb_width), with the input file and the framebuffer dump" eval \
+  '[ $s = 0 ] && ! loaded | grep -q fb_width= && has "input_in=$R/var/tmp/xnu-input" && has "fb_dump=$R/var/tmp/xnu-fb.raw" &&
+   has preboot_uuid=66666666-7777-8888-9999-000000000000'
+
 # ---- the installer
 host; : > "$T/sudo-asks"
 /bin/bash "$P/scripts/install-service.sh" > "$T/out" 2>&1; s=$?
