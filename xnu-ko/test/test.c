@@ -894,7 +894,8 @@ static int not_synced(void)
 }
 static int c_disk_sync_none(void) { small(); return insmod(0, not_synced); }
 
-/* input_in: whole records appended since the load, then 0 while none wait, a read error as it is; without it, -ENODEV */
+/* input_in: whole records appended since the load, then 0 while none wait, a read error as it is (the next read starts
+ * where it would have); without it, -ENODEV */
 static long input_read(void *buf, unsigned long len)
 {
 	struct linux64_buf_req q = { .buf = buf, .len = len, .result = 1 };
@@ -918,8 +919,14 @@ static int input_events(void)
 	n = input_read(buf, sizeof(buf));
 	CK(n == 8 && !memcmp(buf, &ev[2], 8), "the third record once whole: %ld bytes", n);
 	CK(input_read(buf, sizeof(buf)) == 0, "with none waiting: not 0");
-	host_in_err = -5;
-	CK((n = input_read(buf, sizeof(buf))) == -5, "a read error: %ld, not -5", n);
+	host_in_len = sizeof(ev) + sizeof(ev);	/* three more records (the same again) */
+	host_in = memcpy(malloc(host_in_len), ev, sizeof(ev)); memcpy((char *)host_in + sizeof(ev), ev, sizeof(ev));
+	host_in_err = -12;			/* the host's read fails for once (-ENOMEM) */
+	CK((n = input_read(buf, sizeof(buf))) == -12, "a read error: %ld, not -12", n);
+	host_in_err = 0;
+	n = input_read(buf, sizeof(buf));
+	CK(n == 16 && !memcmp(buf, ev, 16), "after the read error, the records it did not read: %ld bytes", n);
+	free((void *)host_in);
 	return bad;
 }
 static int c_input(void) { small(); host_files = 1; input_in = "/var/tmp/input"; return insmod(0, input_events); }
@@ -1312,7 +1319,7 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "hostdisk: rd=md0 and no RAMDisk", c_hostdisk },
 	{ "disk=: a flush is the host's fsync, -EIO from it as it is", c_disk_sync },
 	{ "no disk=: a flush is -ENXIO, no fsync", c_disk_sync_none },
-	{ "input_in: whole records appended since the load, 0 while none wait, a read error as it is", c_input },
+	{ "input_in: whole records appended since the load, 0 while none wait, a read error as it is and then the same records", c_input },
 	{ "no input_in: -ENODEV, so XnuInput stops polling", c_input_none },
 	{ "fb_height=0: no framebuffer, no Video, no /arm-io/gpu", c_fb_none },
 	{ "fb_width=-1280: none either", c_fb_neg },

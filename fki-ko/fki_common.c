@@ -478,15 +478,19 @@ static long fki_file_rw_body(void *file, int write, void *buf, unsigned long len
 	return ret < 0 && !done ? ret : (long)done;
 }
 
+/* The arguments are on the foreign stack: read before Linux runs and written after, with IRQs and preemption off. */
 static void fki_file_sync_thunk(void *p)
 {
 	struct fki_file_args *a = p;
+	struct file *f = a->file;
+	long ret;
 
 	local_irq_enable();
 	preempt_enable();
-	a->ret = vfs_fsync(a->file, 0);
+	ret = vfs_fsync(f, 0);
 	preempt_disable();
 	local_irq_disable();
+	a->ret = ret;
 }
 
 long fki_file_sync(void *file)
