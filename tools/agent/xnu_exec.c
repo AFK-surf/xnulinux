@@ -3,6 +3,7 @@
 #include "xnu_exec.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -61,6 +62,11 @@ int64_t xe_now_ms(void)
 
 	clock_gettime(CLOCK_MONOTONIC, &t);
 	return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+int xe_wait_ms(int64_t now, int64_t at)
+{
+	return !at ? -1 : at <= now ? 0 : at - now > INT_MAX ? INT_MAX : (int)(at - now);
 }
 
 void xe_nonblock_cloexec(int fd)

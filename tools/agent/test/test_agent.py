@@ -230,13 +230,17 @@ class Case(unittest.TestCase):
         os.write(fd, b'go\n')
         os.close(fd)
 
+    def state(self, pid):
+        """ps's word for the process's state: Z... for one that has ended and is not waited for, nothing for none."""
+        return subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)], stdout=subprocess.PIPE).stdout.strip().decode()
+
     def wait_gone(self, pid):
         """Until the process has ended (it was sent a signal that ends it: what is left to wait for is the kernel).
-        Ended and not yet waited for by whoever inherited it is ended too."""
+        Ended and not yet waited for, by the agent or by whoever inherited it, is ended too."""
         end = time.monotonic() + TIMEOUT
         while time.monotonic() < end:
-            state = subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)], stdout=subprocess.PIPE).stdout.strip()
-            if not state or state.startswith(b'Z'):
+            state = self.state(pid)
+            if not state or state.startswith('Z'):
                 return
             time.sleep(0.01)
         self.fail('process %d is still there' % pid)
@@ -285,6 +289,11 @@ class AgentTest(Case):
 
     def test_timeout_not_reached(self):
         self.assertEqual(self.sh('exit 3', timeout_ms=600000)[2], (EXITED, 3))
+        pid = self.running(sid=2, timeout_ms=0x80000000)	# (more milliseconds than an int holds: a limit all the same)
+        self.assertEqual(self.sh('exit 4', sid=3, timeout_ms=0xffffffff)[2], (EXITED, 4))
+        self.link.send(SIGNAL, 2, 0, struct.pack('<I', 15))
+        self.assertEqual(self.link.rest(2)[3], (SIGNALED, 15))
+        self.wait_gone(pid)
 
     def test_streams(self):
         out, err, how = self.sh('cat; echo to-stderr >&2; pwd; echo "$A $B"; exit 7', stdin=b'from stdin\n', cwd='/', env=['A=1', 'B=two words'])
@@ -528,6 +537,17 @@ class AgentTest(Case):
         self.wait_gone(int(shell))
         return int(left)
 
+    def test_a_command_that_has_ended_is_waited_for_at_its_sessions_end(self):
+        self.link.send(START, 1, 0, start(['/bin/sh', '-c', 'sleep 1000 & echo $$ $!']))
+        shell, left = (int(pid) for pid in self.link.line(1).split())
+        self.wait_gone(shell)
+        # it has ended, and is there: until it is waited for, its number, which is its group's too, is nobody else's
+        self.assertEqual(self.state(shell)[:1], 'Z')
+        self.link.send(SIGNAL, 1, 0, struct.pack('<I', 15))	# to that group: what it left running
+        self.assertEqual(self.link.rest(1)[3], (EXITED, 0))
+        self.assertEqual(self.state(shell), '', 'not waited for at the end of its session')
+        self.wait_gone(left)
+
     def test_what_a_command_left_running_gets_the_sessions_signals(self):
         pid = self.left_running()
         self.link.send(SIGNAL, 1, 0, struct.pack('<I', 15))
@@ -609,9 +629,9 @@ class AgentTest(Case):
         with open(self.path('mount.calls')) as f:
             self.assertEqual(f.read(), 'called\n')
 
-    def running(self, sid=1):
+    def running(self, sid=1, **kw):
         """A command that runs until it is killed: its process id."""
-        self.link.send(START, sid, 0, start(['/bin/sh', '-c', 'echo $$; exec sleep 1000']))
+        self.link.send(START, sid, 0, start(['/bin/sh', '-c', 'echo $$; exec sleep 1000'], **kw))
         return int(self.link.line(sid))
 
     def test_broker_closes_its_device(self):
@@ -1391,6 +1411,7 @@ class MountTest(Case):
         os.unlink(self.path('status'))
         os.unlink(self.path('mount_nfs.args'))
         self.mounted('nfs', self.server + ':/workspace')	# mounted by hand since, from the very place
+        self.refused(errno.EBUSY)	# not this generation's workspace either: it is not on the helper's record
         self.good(8)
         self.refused(errno.EBUSY)
         self.assertEqual(self.unmounted(), '')
@@ -1401,22 +1422,46 @@ class MountTest(Case):
         self.refused(errno.EBUSY)
         self.assertEqual(self.unmounted(), '')
 
-    def test_one_call_at_a_time(self):
-        for gate in 'gate1', 'gate2':
-            os.mkfifo(self.path(gate))
-        with open(self.path('mount_nfs'), 'w') as f:	# a mount that takes as long as the test lets it, each at a gate of its own
-            f.write('#!/bin/sh\necho start >> mounts\nread go < "gate$(grep -c start mounts)"\necho end >> mounts\n')
-        self.good()
-        env = {'XMW_TEST_MOUNTPOINT': self.path('mnt')}
-        calls = [subprocess.Popen([os.path.join(BUILD, 'xnu-mount-workspace')], cwd=self.dir, env=env) for _ in range(2)]
-        gate = self.at_gate('gate1')	# one call has come to its mount: the lock is its own, in the mount too
+    def call(self):
+        """A call of the helper whose mount takes as long as the test lets it, each mount at a gate of its own."""
+        if not os.path.exists(self.path('gate1')):
+            for gate in 'gate1', 'gate2':
+                os.mkfifo(self.path(gate))
+            with open(self.path('mount_nfs'), 'w') as f:
+                f.write('#!/bin/sh\necho start >> mounts\nread go < "gate$(grep -c start mounts)"\necho end >> mounts\n')
+            self.good()
+        return subprocess.Popen([os.path.join(BUILD, 'xnu-mount-workspace')], cwd=self.dir, env={'XMW_TEST_MOUNTPOINT': self.path('mnt')})
+
+    def locked(self):
         with open(self.path('state/workspace.lock')) as lock:
-            with self.assertRaises(BlockingIOError):
+            try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+        return False
+
+    def test_one_call_at_a_time(self):
+        calls = [self.call(), self.call()]
+        gate = self.at_gate('gate1')	# one call has come to its mount: the lock is its own, in the mount too
+        self.assertTrue(self.locked())
         os.write(gate, b'go\n')
         os.close(gate)
         self.open_gate('gate2')	# the other call's mount, which did not start before the first one's ended
         self.assertEqual([c.wait(TIMEOUT) for c in calls], [0, 0])
+        with open(self.path('mounts')) as f:
+            self.assertEqual(f.read().split(), ['start', 'end', 'start', 'end'])
+
+    def test_a_mount_has_the_lock_when_its_helper_is_gone(self):
+        first = self.call()
+        gate = self.at_gate('gate1')
+        first.kill()	# the helper, while it waits for its mount_nfs, which goes on
+        self.assertEqual(first.wait(TIMEOUT), -signal.SIGKILL)
+        self.assertTrue(self.locked())
+        second = self.call()
+        os.write(gate, b'go\n')
+        os.close(gate)
+        self.open_gate('gate2')	# the second call's mount: it did not start before the first one's had ended
+        self.assertEqual(second.wait(TIMEOUT), 0)
         with open(self.path('mounts')) as f:
             self.assertEqual(f.read().split(), ['start', 'end', 'start', 'end'])
 

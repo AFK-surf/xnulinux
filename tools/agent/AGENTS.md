@@ -19,6 +19,10 @@ two ends share of it is `xnu_exec.c`. `docs/agent.md` is the manual.
   way to its directory and its program (a file server may not answer) is its child's after the fork, reported on a
   pipe the wait watches. A forked child lets go of everything of the agent's before anything that can wait: the
   channel's device has one opener, and a child that still had it would keep the agent from opening it again.
+- **A command's child is waited for at its session's end, not when it ends.** `reap` only sees that it has ended
+  (`waitid` with `WNOWAIT`); the wait is `sess_exit`'s or `sess_free`'s. Until then the kernel gives its number to no
+  other process, and that number is the process group the session's signals go to, also for what the command left
+  running. A `waitpid(-1)` anywhere in the agent would let a later signal of the session reach a stranger's group.
 - **A receiver always has room.** Every stream of every session has a window of `XE_WINDOW` bytes on each hop, and
   credit goes back only for bytes that were passed on. Keep it that way when adding a stream or a hop: it is what lets
   one command's output wait without holding the channel, and what keeps a control frame at most one DATA frame away.

@@ -87,10 +87,11 @@ and mounts `server:export` at `/workspace` with `vers=4.0,tcp,port=2049,noacl,no
 network the hosted system is directly on (the host's end of its link), and the generation, the number of the lease
 this workspace belongs to, must not be lower than the highest one mounted before (kept in
 `/var/db/xnulinux/workspace.generation`): an old configuration put back mounts nothing. A higher one takes the place
-of the workspace mounted before it, which is unmounted by force. The helper unmounts only what it has mounted itself:
-when `mount_nfs` has succeeded it writes `server:export` to `/var/db/xnulinux/workspace.mounted`, and what is at
-`/workspace` must be that. Anything else mounted there, another NFS mount too, is left alone (EBUSY) and nothing is
-mounted over it. One call does this at a time.
+of the workspace mounted before it, which is unmounted by force. The helper takes for the workspace, and unmounts,
+only what it has mounted itself: when `mount_nfs` has succeeded it writes `server:export` to
+`/var/db/xnulinux/workspace.mounted`, and what is at `/workspace` must be that. Anything else mounted there, another
+NFS mount too, is left alone (EBUSY) and nothing is mounted over it. One call does this at a time, a `mount_nfs` that
+is still on its way included.
 
 The host writes `/etc/xnulinux/workspace.conf`, as root, when it gives the hosted system to somebody, and before it
 lets that somebody's commands in: the file is root's and only root's to write, and the helper takes it as true.

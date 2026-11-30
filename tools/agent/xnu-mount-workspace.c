@@ -15,12 +15,12 @@
  * the file locks the server keeps: XNU's NFS refuses a version 4 mount without them). The highest
  * generation mounted so far is kept in /var/db/xnulinux/workspace.generation, and a configuration of an older one is
  * refused: put back, an old lease's configuration mounts nothing. What this helper has mounted, once mount_nfs has
- * said it is, is kept in /var/db/xnulinux/workspace.mounted (server:export). Mounted already, by this generation:
- * nothing to do. Mounted by an older generation, and what is there is what workspace.mounted says: that workspace is
- * a lease's that is over, and is unmounted, by force, for this one. Anything else mounted there is left alone,
- * another NFS mount too (somebody's own, or one after a mount of this helper's that failed), and nothing is mounted
- * over it. One call at a time does all this (a lock in /var/db/xnulinux): the agent's and anybody's own
- * `sudo xnu-mount-workspace` do not meet in the middle.
+ * said it is, is kept in /var/db/xnulinux/workspace.mounted (server:export), and only what is there and on that
+ * record is the helper's own. Mounted already, by this generation: nothing to do. Mounted by an older generation:
+ * that workspace is a lease's that is over, and is unmounted, by force, for this one. Anything else mounted there is
+ * left alone, another NFS mount too (somebody's own, or one after a mount of this helper's that failed), and nothing
+ * is mounted over it. One call at a time does all this (a lock in /var/db/xnulinux, which mount_nfs holds with the
+ * helper): the agent's and anybody's own `sudo xnu-mount-workspace` do not meet in the middle.
  *
  * Exit status: 0 with the workspace mounted, otherwise an errno of this system: EINVAL (an argument, or the
  * configuration), EPERM (not root, or a file that is not root's alone to write), ENOENT (no configuration),
@@ -197,10 +197,11 @@ int main(int argc, char **argv)
 	server_ok(server);
 	export_ok(export);
 	now = generation(XMW_CONF, gen);
-	/* from here to the end one call at a time */
+	/* from here to the end one call at a time. mount_nfs has the lock too (no O_CLOEXEC): should this process be ended
+	 * while it waits for it, the next call still waits until that mount has come to its end */
 	if (mkdir(XMW_STATE_DIR, 0755) && errno != EEXIST)
 		fail(errno, "%s: %s", XMW_STATE_DIR, strerror(errno));
-	if ((lock = open(XMW_STATE_DIR "/workspace.lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600)) < 0 || flock(lock, LOCK_EX))
+	if ((lock = open(XMW_STATE_DIR "/workspace.lock", O_RDWR | O_CREAT | O_NOFOLLOW, 0600)) < 0 || flock(lock, LOCK_EX))
 		fail(errno, "%s: %s", XMW_STATE_DIR "/workspace.lock", strerror(errno));
 	read_owned(state, &old);
 	if (old) {
@@ -216,14 +217,13 @@ int main(int argc, char **argv)
 	if (XMW_STATFS(XMW_MOUNTPOINT, &fs))
 		fail(errno, "%s: %s", XMW_MOUNTPOINT, strerror(errno));
 	if (!strcmp(fs.f_mntonname, XMW_MOUNTPOINT)) {	/* a file system is mounted there */
-		int nfs = !strcmp(fs.f_fstypename, "nfs");
-
-		if (nfs && now == before && !strcmp(fs.f_mntfromname, from))
-			return 0;	/* this generation's workspace */
-		/* an older generation's is what this helper mounted, and said so when it was mounted: nothing else is its to unmount */
-		if (!nfs || now == before || !mounted || strcmp(fs.f_mntfromname, mounted))
+		/* the helper's own is an NFS mount that is on its record, written when it was mounted: nothing else is its to
+		 * take for the workspace or to unmount, and this generation's is from where the configuration says */
+		if (strcmp(fs.f_fstypename, "nfs") || !mounted || strcmp(fs.f_mntfromname, mounted) || (now == before && strcmp(fs.f_mntfromname, from)))
 			fail(EBUSY, "%s: %s (%s) is mounted there", XMW_MOUNTPOINT, fs.f_mntfromname, fs.f_fstypename);
-		/* what is open in it belongs to a lease that is over */
+		if (now == before)
+			return 0;
+		/* an older generation's: what is open in it belongs to a lease that is over */
 		if (XMW_UNMOUNT(XMW_MOUNTPOINT, MNT_FORCE))
 			fail(errno, "%s: the workspace of generation %llu is not unmounted: %s", XMW_MOUNTPOINT, (unsigned long long)before, strerror(errno));
 	}

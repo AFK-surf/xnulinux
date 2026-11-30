@@ -162,6 +162,9 @@ int xe_ev_ready(int fd);		/* XE_IN (an end of file or an error is readable), XE_
 
 int xe_chan_open(const char *path);	/* the channel's device, non-blocking (chan_dev.c): the descriptor, or -1 with errno */
 int64_t xe_now_ms(void);		/* a monotonic clock */
+/* What xe_ev_wait takes to wait until that time: -1 with none (0), 0 once it has come, and no more than an int holds
+ * (a time further away than that is waited for again). */
+int xe_wait_ms(int64_t now, int64_t at);
 void xe_nonblock_cloexec(int fd);
 void xe_die(const char *fmt, ...) __attribute__((format(printf, 1, 2), noreturn));
 void xe_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

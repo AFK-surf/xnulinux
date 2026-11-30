@@ -5,6 +5,7 @@
  */
 #include "../xnu_exec.h"
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/socket.h>
@@ -374,9 +375,23 @@ static void test_start(void)
 	CHECK("a count beyond the payload is refused", !xe_start_ok(p, start(p, 0, 0xffffffff, 2, "\0/bin/true", 11)));
 }
 
+/* ---- how long to wait for a time ---- */
+
+static void test_wait(void)
+{
+	CHECK("no time to wait for is no timeout", xe_wait_ms(5000, 0) == -1);
+	CHECK("a time that has come, or has passed, is not waited for", xe_wait_ms(5000, 5000) == 0 && xe_wait_ms(5000, 4000) == 0);
+	CHECK("a time ahead is waited for, to the millisecond", xe_wait_ms(5000, 5300) == 300);
+	/* (a time limit of 0x80000000 ms: taken as an int it is negative, which an epoll_wait takes for "no timeout" and a select for an error) */
+	CHECK("a time further ahead than an int holds is waited for as long as an int holds",
+	      xe_wait_ms(5000, 5000 + 0x7fffffffLL) == INT_MAX && xe_wait_ms(5000, 5001 + 0x80000000LL) == INT_MAX &&
+	      xe_wait_ms(5000, 5001 + 0xffffffffLL) == INT_MAX);
+}
+
 int main(void)
 {
 	xe_prog = "core_test";
+	test_wait();
 	test_priority();
 	test_queue();
 	test_wire();

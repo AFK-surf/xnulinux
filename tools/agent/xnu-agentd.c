@@ -46,8 +46,9 @@ void xe_gui_wait(void);	/* agentd_gui.c */
 struct sess {
 	int used;
 	uint32_t sid;
-	pid_t pid;			/* 0: not started yet; -1: it has ended and was waited for, or is not waited for */
+	pid_t pid;			/* the child, until it is waited for, which is at the session's end; 0: none */
 	pid_t pgid;			/* the command's process group, from the moment the child has made it; it can outlive the command. 0: none */
+	int gone;			/* the child has ended (seen, not waited for: its number stays its own, and its group's) */
 	int report;			/* while the child is on its way to its exec: where it says what kept it from one */
 	int fd[XE_STREAMS];		/* the command's stdin (written here), stdout and stderr (read here); -1: closed */
 	int pty, slave;			/* a terminal: fd[XE_STDIN] and fd[XE_STDOUT] are its master */
@@ -57,11 +58,13 @@ struct sess {
 	int waiting;			/* for the workspace */
 	int signal;			/* asked for before it started */
 	int timed_out;
-	int over;			/* the command has ended, or was never started: kind and value say how */
+	int over;			/* the command has ended (gone: how is read when it is waited for), or was never started (kind and value) */
 	uint32_t kind, value;
 };
 
 static struct sess sess[MAX_SESS];
+static pid_t *stray;	/* children whose sessions ended before they had: waited for when they have */
+static size_t strays, stray_cap;
 
 static struct xe_link chan;
 static struct xe_hello hello;
@@ -107,28 +110,29 @@ static void out_shut(struct sess *s, int k)
 
 /*
  * To the command's process group, which the child made before the agent went on (sess_spawn): on its way to its exec
- * or past it, whatever is in the group gets the signal. The group gets it also after the command itself has ended
- * and was waited for, as long as the session is there: that is what it left running with its output still open.
- * (The group's number is the command's process number, which is nobody else's while the group has a member; should
- * it be another session's command by now, it is not ours to signal as this one's group.) A child that could not make
- * its group is on its way out, and is signalled alone.
+ * or past it, whatever is in the group gets the signal. The group gets it also after the command itself has ended,
+ * as long as the session is there: that is what it left running with its output still open. The group's number is
+ * the child's, and the child is not waited for before the session's end (reap, sess_free): until then no other
+ * process of the system can get that number, so the signal reaches this session's group or nobody. A child that
+ * could not make its group is on its way out, and is signalled alone.
  */
 static void sess_signal(struct sess *s, int sig)
 {
-	if (s->pgid <= 0) {
-		if (s->pid > 0)
-			kill(s->pid, sig);
-		return;
-	}
-	for (struct sess *t = sess; s->pid < 0 && t < sess + MAX_SESS; t++)
-		if (t->used && t != s && t->pid == s->pgid)
-			return;
-	killpg(s->pgid, sig);
+	if (s->pgid > 0)
+		killpg(s->pgid, sig);
+	else if (s->pid > 0)
+		kill(s->pid, sig);
 }
 
+/* The session is over, and nothing is sent to its command's group any more: the child is waited for, now or when it has ended. */
 static void sess_free(struct sess *s)
 {
 	sess_shut(s);
+	if (s->pid > 0 && waitpid(s->pid, NULL, WNOHANG) != s->pid) {
+		if (strays == stray_cap && !(stray = realloc(stray, (stray_cap = stray_cap ? 2 * stray_cap : 16) * sizeof(*stray))))
+			xe_die("out of memory");
+		stray[strays++] = s->pid;
+	}
 	free(s->start);
 	s->used = 0;
 }
@@ -209,7 +213,7 @@ static void child(int report, const char *tty, const int fd[3], const char *cwd,
 
 /*
  * The child has said what kept it from its exec, or its exec has closed the pipe: the session is one that was not
- * started (XE_SPAWN_ERRNO, and the child, which is exiting, is nobody's to wait for), or one whose command runs.
+ * started (XE_SPAWN_ERRNO; the child is exiting), or one whose command runs.
  */
 static void sess_report(struct sess *s)
 {
@@ -219,11 +223,8 @@ static void sess_report(struct sess *s)
 	if (n < 0 && (errno == EAGAIN || errno == EINTR))
 		return;
 	shut(&s->report);
-	if (n == sizeof(e)) {
+	if (n == sizeof(e))
 		sess_fail(s, XE_SPAWN_ERRNO, (uint32_t)e);
-		s->pid = -1;
-		s->pgid = 0;
-	}
 }
 
 /*
@@ -357,32 +358,57 @@ static void mount_done(int status)
 	}
 }
 
+/*
+ * A child has ended. A command's is seen and left as it is (waitid, WNOWAIT): how it ended is read when it is waited
+ * for, at its session's end (sess_exit), so that the number of its process group stays the session's to signal.
+ */
 static void reap(void)
 {
 	char drop[64];
 	int status;
-	pid_t pid;
 
 	while (read(chld[0], drop, sizeof(drop)) > 0)
 		;
-	while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
-		if (pid == mount_pid) {
-			mount_done(status);
+	if (mount_pid > 0 && waitpid(mount_pid, &status, WNOHANG) == mount_pid)
+		mount_done(status);
+	for (struct sess *s = sess; s < sess + MAX_SESS; s++) {
+		siginfo_t info;
+
+		if (!s->used || s->pid <= 0 || s->over)
 			continue;
-		}
-		for (struct sess *s = sess; s < sess + MAX_SESS; s++) {
-			if (!s->used || s->pid != pid)
-				continue;
-			if (s->report >= 0)	/* gone before or at its exec: it may have said why */
-				sess_report(s);
-			if (s->pid != pid)
-				continue;
-			s->pid = -1;
-			s->over = 1;
-			s->kind = s->timed_out ? XE_TIMED_OUT : WIFEXITED(status) ? XE_EXITED : XE_SIGNALED;
-			s->value = s->timed_out ? 0 : WIFEXITED(status) ? (uint32_t)WEXITSTATUS(status) : (uint32_t)WTERMSIG(status);
-		}
+		memset(&info, 0, sizeof(info));	/* (with no child that has ended, waitid may leave it as it is) */
+		if (waitid(P_PID, (id_t)s->pid, &info, WEXITED | WNOHANG | WNOWAIT) || info.si_pid != s->pid)
+			continue;
+		if (s->report >= 0)	/* gone before or at its exec: it may have said why */
+			sess_report(s);
+		if (!s->over)
+			s->gone = s->over = 1;
 	}
+	for (size_t i = 0; i < strays;) {
+		if (waitpid(stray[i], NULL, WNOHANG))
+			stray[i] = stray[--strays];
+		else
+			i++;
+	}
+}
+
+/* The session's last frame. A command that ran is waited for here, which says how it ended. */
+static void sess_exit(struct sess *s)
+{
+	uint8_t p[8];
+	int status;
+
+	if (s->gone) {
+		if (waitpid(s->pid, &status, WNOHANG) != s->pid)
+			xe_die("the command of session %u had ended, and is not there to wait for", (unsigned)s->sid);
+		s->pid = 0;
+		s->kind = s->timed_out ? XE_TIMED_OUT : WIFEXITED(status) ? XE_EXITED : XE_SIGNALED;
+		s->value = s->timed_out ? 0 : WIFEXITED(status) ? (uint32_t)WEXITSTATUS(status) : (uint32_t)WTERMSIG(status);
+	}
+	xe_put32(p, s->kind);
+	xe_put32(p + 4, s->value);
+	xe_ctl(&chan, XE_EXIT, 0, s->sid, p, 8);
+	sess_free(s);
 }
 
 static void sess_timeout(struct sess *s)
@@ -390,18 +416,16 @@ static void sess_timeout(struct sess *s)
 	s->deadline = 0;
 	if (s->report >= 0)
 		sess_report(s);
-	if (s->pid > 0 && s->report >= 0) {	/* not at its exec yet, and maybe held where no signal reaches it: not waited for */
-		sess_signal(s, SIGKILL);
-		sess_fail(s, XE_TIMED_OUT, 0);
-		s->pid = -1;
-		s->pgid = 0;
-	} else if (s->pid > 0) {
-		s->timed_out = 1;	/* said when the command has been waited for */
+	if (s->over) {	/* the command ended in time; what it left running still has its output open, and ends here */
 		sess_signal(s, SIGKILL);
 		sess_shut(s);
-	} else if (!s->over) {
+	} else if (!s->pid) {	/* not started */
 		sess_fail(s, XE_TIMED_OUT, 0);
-	} else {	/* the command ended in time; what it left running still has its output open, and ends here */
+	} else if (s->report >= 0) {	/* not at its exec yet, and maybe held where no signal reaches it: its end is not waited for */
+		sess_signal(s, SIGKILL);
+		sess_fail(s, XE_TIMED_OUT, 0);
+	} else {
+		s->timed_out = 1;	/* said when the command has ended */
 		sess_signal(s, SIGKILL);
 		sess_shut(s);
 	}
@@ -431,7 +455,7 @@ static void sess_pump(struct sess *s)
 		shut(&s->fd[XE_STDIN]);
 	for (int k = XE_STDOUT; k <= XE_STDERR; k++) {
 		struct xe_stream *o = &s->st[k];
-		int ended = s->pty && s->pid < 0;	/* a terminal's end: its command has ended and what it wrote is read */
+		int ended = s->pty && s->gone;	/* a terminal's end: its command has ended and what it wrote is read */
 
 		while (s->fd[k] >= 0 && xe_stream_room(o) && (ended || xe_ev_ready(s->fd[k]) & XE_IN)) {
 			n = xe_stream_fill(o, s->fd[k]);
@@ -447,14 +471,8 @@ static void sess_pump(struct sess *s)
 			xe_ctl(&chan, XE_CLOSE, (uint8_t)k, s->sid, NULL, 0);
 		}
 	}
-	if (s->over && s->st[XE_STDOUT].closed && s->st[XE_STDERR].closed) {
-		uint8_t p[8];
-
-		xe_put32(p, s->kind);
-		xe_put32(p + 4, s->value);
-		xe_ctl(&chan, XE_EXIT, 0, s->sid, p, 8);
-		sess_free(s);
-	}
+	if (s->over && s->st[XE_STDOUT].closed && s->st[XE_STDERR].closed)
+		sess_exit(s);
 }
 
 static uint32_t next_data(void *ctx, uint8_t *payload, uint8_t *stream, uint32_t *sid)
@@ -686,7 +704,7 @@ int main(int argc, char **argv)
 			else if (s->fd[XE_STDIN] >= 0)
 				xe_ev_set(s->fd[XE_STDIN], s->st[XE_STDIN].len ? XE_OUT : 0);
 			/* (a terminal whose command has ended is read without waiting: sess_pump) */
-			if (s->pty && s->pid < 0 && s->fd[XE_STDOUT] >= 0 && xe_stream_room(&s->st[XE_STDOUT]))
+			if (s->pty && s->gone && s->fd[XE_STDOUT] >= 0 && xe_stream_room(&s->st[XE_STDOUT]))
 				next = now;
 			if (s->over && s->st[XE_STDOUT].closed && s->st[XE_STDERR].closed)
 				next = now;
@@ -696,7 +714,7 @@ int main(int argc, char **argv)
 		}
 		xe_ev_set(chld[0], XE_IN);
 		xe_ev_set(chan.fd, XE_IN | (sendable ? XE_OUT : 0));
-		xe_ev_wait(!next ? -1 : next > now ? (int)(next - now) : 0);
+		xe_ev_wait(xe_wait_ms(now, next));
 
 		if (ending) {
 			for (struct sess *s = sess; s < sess + MAX_SESS; s++)
