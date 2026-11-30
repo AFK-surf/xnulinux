@@ -35,7 +35,9 @@ import sys
 
 UUID = re.compile(r'[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\Z')
 FIRMWARE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*\Z')	# no "..", no leading "/"
-HEX = re.compile(r'([0-9a-f]{2})+\Z')
+# a SHA-256 dm-verity tree's: the root hash is 32 bytes, the salt 1 to 32, both in lower-case hexadecimal
+ROOT_HASH = re.compile(r'[0-9a-f]{64}\Z')
+SALT = re.compile(r'([0-9a-f]{2}){1,32}\Z')
 # what xnu.ko's parameter takes between its quotes: printable ASCII, and neither a quote nor a backslash
 BOOTARGS = re.compile(r'[ !#-\[\]-~]*\Z')
 
@@ -72,11 +74,12 @@ def settings(b):
     for k in ('root_uuid', 'boot_uuid', 'preboot_uuid'):
         if type(b[k]) is not str or not UUID.match(b[k]):
             fail('%s is not a UUID' % k)
-    if type(b['bootargs']) is not str or not BOOTARGS.match(b['bootargs']) or len(b['bootargs']) > 900:
-        fail('bootargs is not a line of boot arguments')
+    # XNU's command line is 1024 bytes with its end: 768 leaves room for droidvm-display-hz and for what xnu.ko adds
+    if type(b['bootargs']) is not str or not BOOTARGS.match(b['bootargs']) or len(b['bootargs']) > 768:
+        fail('bootargs is not a line of boot arguments of 768 characters at most')
     out = {'IMAGE': b['image'], 'TRUSTCACHE': b['trustcache'] or '', 'ROOT_UUID': b['root_uuid'], 'BOOT_UUID': b['boot_uuid'],
            'PREBOOT_UUID': b['preboot_uuid'], 'CPUS': str(integer(b['cpus'], 'cpus', 1, 32)),
-           'RAM_MB': str(integer(b['ram_mb'], 'ram_mb', 256, 1 << 20)), 'BOOTARGS': b['bootargs']}
+           'RAM_MB': str(integer(b['ram_mb'], 'ram_mb', 256, 57343)), 'BOOTARGS': b['bootargs']}	# (xnu.ko takes less than 56 GiB)
     d = b['display']
     if d is None:
         out['FB_WIDTH'] = out['FB_HEIGHT'] = '0'
@@ -89,10 +92,10 @@ def settings(b):
     if 'golden_verity' in b:
         g = b['golden_verity']
         members(g, 'golden_verity', ('root_hash', 'salt', 'data_blocks'))
-        for k in ('root_hash', 'salt'):
-            if type(g[k]) is not str or not HEX.match(g[k]):
-                fail('golden_verity.%s is not lower-case hexadecimal bytes' % k)
-        integer(g['data_blocks'], 'golden_verity.data_blocks', 1, 1 << 40)
+        for k, form, what in (('root_hash', ROOT_HASH, '32 bytes'), ('salt', SALT, '1 to 32 bytes')):
+            if type(g[k]) is not str or not form.match(g[k]):
+                fail('golden_verity.%s is not %s in lower-case hexadecimal' % (k, what))
+        integer(g['data_blocks'], 'golden_verity.data_blocks', 1, 16777216)	# of 4 KiB: 64 GiB at most
     return out
 
 

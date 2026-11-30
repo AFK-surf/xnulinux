@@ -81,10 +81,19 @@ class BootBundle(unittest.TestCase):
     def test_golden_verity_is_checked_and_not_used(self):
         g = {'root_hash': 'ab' * 32, 'salt': 'cd' * 32, 'data_blocks': 16777216}
         self.assertEqual(self.settings(dict(GOOD, golden_verity=g)), self.settings(GOOD))
-        self.refused(lambda b: b.update(golden_verity=dict(g, root_hash='XYZ')), 'golden_verity.root_hash')
+        self.assertEqual(self.settings(dict(GOOD, golden_verity=dict(g, salt='cd', data_blocks=1))), self.settings(GOOD))
+        for bad in 'XYZ', 'ab' * 31, 'ab' * 33, 'AB' * 32, 'ab' * 31 + 'a':	# a SHA-256: 32 bytes, in lower case
+            self.refused(lambda b: b.update(golden_verity=dict(g, root_hash=bad)), 'golden_verity.root_hash is not 32 bytes')
+        for bad in '', 'c', 'cdc', 'cd' * 33, 'CD':	# 1 to 32 bytes
+            self.refused(lambda b: b.update(golden_verity=dict(g, salt=bad)), 'golden_verity.salt is not 1 to 32 bytes')
         self.refused(lambda b: b.update(golden_verity=dict(g, data_blocks=0)), 'golden_verity.data_blocks')
+        self.refused(lambda b: b.update(golden_verity=dict(g, data_blocks=16777217)), 'golden_verity.data_blocks is not a whole number from 1 to 16777216')
         self.refused(lambda b: b.update(golden_verity=dict(g, extra=1)), 'does not know: extra')
         self.refused(lambda b: b.update(golden_verity={'root_hash': 'ab'}), 'golden_verity has no salt')
+
+    def test_the_most_that_is_taken(self):
+        s = self.settings(dict(GOOD, ram_mb=57343, bootargs='a' * 768))
+        self.assertEqual((s['RAM_MB'], s['BOOTARGS']), ('57343', 'a' * 768))
 
     def test_what_is_printed_is_one_shell_word_each(self):
         s = self.settings(dict(GOOD, bootargs="a=1 b=$(reboot) c=`id` d='x' ; e"))
@@ -107,6 +116,9 @@ class BootBundle(unittest.TestCase):
         self.refused(lambda b: b.update(cpus='4'), 'cpus is not')
         self.refused(lambda b: b.update(cpus=4.0), 'cpus is not')
         self.refused(lambda b: b.update(ram_mb=True), 'ram_mb is not')
+        self.refused(lambda b: b.update(ram_mb=255), 'ram_mb is not')
+        self.refused(lambda b: b.update(ram_mb=57344), 'ram_mb is not a whole number from 256 to 57343')	# 56 GiB: xnu.ko refuses it
+        self.refused(lambda b: b.update(bootargs='a' * 769), 'bootargs is not a line of boot arguments of 768 characters at most')
         self.refused(lambda b: b.update(bootargs='a="b"'), 'bootargs is not a line')
         self.refused(lambda b: b.update(bootargs='a\nb'), 'bootargs is not a line')
         self.refused(lambda b: b.update(bootargs='a\\b'), 'bootargs is not a line')
