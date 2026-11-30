@@ -10,13 +10,22 @@
 # -uw for launchctl's remount, so /sbin/fsck (which launchctl runs first, on a read-only root) remounts it read-write as
 # PureDarwin's HFS images do. Nothing checks the disk, here or before a boot (xnulinux-boot.sh runs no fsck.hfsplus).
 #   mk-puredarwin-disk.sh ROOT.tar.gz OUT.img [SIZE (1g)]   prints the disk's configuration for xnulinux-boot.sh (MAC_CONF):
-#   ROOT_UUID and BOOT_UUID, the partition's GUID
+#   ROOT_UUID and BOOT_UUID, the partition's GUID (optional DISK_UUID sets a deterministic partition GUID)
 set -euo pipefail
 ROOT=$1 OUT=$2 SIZE=${3:-1g}
+if [ -n "${DISK_UUID:-}" ]; then
+  uuid=$(printf '%s' "$DISK_UUID" | tr a-z A-Z)
+  if [[ ! "$uuid" =~ ^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$ ]]; then
+    echo "DISK_UUID=$DISK_UUID: expected XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX" >&2
+    exit 1
+  fi
+else
+  uuid=""
+fi
 M=$(mktemp -d); D="$OUT.dmg"
 rm -f "$D"
 if [ "$(uname -s)" = Linux ]; then
-  uuid=$(tr a-z A-Z < /proc/sys/kernel/random/uuid)
+  [ -n "$uuid" ] || uuid=$(tr a-z A-Z < /proc/sys/kernel/random/uuid)
   truncate -s "$(echo "$SIZE" | tr a-z A-Z)" "$D"
   sgdisk -o -n 1:2048:0 -t 1:af00 -c 1:PureDarwin -u 1:"$uuid" "$D" >/dev/null
   sudo modprobe hfsplus
@@ -51,8 +60,51 @@ sudo install -m 755 -o 0 -g 0 "$F" "$M/sbin/fsck"; rm -f "$F"
 if [ "$(uname -s)" = Linux ]; then
   sync; sudo umount "$M"; sudo losetup -d "$L"; trap - EXIT; rmdir "$M"
 else
-  P=$(mktemp); diskutil info -plist "$M" > "$P"; uuid=$(plutil -extract DiskUUID raw "$P"); rm -f "$P"
+  if [ -z "$uuid" ]; then
+    P=$(mktemp); diskutil info -plist "$M" > "$P"; uuid=$(plutil -extract DiskUUID raw "$P"); rm -f "$P"
+  fi
   sync; hdiutil detach -quiet "$M"; trap - EXIT; rmdir "$M"
+  if [ -n "${DISK_UUID:-}" ]; then
+    python3 - "$D" "$uuid" <<'PY'
+import struct, sys, uuid, zlib
+
+HFS_PLUS = uuid.UUID('48465300-0000-11AA-AA11-00306543ECAC').bytes_le
+img, want = sys.argv[1], uuid.UUID(sys.argv[2]).bytes_le
+
+
+def patch_gpt(f, hdr_lba):
+    f.seek(hdr_lba * 512)
+    hdr = bytearray(f.read(512))
+    if hdr[:8] != b'EFI PART':
+        sys.exit(f'{img}: invalid GPT header at LBA {hdr_lba}')
+    hsize, = struct.unpack_from('<I', hdr, 12)
+    alt_lba, = struct.unpack_from('<Q', hdr, 32)
+    part_lba, count, psize = struct.unpack_from('<QII', hdr, 72)
+    f.seek(part_lba * 512)
+    table = bytearray(f.read(count * psize))
+    found = 0
+    for i in range(count):
+        off = i * psize
+        if table[off:off + 16] == HFS_PLUS:
+            table[off + 16:off + 32] = want
+            found += 1
+    if found != 1:
+        sys.exit(f'{img}: expected 1 Apple HFS+ partition at LBA {hdr_lba}, found {found}')
+    f.seek(part_lba * 512)
+    f.write(table)
+    struct.pack_into('<I', hdr, 88, zlib.crc32(table) & 0xffffffff)
+    struct.pack_into('<I', hdr, 16, 0)
+    struct.pack_into('<I', hdr, 16, zlib.crc32(hdr[:hsize]) & 0xffffffff)
+    f.seek(hdr_lba * 512)
+    f.write(hdr)
+    return alt_lba
+
+
+with open(img, 'r+b') as f:
+    alt_lba = patch_gpt(f, 1)
+    patch_gpt(f, alt_lba)
+PY
+  fi
 fi
 mv "$D" "$OUT"
 printf 'ROOT_UUID=%s\nBOOT_UUID=%s\n' "$uuid" "$uuid"
