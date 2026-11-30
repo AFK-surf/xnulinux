@@ -5,7 +5,8 @@
 // the same evdev-to-report translation. Its events come from the host instead of virtio-input: Linux evdev records
 // {u16 type, u16 code, s32 value} that tools/hosted/xnu-input.py appends to xnu.ko's input_in file, read through the hosted
 // kernel's upcall (linux64_input_read, bsd/kern/linux64_host.c). Keys (EV_KEY codes below 0x100) go to the keyboard; buttons,
-// absolute X/Y (0..32767 across the screen) and the wheel to the tablet; SYN_REPORT ends a frame.
+// absolute X/Y (0..32767 across the screen) and the wheel to the tablet; SYN_REPORT ends a frame. Without input_in the host
+// says so (-ENODEV) and the polling thread ends: the devices stay registered, idle.
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
@@ -233,11 +234,18 @@ void XnuInput::pollThread(void *self, wait_result_t)
   XnuInput *input = static_cast<XnuInput *>(self);
   for (;;) {
     long bytes = linux64_input_read(input->fEvents, sizeof(input->fEvents));
+    if (bytes < 0) {
+      // -ENODEV: the host has no input source (no input_in), and none will come; another error is the source's. Either
+      // way the polling ends here; the devices stay, so the system still sees a keyboard (no Keyboard Setup Assistant).
+      IOLog("XnuInput: no more events from the host (%ld): polling stops\n", bytes);
+      break;
+    }
     for (long i = 0; i + 8 <= bytes; i += 8)
       input->event(input->fEvents[i / 8]);
     if (bytes < static_cast<long>(sizeof(input->fEvents)))
       IOSleep(pollMs);
   }
+  thread_terminate(current_thread());
 }
 
 // Module start/stop for the collection's kext entry; the driver starts through IOKit matching.
