@@ -64,6 +64,9 @@ alongside `sysctl machdep.cpu` (`ARM processor`, `hw.cpufamily: 0`, `hw.ncpu: 4`
   Linux side (`fki-ko/fki_chan.c`). What is written to `/dev/xnu-chan0` is typed into the hosted console.
   `/dev/xnu-chan1` is the other end of the hosted system's `/dev/xnuchan1` (`kexts/XnuChan`), for one process on
   each side: a ring of bytes each way, and nothing polls either end (the side that waits is woken by the other).
+- **Commands**: over that second channel the host runs commands in the hosted system: `xnu-broker` on the Linux side
+  gives its processes a socket, `xnu-agentd` in the hosted system runs each command in the user's launchd session, with
+  pipes or a terminal, signals, a time limit and an exact account of how it ended ([docs/agent.md](docs/agent.md)).
 - **GPU**: Metal in the hosted macOS runs on `gpu/xnu-cpu-metal` (metal2vulkan over Vulkan). Vulkan reaches the Linux
   host's GPU through the DRM bridge (`kexts/XnuDrm` → host call → `gpu/xnu-drm/xnudrmd` → the Linux render node), using
   Mesa's Venus driver; without a supported DRM bridge backend it falls back to Mesa lavapipe on the CPU.
@@ -151,6 +154,7 @@ The Linux side and the XNU side are kept apart by license and meet only at FKI. 
 | `gpu/venus/` | GPL-2.0-only; patches MIT | Build scripts and tests; the patches to Mesa and virglrenderer are under their upstream license (MIT) |
 | `gpu/xnu-cpu-metal/patches/` | upstream's | Patches to Mesa (MIT) and metal2vulkan (GPL-2.0-or-later) |
 | `scripts/`, `tools/`, `tests/`, `docs/` | GPL-2.0-only | Build, disk, boot, debugging and test tools; documentation |
+| `tools/agent/` | GPL-2.0-only, MIT | `xnu-broker`, `xnu-agentd` and the workspace's helper are GPL; the protocol's header and the code both ends share (`xnu_exec.h`, `xnu_exec.c`, `chan_dev.c`) are MIT |
 
 `xnu.ko` is on the XNU side of the line: it runs XNU's code in its own address space, so it is APSL-2.0 like XNU, and
 Linux reports it as a non-GPL module (`MODULE_LICENSE("Proprietary")`, which taints the kernel as ZFS does). It must not
