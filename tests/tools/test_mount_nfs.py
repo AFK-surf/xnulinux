@@ -286,9 +286,9 @@ class MountNfsTest(unittest.TestCase):
         self.assertEqual(d['mntfrom'], '192.168.77.1:/workspace')
 
     def test_full_options_and_flags(self):
-        # NFSv4 accepts default locks or locallocks (XNU nfs_vfsops.c rejects nolocks on v4 with EINVAL).
+        # NFSv4 only accepts default / locks (lock_mode=0); XNU nfs_vfsops.c rejects both nolocks and locallocks on v4 with EINVAL.
         res, raw = self.run_cli(
-            '-o', 'vers=4.0,tcp,port=12049,ro,nosuid,nodev,soft,intr,locallocks',
+            '-o', 'vers=4.0,tcp,port=12049,ro,nosuid,nodev,soft,intr,locks',
             '-o', 'rsize=65536,wsize=32768,timeo=65,retrans=3,sec=sys,actimeo=5',
             '192.168.77.1:/srv/work/sub', '/mnt/ws',
         )
@@ -305,7 +305,7 @@ class MountNfsTest(unittest.TestCase):
         self.assertEqual(d['wsize'], 32768)
         self.assertEqual(d['acregmin'], (5, 0))
         self.assertEqual(d['acdirmax'], (5, 0))
-        self.assertEqual(d['lock_mode'], 2)
+        self.assertEqual(d['lock_mode'], 0)
         self.assertEqual(d['security'], [1])
         self.assertEqual(d['socket_type'], 'tcp')
         self.assertEqual(d['nfs_port'], 12049)
@@ -323,6 +323,12 @@ class MountNfsTest(unittest.TestCase):
         self.assertEqual(d['lock_mode'], 1)
         self.assertEqual(d['socket_type'], 'udp')
         self.assertEqual(d['mount_port'], 20048)
+
+        res2, raw2 = self.run_cli('-o', 'vers=3,tcp,locallocks', '192.168.77.1:/export', '/mnt/v3')
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        d2 = decode_mount_xdr(raw2)
+        self.assertEqual(d2['nfs_version'], 3)
+        self.assertEqual(d2['lock_mode'], 2)
 
     def test_ipv6_bracketed_root_export(self):
         res, raw = self.run_cli('-o', 'vers=4.0,tcp,port=2049', '[::1]:/', '/workspace')
