@@ -99,7 +99,7 @@ host() {	# a host after its boot: fki.ko loaded by its unit (unless FKI=no), not
   for c in 0 1 2 3; do mkdir -p "$R/sys/devices/system/cpu/cpu$c/cpuidle/state1"; echo 0 > "$R/sys/devices/system/cpu/cpu$c/cpuidle/state1/disable"; done
   echo f > "$R/proc/irq/default_smp_affinity"; echo f > "$R/proc/irq/1/smp_affinity"; echo 3 > "$R/proc/irq/2/smp_affinity"
   printf 'ROOT_UUID=11111111-2222-3333-4444-555555555555\nBOOT_UUID=66666666-7777-8888-9999-000000000000\n' > "$R/var/tmp/mac.conf"
-  mkdir -p "$R/lib/modules/$(uname -r)/build"
+  mkdir -p "$R/lib/modules/$(uname -r)/build"; : > "$R/lib/modules/$(uname -r)/build/Module.symvers"	# no fki in vmlinux
   : > "$T/ring"; : > "$T/klog"; : > "$T/calls"; rm -f "$T/conlevel" "$T/no-srcversion"; echo "${1:-run}" > "$T/scenario"
   [ "${FKI:-}" = no ] || insmod fki-ko/fki.ko carve_base=0x200000000 carve_mb=8156
 }
@@ -183,6 +183,11 @@ check '... and xnu.ko is built against the kernel alone and loaded' \
 FKI=no host; builtin; boot; s=$?; boot stop
 check 'fki built in, without parameters (no /sys/module entry): the same' \
   [ $s = 0 -a "$(grep -c 'fki-ko' "$T/calls")$(grep -c '^make .*M=.*/xnu-ko modules$' "$T/calls")$(grep -c '^insmod xnu-ko/xnu.ko ' "$T/calls")" = 011 ]
+
+# ---- no headers of the running kernel (no Module.symvers)
+host; rm "$R/lib/modules/$(uname -r)/build/Module.symvers"; boot; s=$?
+check 'no Module.symvers: the start fails before any build, saying which file' \
+  [ $s != 0 -a "$(grep -c '^make ' "$T/calls")" = 0 -a "$(grep -c 'Module.symvers' "$T/out")" != 0 ]
 
 # ---- fki.ko not loaded, on a kernel without srcversions (both sides empty)
 FKI=no host; : > "$T/no-srcversion"; boot; s=$?; boot stop

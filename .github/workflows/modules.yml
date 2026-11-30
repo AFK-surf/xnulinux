@@ -44,7 +44,9 @@ jobs:
         # xnulinux meets a host only at fki.h (AGENTS.md). The name is split so that this file does not match itself.
         run: |
           name='l4''h'
-          if git ls-files | grep -i "$name"; then
+          paths=$(git ls-files -- ":(icase)*${name}*")
+          if [ -n "$paths" ]; then
+            printf '%s\n' "$paths"
             echo "the name of an external project is in a path (above): host integrations live in their own project"; exit 1
           fi
           # -I: text files only (a short name matches bytes of the screenshots by chance); 1 is no match, above 1 an error

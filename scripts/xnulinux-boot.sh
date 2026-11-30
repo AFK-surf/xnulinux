@@ -61,10 +61,8 @@ build() {	# a module; on failure its compiler errors, modpost's, and what make s
 # fki built into the host kernel: vmlinux exports its symbols (the kernel's Module.symvers says so whether or not the
 # driver has parameters, the only case it has a /sys/module entry). There is then no fki.ko to build or load, and a
 # built-in fki of another FKI version is refused by xnu.ko's version check instead of an insmod of fki.ko that collides
-# with the kernel's symbols.
-FKI_BUILTIN=; if awk '$2 == "fki_version" && $3 == "vmlinux" { f = 1 } END { exit !f }' "$K/Module.symvers" 2>/dev/null; then
-  FKI_BUILTIN=1
-fi
+# with the kernel's symbols. Without a Module.symvers there are no headers to build against: the start stops here.
+FKI_BUILTIN=$(awk '$2 == "fki_version" && $3 == "vmlinux" { print 1; exit }' "$K/Module.symvers")
 if [ -n "$FKI_BUILTIN" ]; then
   build xnu-ko
 else
