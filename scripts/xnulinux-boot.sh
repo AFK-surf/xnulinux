@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
-# In the VM: boot the hosted macOS. Builds fki.ko and xnu.ko against the running kernel (stops on a compile error, never
-# boots stale modules), brings up the hosted system's network (xnu0) and GPU bridge (xnudrmd, when there is a render node),
+# In the VM: boot the hosted macOS. Builds fki.ko (unless the kernel has fki built in) and xnu.ko against the running
+# kernel (stops on a compile error, never boots stale modules), brings up the hosted system's network (xnu0) and GPU bridge (xnudrmd, when there is a render node),
 # and loads xnu.ko on the disk mk-macvm-disk.sh made. Returns once XNU is running; xnu.ko stays loaded until the hosted
 # system halts or `xnulinux-boot.sh stop` ends it.
 #
@@ -58,8 +58,15 @@ build() {	# a module; on failure its compiler errors, modpost's, and what make s
   local log; log=$(make -s -C "$K" M="$PWD/$1" ${2:-} modules 2>&1) ||
     { { echo "$log" | grep -iE "error|\*\*\*" || echo "$log" | tail -5; } | head -20 >&2; exit 1; }
 }
-build fki-ko
-build xnu-ko "KBUILD_EXTRA_SYMBOLS=$PWD/fki-ko/Module.symvers"
+# fki built into the host kernel (a /sys/module entry without initstate, which only a loadable module has): its symbols
+# are the kernel's own, and there is no fki.ko to build or load
+FKI_BUILTIN=; if [ -d /sys/module/fki ] && [ ! -e /sys/module/fki/initstate ]; then FKI_BUILTIN=1; fi
+if [ -n "$FKI_BUILTIN" ]; then
+  build xnu-ko
+else
+  build fki-ko
+  build xnu-ko "KBUILD_EXTRA_SYMBOLS=$PWD/fki-ko/Module.symvers"
+fi
 # XNU prints a lot (console lines, kprintf): to the ring buffer only (journalctl -k, scripts/vm-dmesg-shell.sh), not the
 # VM console, where a CPU printing waits for the console with interrupts off. Level 2, not 1: the console takes what is
 # below its level, and fki_log_alert's lines (an XNU panic, an XNU CPU gone silent) are KERN_ALERT (1)
@@ -76,7 +83,7 @@ if [ ! -d /sys/module/fki ]; then
 fi
 # (an fki.ko from before cpu_list has none: set -e must not stop here)
 CPULIST=$(tr -d '\n' 2>/dev/null < /sys/module/fki/parameters/cpu_list || true); [ -z "$CPULIST" ] || CARVE="$CARVE cpu_list=$CPULIST"
-if [ "$(cat /sys/module/fki/srcversion 2>/dev/null)" != "$(modinfo -F srcversion fki-ko/fki.ko)" ]; then
+if [ -z "$FKI_BUILTIN" ] && [ "$(cat /sys/module/fki/srcversion 2>/dev/null)" != "$(modinfo -F srcversion fki-ko/fki.ko)" ]; then
   sudo systemctl stop xnudrmd 2>/dev/null || true	# it holds fki's /dev/xnu-hostcall
   sudo rmmod fki 2>/dev/null || true
   sudo insmod fki-ko/fki.ko $CARVE ${FKI_ARGS:-}

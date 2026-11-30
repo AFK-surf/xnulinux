@@ -40,3 +40,10 @@ jobs:
           missing=$(git ls-files '*.c' '*.h' '*.cpp' '*.mm' '*.m' '*.rs' '*.S' '*.s' '*.sh' '*.py' '*.metal' '*.comp' '*Makefile' |
             while read -r f; do head -3 "$f" | grep -q SPDX-License-Identifier || echo "$f"; done)
           [ -z "$missing" ] || { echo "no SPDX-License-Identifier:"; echo "$missing"; exit 1; }
+      - name: The repository names no external hypervisor project
+        # xnulinux meets a host only at fki.h (AGENTS.md). The name is split so that this file does not match itself.
+        run: |
+          name='l4''h'
+          if git ls-files | grep -i "$name" || git grep -n -i "$name"; then
+            echo "the name of an external project is in the repository (above): host integrations live in their own project"; exit 1
+          fi

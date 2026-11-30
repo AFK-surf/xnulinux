@@ -65,7 +65,8 @@ EOF
 stub insmod <<'EOF'
 case $1 in
 *fki.ko)
-  mkdir -p "$R/sys/module/fki/parameters"; echo SRC1 > "$R/sys/module/fki/srcversion"; : > "$R/sys/module/fki/parameters/cpu_list"
+  mkdir -p "$R/sys/module/fki/parameters"; echo SRC1 > "$R/sys/module/fki/srcversion"; echo live > "$R/sys/module/fki/initstate"
+  : > "$R/sys/module/fki/parameters/cpu_list"
   for a in "$@"; do case $a in carve_base=*|carve_mb=*) echo "${a#*=}" > "$R/sys/module/fki/parameters/${a%%=*}";; esac; done
   exit 0;;
 esac
@@ -169,6 +170,15 @@ check "fki.ko not loaded at the start: loaded with its boot unit's carve-out, no
 FKI=no host; boot; boot stop
 check '... and with the default one where there is no such unit (and the start goes on)' \
   [ "$(grep -c '^insmod fki-ko/fki.ko carve_base=0x200000000 carve_mb=8156' "$T/calls")$(grep -c '^insmod xnu-ko/xnu.ko ' "$T/calls")" = 11 ]
+
+# ---- fki built into the host kernel: its /sys/module entry has parameters and no initstate or srcversion
+FKI=no host; mkdir -p "$R/sys/module/fki/parameters"; echo 0x200000000 > "$R/sys/module/fki/parameters/carve_base"
+echo 8156 > "$R/sys/module/fki/parameters/carve_mb"; : > "$R/sys/module/fki/parameters/cpu_list"
+boot; s=$?; boot stop
+check 'fki built in: the start runs, with neither a build nor a load of fki.ko' \
+  [ $s = 0 -a "$(grep -c 'fki-ko' "$T/calls")$(grep -c '^rmmod fki' "$T/calls")" = 00 ]
+check '... and xnu.ko is built against the kernel alone and loaded' \
+  [ "$(grep -c '^make .*M=.*/xnu-ko modules$' "$T/calls")$(grep -c '^insmod xnu-ko/xnu.ko ' "$T/calls")" = 11 ]
 
 # ---- the installer
 host; : > "$T/sudo-asks"
