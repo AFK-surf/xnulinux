@@ -35,7 +35,9 @@
  *           always has room for it and no stream holds up the channel for the others.
  *   CLOSE   the end of a stream. From its sender: no more bytes (stdin: the command reads end of file). From its
  *           receiver: no more are wanted (the command's descriptor is closed, as a pipe's reader closes it).
- *   SIGNAL  u32 signal, the hosted system's number: sent to the command's process group.
+ *   SIGNAL  u32 signal, the hosted system's number: sent to the command's process group. While the session waits
+ *           for the workspace it has no command yet: the signal is sent when it starts, but SIGKILL ends the session
+ *           there (XE_SIGNALED) and nothing is started.
  *   WINCH   u16 rows, cols, xpixel, ypixel: the terminal's new size.
  *   EXIT    u32 kind, u32 value: how the session ended, its last frame. XE_EXITED (the exit status), XE_SIGNALED (the
  *           signal), XE_SPAWN_ERRNO (the command was not started: the hosted system's errno of the chdir or the

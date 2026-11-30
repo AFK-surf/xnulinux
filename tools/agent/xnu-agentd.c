@@ -47,7 +47,7 @@ struct sess {
 	int used;
 	uint32_t sid;
 	pid_t pid;			/* 0: not started yet; -1: it has ended and was waited for, or is not waited for */
-	pid_t pgid;			/* the command's process group, which can outlive the command: 0 before it, and when it was not started */
+	pid_t pgid;			/* the command's process group, from the moment the child has made it; it can outlive the command. 0: none */
 	int report;			/* while the child is on its way to its exec: where it says what kept it from one */
 	int fd[XE_STREAMS];		/* the command's stdin (written here), stdout and stderr (read here); -1: closed */
 	int pty, slave;			/* a terminal: fd[XE_STDIN] and fd[XE_STDOUT] are its master */
@@ -106,23 +106,24 @@ static void out_shut(struct sess *s, int k)
 }
 
 /*
- * To the command's process group; to the child alone while it is not yet in a group of its own (before its exec).
- * The group gets it also after the command itself has ended and was waited for, as long as the session is there:
- * that is what it left running with its output still open. (The group's number is the command's process number,
- * which is nobody else's while the group has a member; should it be another session's command by now, it is not ours
- * to signal as this one's group.)
+ * To the command's process group, which the child made before the agent went on (sess_spawn): on its way to its exec
+ * or past it, whatever is in the group gets the signal. The group gets it also after the command itself has ended
+ * and was waited for, as long as the session is there: that is what it left running with its output still open.
+ * (The group's number is the command's process number, which is nobody else's while the group has a member; should
+ * it be another session's command by now, it is not ours to signal as this one's group.) A child that could not make
+ * its group is on its way out, and is signalled alone.
  */
 static void sess_signal(struct sess *s, int sig)
 {
-	if (s->pid > 0 && s->report >= 0) {
-		kill(s->pid, sig);
+	if (s->pgid <= 0) {
+		if (s->pid > 0)
+			kill(s->pid, sig);
 		return;
 	}
 	for (struct sess *t = sess; s->pid < 0 && t < sess + MAX_SESS; t++)
 		if (t->used && t != s && t->pid == s->pgid)
 			return;
-	if (s->pgid > 0)
-		killpg(s->pgid, sig);
+	killpg(s->pgid, sig);
 }
 
 static void sess_free(struct sess *s)
@@ -170,9 +171,10 @@ static int cloexec_pipe(int p[2])
  * process group, or with a terminal its own session with that terminal as the controlling one (TIOCSCTTY: on Darwin
  * the open alone does not make it that, and posix_spawn cannot ask), its three descriptors, and every other
  * descriptor closed but the pipe it reports on (the agent's are all below FD_SETSIZE, select's limit). Then a byte to
- * the pipe: from there on the agent does not wait for it, and it holds nothing of the agent's, neither the channel's
- * device, which one opener has, nor another command's pipes. Then what can take as long as a file server does: the
- * directory and the program. What failed is written to the pipe, which the exec closes otherwise.
+ * the pipe, 1 if all that was done (the group is there, and is what the agent signals from now on) and 0 if not: from
+ * there on the agent does not wait for it, and it holds nothing of the agent's, neither the channel's device, which
+ * one opener has, nor another command's pipes. Then what can take as long as a file server does: the directory and
+ * the program. What failed is written to the pipe, which the exec closes otherwise.
  * It starts with every signal blocked (sess_spawn) and takes them once its dispositions are the defaults.
  */
 static void child(int report, const char *tty, const int fd[3], const char *cwd, char **argv, char **envp)
@@ -194,7 +196,7 @@ static void child(int report, const char *tty, const int fd[3], const char *cwd,
 	for (t = 3; t < FD_SETSIZE; t++)
 		if (t != report)
 			close(t);
-	(void)!write(report, "", 1);
+	(void)!write(report, e ? "\0" : "\1", 1);
 	if (!e && *cwd && chdir(cwd))
 		e = errno;
 	if (!e) {
@@ -239,7 +241,7 @@ static void sess_spawn(struct sess *s)
 	int in[2] = { -1, -1 }, out[2] = { -1, -1 }, err[2] = { -1, -1 }, report[2] = { -1, -1 }, master = -1, e = 0;
 	sigset_t all, mask;
 	pid_t pid = -1;
-	char let_go;
+	char let_go = 0;
 
 	if (!argv)
 		xe_die("out of memory");
@@ -298,7 +300,8 @@ static void sess_spawn(struct sess *s)
 		sess_fail(s, XE_SPAWN_ERRNO, (uint32_t)e);
 		return;
 	}
-	s->pid = s->pgid = pid;
+	s->pid = pid;
+	s->pgid = let_go == 1 ? pid : 0;	/* (0: no group, and its error is on its way) */
 	s->report = report[0];
 	xe_nonblock_cloexec(s->report);
 	if (flags & XE_START_PTY) {
@@ -388,7 +391,7 @@ static void sess_timeout(struct sess *s)
 	if (s->report >= 0)
 		sess_report(s);
 	if (s->pid > 0 && s->report >= 0) {	/* not at its exec yet, and maybe held where no signal reaches it: not waited for */
-		kill(s->pid, SIGKILL);
+		sess_signal(s, SIGKILL);
 		sess_fail(s, XE_TIMED_OUT, 0);
 		s->pid = -1;
 		s->pgid = 0;
@@ -563,12 +566,14 @@ static int on_frame(void *ctx, const struct xe_frame *f)
 		n = xe_get32(f->data);
 		if (!xe_signal_ok(n))
 			return -1;
-		if (s->report >= 0)	/* (at its exec meanwhile: then to its process group) */
+		if (s->report >= 0)	/* (what kept it from its exec, if something did: then there is nothing to signal) */
 			sess_report(s);
-		if (!s->pid)
-			s->signal = (int)n;
-		else
+		if (s->pid)
 			sess_signal(s, (int)n);
+		else if (n == SIGKILL && s->waiting)	/* a command that is not to live is not started when the workspace is there */
+			sess_fail(s, XE_SIGNALED, SIGKILL);
+		else
+			s->signal = (int)n;
 		return 0;
 	default: {	/* XE_WINCH */
 		struct winsize ws = { xe_get16(f->data), xe_get16(f->data + 2), xe_get16(f->data + 4), xe_get16(f->data + 6) };

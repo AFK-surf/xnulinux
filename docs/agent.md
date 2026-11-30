@@ -52,7 +52,8 @@ When the hosted system halts, is stopped or its agent dies, the broker ends ever
 its device again and waits for the next agent; clients that connect meanwhile get their HELLO when it is there. A
 client that disconnects ends its command (SIGKILL to its process group), whether or not it had a time limit. A
 session's signals, and its end, reach the command's whole process group, also what the command left running after it
-exited with the session's output still open.
+exited with the session's output still open. A session that still waits for the workspace keeps a signal for its
+command's start, except SIGKILL: that ends it there (Signaled, 9), and no command is started for it.
 
 `xnu-broker` is started and stopped by whoever wants it; `scripts/xnulinux-boot.sh` does neither. It holds
 `/dev/xnu-chan1` open, and with it the fki module: stop it before fki is unloaded or loaded anew (a start of the
@@ -86,8 +87,10 @@ and mounts `server:export` at `/workspace` with `vers=4.0,tcp,port=2049,noacl,no
 network the hosted system is directly on (the host's end of its link), and the generation, the number of the lease
 this workspace belongs to, must not be lower than the highest one mounted before (kept in
 `/var/db/xnulinux/workspace.generation`): an old configuration put back mounts nothing. A higher one takes the place
-of the workspace mounted before it, which is unmounted by force; anything else mounted at `/workspace` is left alone
-and nothing is mounted over it. One call does this at a time.
+of the workspace mounted before it, which is unmounted by force. The helper unmounts only what it has mounted itself:
+when `mount_nfs` has succeeded it writes `server:export` to `/var/db/xnulinux/workspace.mounted`, and what is at
+`/workspace` must be that. Anything else mounted there, another NFS mount too, is left alone (EBUSY) and nothing is
+mounted over it. One call does this at a time.
 
 The host writes `/etc/xnulinux/workspace.conf`, as root, when it gives the hosted system to somebody, and before it
 lets that somebody's commands in: the file is root's and only root's to write, and the helper takes it as true.

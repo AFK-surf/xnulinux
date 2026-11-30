@@ -206,6 +206,13 @@ class Case(unittest.TestCase):
         self.closers.append(l)
         return l
 
+    def gated_mount_helper(self):
+        """A workspace helper that returns when the test lets it: a session that waits for it reads no stdin meanwhile."""
+        os.mkfifo(self.path('gate'))
+        with open(self.path('mount-helper'), 'w') as f:
+            f.write('#!/bin/sh\necho called >> mount.calls\nread go < gate\nexit 0\n')
+        os.chmod(self.path('mount-helper'), 0o755)
+
     def at_gate(self, name='gate'):
         """What reads the FIFO has come to it (it was started: what is left is its way to its open). The end to let it go with."""
         end = time.monotonic() + TIMEOUT
@@ -339,13 +346,6 @@ class AgentTest(Case):
         self.assertNotEqual(e, self.agent_epoch, 'a new open has a new epoch')
         self.assertEqual(self.sh('echo again'), (b'again\n', b'', (EXITED, 0)))
 
-    def gated_mount_helper(self):
-        """A workspace helper that returns when the test lets it: a session that waits for it reads no stdin meanwhile."""
-        os.mkfifo(self.path('gate'))
-        with open(self.path('mount-helper'), 'w') as f:
-            f.write('#!/bin/sh\necho called >> mount.calls\nread go < gate\nexit 0\n')
-        os.chmod(self.path('mount-helper'), 0o755)
-
     def test_stdin_beyond_the_window_breaks_the_protocol(self):
         self.gated_mount_helper()
         self.addCleanup(self.open_gate)
@@ -474,6 +474,52 @@ class AgentTest(Case):
         self.link.send(CLOSE, 1, STDOUT)
         self.open_gate()
         self.assertEqual(self.link.rest(1), (b'', b'', [STDERR], (SIGNALED, signal.SIGPIPE)))
+
+    def test_kill_while_the_workspace_is_waited_for_ends_the_session_there(self):
+        self.gated_mount_helper()
+        self.link.send(START, 1, 0, start(['/bin/sh', '-c', 'echo ran > started.1'], flags=WORKSPACE))
+        self.link.send(START, 2, 0, start(['/bin/sh', '-c', 'echo ran'], flags=WORKSPACE))
+        self.link.send(SIGNAL, 1, 0, struct.pack('<I', 9))	# as the broker says it for a client that went away:
+        for k in (STDIN, STDOUT, STDERR):	# the signal, and the end of its three streams
+            self.link.send(CLOSE, 1, k)
+        while True:	# the session's end, while the helper has not returned: there is no command to start and kill
+            f = self.link.recv()
+            self.assertEqual(f[2], 1)
+            if f[0] == EXIT:
+                break
+        self.assertEqual(struct.unpack('<II', f[3]), (SIGNALED, 9))
+        self.open_gate()
+        out, err, ends, how = self.link.rest(2)	# who waited with it is not touched
+        self.assertEqual((out, err, sorted(ends), how), (b'ran\n', b'', [STDOUT, STDERR], (EXITED, 0)))
+        self.assertFalse(os.path.exists(self.path('started.1')))
+        with open(self.path('mount.calls')) as f:
+            self.assertEqual(f.read(), 'called\n')
+
+    def test_another_signal_while_the_workspace_is_waited_for_is_kept_for_the_command(self):
+        self.gated_mount_helper()
+        self.link.send(START, 1, 0, start(['/bin/sleep', '1000'], flags=WORKSPACE))
+        self.link.send(SIGNAL, 1, 0, struct.pack('<I', 15))
+        self.assertEqual(self.sh('echo meanwhile', sid=2)[0], b'meanwhile\n')	# (the signal was read: the session is still there)
+        self.open_gate()
+        self.assertEqual(self.link.rest(1)[3], (SIGNALED, 15))
+
+    def held_with_a_child(self, sid):
+        """A command whose exec waits, with a process of its group beside it already: that process's pid."""
+        os.mkfifo(self.path('exec-gate'))
+        os.symlink('/bin/echo', self.path('held-before-exec-with-a-child'))
+        self.link.send(START, sid, 0, start([self.path('held-before-exec-with-a-child'), 'ran']))
+        return int(self.link.line(sid))	# (it says so itself, on the session's stdout)
+
+    def test_signal_reaches_the_group_before_the_exec_is_known(self):
+        pid = self.held_with_a_child(1)
+        self.link.send(SIGNAL, 1, 0, struct.pack('<I', 9))
+        self.assertEqual(self.link.rest(1)[3], (SIGNALED, 9))
+        self.wait_gone(pid)
+
+    def test_the_group_ends_with_the_broker_before_the_exec_is_known(self):
+        pid = self.held_with_a_child(1)
+        self.link.close()
+        self.wait_gone(pid)
 
     def left_running(self, **kw):
         """A command that has exited and left a process of its group running, with the session's output open: its pid."""
@@ -1022,6 +1068,21 @@ class BothTest(Case):
         for _ in range(3):	# and its place is free again, on both sides
             self.assertEqual(self.client().run(['/bin/echo', 'next']), (b'next\n', b'', (EXITED, 0)))
 
+    def test_a_client_that_goes_away_while_the_workspace_is_waited_for(self):
+        self.gated_mount_helper()
+        a, b = self.client(), self.client()
+        a.send(START, payload=start(['/bin/sh', '-c', 'echo ran > started.a'], flags=WORKSPACE))
+        b.send(START, payload=start(['/bin/sh', '-c', 'echo ran'], flags=WORKSPACE))
+        self.assertEqual(self.client().run(['/bin/echo', 'both wait'])[0], b'both wait\n')	# (both STARTs are with the agent)
+        a.close()
+        self.assertEqual(self.client().run(['/bin/echo', 'one waits'])[0], b'one waits\n')	# (and so is the end of a's session)
+        self.open_gate()
+        out, err, ends, how = b.rest()
+        self.assertEqual((out, err, sorted(ends), how), (b'ran\n', b'', [STDOUT, STDERR], (EXITED, 0)))
+        self.assertFalse(os.path.exists(self.path('started.a')))
+        with open(self.path('mount.calls')) as f:
+            self.assertEqual(f.read(), 'called\n')
+
     def test_many_at_once(self):
         results, threads = {}, []
 
@@ -1174,6 +1235,15 @@ class MountTest(Case):
             self.assertNotIn('SECRET', f.read(), "nothing of the caller's environment reaches mount_nfs")
         with open(self.path('state/workspace.generation')) as f:
             self.assertEqual(f.read(), '7\n')
+        self.assertEqual(self.on_record(), self.server + ':/workspace\n')
+
+    def on_record(self):
+        """What the helper has written down as mounted by it; None: nothing."""
+        try:
+            with open(self.path('state/workspace.mounted')) as f:
+                return f.read()
+        except FileNotFoundError:
+            return None
 
     def test_an_argument_is_refused(self):
         self.good()
@@ -1187,6 +1257,7 @@ class MountTest(Case):
         with open(self.path('status'), 'w') as f:
             f.write('60\n')
         self.assertEqual(self.helper().returncode, 60)
+        self.assertIsNone(self.on_record(), 'a mount that failed is on record as mounted')
 
     def refused(self, code):
         r = self.helper()
@@ -1276,6 +1347,7 @@ class MountTest(Case):
         self.assertEqual(self.mounted_with()[2:], [self.server + ':/workspace-of-8', self.path('mnt')])
         with open(self.path('state/workspace.generation')) as f:
             self.assertEqual(f.read(), '8\n')
+        self.assertEqual(self.on_record(), self.server + ':/workspace-of-8\n')
 
     def test_older_generation_that_cannot_be_unmounted(self):
         self.good(7)
@@ -1299,8 +1371,32 @@ class MountTest(Case):
             self.good(generation)
             self.refused(errno.EBUSY)
             self.assertEqual(self.unmounted(), '')
-        os.unlink(self.path('state/workspace.generation'))	# an NFS mount there, and no generation ever mounted: not this helper's
-        self.mounted('nfs', self.server + ':/workspace')
+
+    def test_another_nfs_mount_is_left_alone_by_a_newer_generation(self):
+        self.good(7)
+        self.assertEqual(self.helper().returncode, 0)
+        os.unlink(self.path('mount_nfs.args'))
+        self.mounted('nfs', self.server + ':/somebodys-own')	# an older generation is on record, and this is not what it mounted
+        self.good(8)
+        self.refused(errno.EBUSY)
+        self.assertEqual(self.unmounted(), '')
+        with open(self.path('state/workspace.generation')) as f:
+            self.assertEqual(f.read(), '7\n')
+
+    def test_after_a_mount_that_failed_nothing_there_is_this_helpers(self):
+        self.good(7)
+        with open(self.path('status'), 'w') as f:
+            f.write('60\n')
+        self.assertEqual(self.helper().returncode, 60)	# the generation is written down, and no mount
+        os.unlink(self.path('status'))
+        os.unlink(self.path('mount_nfs.args'))
+        self.mounted('nfs', self.server + ':/workspace')	# mounted by hand since, from the very place
+        self.good(8)
+        self.refused(errno.EBUSY)
+        self.assertEqual(self.unmounted(), '')
+
+    def test_nothing_on_record_nothing_unmounted(self):
+        self.mounted('nfs', self.server + ':/workspace')	# an NFS mount there, and this helper never ran
         self.good(8)
         self.refused(errno.EBUSY)
         self.assertEqual(self.unmounted(), '')

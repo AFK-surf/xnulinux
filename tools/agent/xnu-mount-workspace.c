@@ -14,16 +14,19 @@
  * and the mount's options are fixed: NFSv4.0 over TCP to port 2049, no ACLs, no set-user-ID files, no devices (and
  * the file locks the server keeps: XNU's NFS refuses a version 4 mount without them). The highest
  * generation mounted so far is kept in /var/db/xnulinux/workspace.generation, and a configuration of an older one is
- * refused: put back, an old lease's configuration mounts nothing. Mounted already, by this generation: nothing to do.
- * Mounted by an older generation: that workspace is a lease's that is over, and is unmounted, by force, for this one.
- * Anything else mounted there is left alone, and nothing is mounted over it. One call at a time does all this (a lock
- * in /var/db/xnulinux): the agent's and anybody's own `sudo xnu-mount-workspace` do not meet in the middle.
+ * refused: put back, an old lease's configuration mounts nothing. What this helper has mounted, once mount_nfs has
+ * said it is, is kept in /var/db/xnulinux/workspace.mounted (server:export). Mounted already, by this generation:
+ * nothing to do. Mounted by an older generation, and what is there is what workspace.mounted says: that workspace is
+ * a lease's that is over, and is unmounted, by force, for this one. Anything else mounted there is left alone,
+ * another NFS mount too (somebody's own, or one after a mount of this helper's that failed), and nothing is mounted
+ * over it. One call at a time does all this (a lock in /var/db/xnulinux): the agent's and anybody's own
+ * `sudo xnu-mount-workspace` do not meet in the middle.
  *
  * Exit status: 0 with the workspace mounted, otherwise an errno of this system: EINVAL (an argument, or the
  * configuration), EPERM (not root, or a file that is not root's alone to write), ENOENT (no configuration),
  * EADDRNOTAVAIL (the server is not on a directly connected network), ESTALE (an older generation), EBUSY (something
  * else is mounted there, or this generation's workspace from another place), what the unmount of an older
- * generation's failed with, or what mount_nfs exited with.
+ * generation's failed with, what mount_nfs exited with, or EINTR (a signal ended mount_nfs).
  */
 #include <arpa/inet.h>
 #include <errno.h>
@@ -40,6 +43,7 @@
 #include <sys/mount.h>
 #include <sys/param.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #ifndef XMW_CONF	/* (the tests have their own places and owner: test/mount_test.h) */
@@ -69,7 +73,7 @@ static void fail(int code, const char *fmt, ...)
 /* A file of root's that no one else can write, read whole (it is small). 0 with *text NULL: there is none. */
 static void read_owned(const char *path, char **text)
 {
-	static char buf[2][4097];
+	static char buf[3][4097];	/* (the configuration, the generation, what is mounted) */
 	static int used;
 	struct stat st;
 	ssize_t n;
@@ -92,6 +96,18 @@ static void read_owned(const char *path, char **text)
 	if (strlen(buf[used]) != (size_t)n)
 		fail(EINVAL, "%s: a 0 byte", path);
 	*text = buf[used++];
+}
+
+/* A line, as a file of root's that is there whole or not at all, and on the disk when this returns */
+static void write_owned(const char *path, const char *line)
+{
+	char tmp[MAXPATHLEN];
+	int fd;
+
+	snprintf(tmp, sizeof(tmp), "%s.new", path);
+	if ((fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644)) < 0 || dprintf(fd, "%s\n", line) < 0 ||
+	    fchmod(fd, 0644) || fsync(fd) || close(fd) || rename(tmp, path))
+		fail(errno, "%s: %s", path, strerror(errno));
 }
 
 static uint64_t generation(const char *path, const char *s)
@@ -143,11 +159,13 @@ static void export_ok(const char *e)
 
 int main(int argc, char **argv)
 {
-	const char *server = NULL, *export = NULL, *gen = NULL, *state = XMW_STATE_DIR "/workspace.generation";
-	char *conf, *old, *line, *next, from[320], tmp[MAXPATHLEN];
+	const char *server = NULL, *export = NULL, *gen = NULL;
+	const char *state = XMW_STATE_DIR "/workspace.generation", *record = XMW_STATE_DIR "/workspace.mounted";
+	char *conf, *old, *mounted, *line, *next, from[320], number[24];
 	uint64_t now, before = 0;
 	struct statfs fs;
-	int fd, lock;
+	int lock, status;
+	pid_t pid;
 
 	(void)argv;
 	if (argc != 1)
@@ -179,10 +197,10 @@ int main(int argc, char **argv)
 	server_ok(server);
 	export_ok(export);
 	now = generation(XMW_CONF, gen);
-	/* from here to the end one call at a time (the lock goes with the process, also through the exec of mount_nfs) */
+	/* from here to the end one call at a time */
 	if (mkdir(XMW_STATE_DIR, 0755) && errno != EEXIST)
 		fail(errno, "%s: %s", XMW_STATE_DIR, strerror(errno));
-	if ((lock = open(XMW_STATE_DIR "/workspace.lock", O_RDWR | O_CREAT | O_NOFOLLOW, 0600)) < 0 || flock(lock, LOCK_EX))
+	if ((lock = open(XMW_STATE_DIR "/workspace.lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600)) < 0 || flock(lock, LOCK_EX))
 		fail(errno, "%s: %s", XMW_STATE_DIR "/workspace.lock", strerror(errno));
 	read_owned(state, &old);
 	if (old) {
@@ -191,24 +209,44 @@ int main(int argc, char **argv)
 	}
 	if (now < before)
 		fail(ESTALE, XMW_CONF ": generation %llu is older than %llu, which was mounted", (unsigned long long)now, (unsigned long long)before);
+	read_owned(record, &mounted);
+	if (mounted)
+		mounted[strcspn(mounted, "\n")] = 0;
 	snprintf(from, sizeof(from), "%s:%s", server, export);
 	if (XMW_STATFS(XMW_MOUNTPOINT, &fs))
 		fail(errno, "%s: %s", XMW_MOUNTPOINT, strerror(errno));
 	if (!strcmp(fs.f_mntonname, XMW_MOUNTPOINT)) {	/* a file system is mounted there */
-		/* not a workspace this helper mounted (it mounts NFS, and has a generation written down), or this generation's from elsewhere */
-		if (strcmp(fs.f_fstypename, "nfs") || !before || (now == before && strcmp(fs.f_mntfromname, from)))
+		int nfs = !strcmp(fs.f_fstypename, "nfs");
+
+		if (nfs && now == before && !strcmp(fs.f_mntfromname, from))
+			return 0;	/* this generation's workspace */
+		/* an older generation's is what this helper mounted, and said so when it was mounted: nothing else is its to unmount */
+		if (!nfs || now == before || !mounted || strcmp(fs.f_mntfromname, mounted))
 			fail(EBUSY, "%s: %s (%s) is mounted there", XMW_MOUNTPOINT, fs.f_mntfromname, fs.f_fstypename);
-		if (now == before)
-			return 0;
-		/* an older generation's: what is open in it belongs to a lease that is over */
+		/* what is open in it belongs to a lease that is over */
 		if (XMW_UNMOUNT(XMW_MOUNTPOINT, MNT_FORCE))
 			fail(errno, "%s: the workspace of generation %llu is not unmounted: %s", XMW_MOUNTPOINT, (unsigned long long)before, strerror(errno));
 	}
-	/* the generation first, and on the disk: whatever becomes of the mount, an older one is refused from here on */
-	snprintf(tmp, sizeof(tmp), "%s.new", state);
-	if ((fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644)) < 0 || dprintf(fd, "%llu\n", (unsigned long long)now) < 0 ||
-	    fchmod(fd, 0644) || fsync(fd) || close(fd) || rename(tmp, state))
-		fail(errno, "%s: %s", state, strerror(errno));
-	execve(XMW_MOUNT_NFS, (char *[]){ "mount_nfs", "-o", XMW_OPTIONS, from, XMW_MOUNTPOINT, NULL }, (char *[]){ NULL });
-	fail(errno, "%s: %s", XMW_MOUNT_NFS, strerror(errno));
+	/* nothing of this helper's is mounted now, and whatever becomes of the mount, an older generation is refused from here on */
+	if (unlink(record) && errno != ENOENT)
+		fail(errno, "%s: %s", record, strerror(errno));
+	snprintf(number, sizeof(number), "%llu", (unsigned long long)now);
+	write_owned(state, number);
+	if ((pid = fork()) < 0)
+		fail(errno, "fork: %s", strerror(errno));
+	if (!pid) {
+		execve(XMW_MOUNT_NFS, (char *[]){ "mount_nfs", "-o", XMW_OPTIONS, from, XMW_MOUNTPOINT, NULL }, (char *[]){ NULL });
+		status = errno;
+		fprintf(stderr, "xnu-mount-workspace: %s: %s\n", XMW_MOUNT_NFS, strerror(status));
+		_exit(status);
+	}
+	while (waitpid(pid, &status, 0) < 0)
+		if (errno != EINTR)
+			fail(errno, "waitpid: %s", strerror(errno));
+	if (!WIFEXITED(status))
+		fail(EINTR, "%s: ended by signal %d", XMW_MOUNT_NFS, WTERMSIG(status));
+	if (WEXITSTATUS(status))
+		return WEXITSTATUS(status);	/* (it has said why) */
+	write_owned(record, from);
+	return 0;
 }
