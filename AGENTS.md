@@ -7,20 +7,18 @@ touch that directory.
 ## Repository parts and the license boundary
 
 xnulinux builds XNU from Apple's published sources and runs it as a loadable module inside a stock arm64 Linux kernel
-(`README.md`). The Linux side and the XNU side are kept apart by license and meet only at FKI, the foreign kernel
-interface. `LICENSE` lists every directory's license; each source file names it in an `SPDX-License-Identifier` line
-(checked in CI).
+(`README.md`). The Linux side (GPL) and the XNU side (`xnu-ko/`, `xnu-patches/`, `kexts/`: APSL-2.0, and BSD for the
+kexts derived from macOS-DroidVM) are kept apart by license and meet only at FKI, the foreign kernel interface.
+`LICENSE` lists each directory's license; a file's own `SPDX-License-Identifier` line (checked in CI) decides where
+it differs.
 
-- Linux side: `fki-ko/` (FKI as an out-of-tree module), `linux/` (the same as an in-tree, built-in driver), `scripts/`,
-  `tools/`, `tests/`, `docs/`, `gpu/xnu-drm/` and `gpu/venus/` are GPL-2.0-only; `gpu/xnu-cpu-metal/` and
-  `gpu/xnu-m2v-remote/` are GPL-2.0-or-later; the DRM bridge's protocol header and its Darwin side are MIT.
-- XNU side: `xnu-ko/`, `xnu-patches/` and `kexts/` are APSL-2.0; the kexts derived from macOS-DroidVM keep
-  BSD-2-Clause-Patent.
+- `fki-ko/` is FKI, the GPL module `xnu.ko` runs on. `linux/` is a minimal in-tree driver of the FKI v0 subset only;
+  `xnu.ko` does not run on it.
 - `xnu.ko` is a non-GPL module. It reaches Linux only through `fki-ko/fki.h` and the module ABI
   (`<linux/module.h>`): no other Linux header, no Linux function other than `fki_*`, and no code copied from the GPL side.
   A Linux service `xnu.ko` needs is added to FKI, on the GPL side, as a narrow semantic call.
-- Upstream code (XNU, the DroidVM toolchain, Mesa, metal2vulkan, Mbed TLS, LLVM) is fetched at pinned revisions and
-  patched at build time, never committed. Patches to XNU are kept as patch files in `xnu-patches/`.
+- Upstream sources (XNU, the DroidVM toolchain, Mesa, metal2vulkan, Mbed TLS, LLVM) are fetched and patched at build
+  time, never committed. Patches to XNU are kept as patch files in `xnu-patches/`.
 - No Apple binaries are in the repository or its releases: no kexts, kernelcaches, system disks, trust caches, and no
   prebuilt `xnu.ko` (it is built on the host against the running kernel, `docs/hosted-service.md`). Users bring Apple's
   parts from their own installation; the documentation does not interpret Apple's license for them.
