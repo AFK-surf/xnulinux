@@ -9,9 +9,9 @@ sandbox_repo tools/hosted/gui-user.py
 check 'mk-macvm-disk.sh syntax ok' bash -n "$REPO/scripts/mk-macvm-disk.sh"
 check 'mk-puredarwin-disk.sh syntax ok' bash -n "$REPO/scripts/mk-puredarwin-disk.sh"
 
-V=$HOME/.tart/vms; mkdir -p "$V/xnumac" "$V/xnupoc" "$T/other"; printf 'fake-disk\n' > "$V/xnumac/disk.img"; : > "$V/xnupoc/disk.img"; : > "$HOME/installed.img"; : > "$T/other/mac.img"
-# attached: disk21 an earlier run's clone ($T/macvm/mac.img), disk22 the installed disk (default SRC),
-# disk23 another VM's disk.img, disk24 an image under another name, disk25 another directory's mac.img (must NOT be detached)
+V=$HOME/.tart/vms; mkdir -p "$V/xnumac" "$V/xnupoc" "$T/other" "$T/macvm"; printf 'fake-disk\n' > "$V/xnumac/disk.img"; : > "$V/xnupoc/disk.img"; printf 'other-installed\n' > "$HOME/installed.img"; : > "$T/other/mac.img"; printf 'existing-work-img\n' > "$T/macvm/mac.img"
+# attached: disk21 an earlier run's clone ($T/macvm/mac.img), disk22 the default SRC ($V/xnumac/disk.img),
+# disk23 another VM's disk.img, disk24 another image ($HOME/installed.img), disk25 another directory's mac.img
 python3 - "$T/macvm/mac.img" "$V/xnumac/disk.img" "$V/xnupoc/disk.img" "$HOME/installed.img" "$T/other/mac.img" > "$T/info.plist" <<'EOF'
 import plistlib, sys
 image = lambda path, n: {'image-path': path, 'system-entities': [
@@ -27,19 +27,37 @@ EOF
 done
 detached() { grep '^hdiutil detach ' "$T/calls" | sed 's|.*/dev/||; s| .*||' | sort | tr '\n' ' '; }
 
-/bin/bash "$T/repo/scripts/mk-macvm-disk.sh" > "$T/out" 2>&1
-check "detached first: only this run's mac.img and SRC (not another VM's disk.img or /other/mac.img)" [ "$(detached)" = 'disk21 disk22 ' ]
-: > "$T/calls"; SRC=$HOME/installed.img /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" >> "$T/out" 2>&1
-check 'with SRC=<an image of another name>: only this run mac.img and that image, not /other/mac.img' [ "$(detached)" = 'disk21 disk24 ' ]
+# 1. Missing SRC must fail before deleting existing $W/mac.img
+: > "$T/calls"
+check 'missing SRC fails fast' not env SRC="$T/no-such-src.img" /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" > "$T/out" 2>&1
+check 'missing SRC preserves existing W/mac.img' bash -c '[ "$(cat "$1")" = "existing-work-img" ]' _ "$T/macvm/mac.img"
+
+# 2. Attached SRC must be rejected without calling hdiutil detach on SRC
+: > "$T/calls"
+check 'attached SRC is refused' not /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" >> "$T/out" 2>&1
+check 'attached SRC never calls hdiutil detach' not called '^hdiutil detach '
+
+# 3. Unattached SRC + attached old $W/mac.img + attached /other/mac.img: detach only $W/mac.img (without -force)
+printf 'fresh-src\n' > "$HOME/fresh.img"
+: > "$T/calls"
+SRC="$HOME/fresh.img" /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" >> "$T/out" 2>&1
+check 'detaches only this run W/mac.img (not /other/mac.img or other VMs)' [ "$(detached)" = 'disk21 ' ]
+check 'hdiutil detach on old W/mac.img does not use -force' not called '^hdiutil detach .* -force'
+
+# 4. Existing OUT_DIR must be rejected without modifying its contents
+mkdir -p "$T/existing-out"
+printf 'keep-me\n' > "$T/existing-out/sentinel"
+check 'existing OUT_DIR is refused' not env SRC="$HOME/fresh.img" OUT_DIR="$T/existing-out" /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" >> "$T/out" 2>&1
+check 'existing OUT_DIR contents remain intact' bash -c '[ "$(cat "$1/sentinel")" = "keep-me" ]' _ "$T/existing-out"
 
 # Fast fail on invalid optional toolchain paths and SRC overlap (including mac.conf / trustcache.bin)
-check 'missing XCODE_APP fails fast' not env XCODE_APP="$T/no-such-xcode.app" /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" >> "$T/out" 2>&1
-check 'missing CLT_PKG fails fast' not env CLT_PKG="$T/no-such-clt.pkg" /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" >> "$T/out" 2>&1
+check 'missing XCODE_APP fails fast' not env SRC="$HOME/fresh.img" XCODE_APP="$T/no-such-xcode.app" /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" >> "$T/out" 2>&1
+check 'missing CLT_PKG fails fast' not env SRC="$HOME/fresh.img" CLT_PKG="$T/no-such-clt.pkg" /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" >> "$T/out" 2>&1
 mkdir -p "$T/overlap"
 : > "$T/overlap/mac.img"; : > "$T/overlap/mac.conf"; : > "$T/overlap/trustcache.bin"
 check 'SRC overlapping W/mac.img fails fast' not env SRC="$T/overlap/mac.img" W="$T/overlap" /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" >> "$T/out" 2>&1
 check 'SRC overlapping W/mac.conf fails fast' not env SRC="$T/overlap/mac.conf" W="$T/overlap" /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" >> "$T/out" 2>&1
-check 'SRC overlapping OUT_DIR/trustcache.bin fails fast' not env SRC="$T/overlap/trustcache.bin" OUT_DIR="$T/overlap" /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" >> "$T/out" 2>&1
+check 'SRC overlapping OUT_DIR/trustcache.bin fails fast' not env SRC="$T/overlap/trustcache.bin" W="$T/overlap" /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" >> "$T/out" 2>&1
 
 # Full offline prebuilt staging run (PREBUILT=1, OUT_DIR, XCODE_APP, CLT_PKG, ZERO_FREE=1)
 # Build fake mounted APFS volumes, fake Xcode.app (plus a decoy $APPS/Xcode.app), fake CLT.pkg, and stubs for macOS disk tools.
@@ -174,7 +192,10 @@ case $1 in
       disk25s2) rmdir "$mp" 2>/dev/null || true; ln -s "$T/vols/data" "$mp" ;;
       disk25s3) rmdir "$mp" 2>/dev/null || true; ln -s "$T/vols/preboot" "$mp" ;;
     esac ;;
-  unmount|enableOwnership) exit 0 ;;
+  unmount)
+    mp="${2:-}"; [ "$mp" = "force" ] && mp="${3:-}"
+    if [ -L "$mp" ]; then rm -f "$mp"; mkdir -p "$mp"; fi ;;
+  enableOwnership) exit 0 ;;
 esac
 EOF
 
@@ -189,7 +210,7 @@ W="$T/work-prebuilt" SRC="$V/xnumac/disk.img" APPS="$T/fake-apps" PREBUILT=1 OUT
 rc=$?
 check 'PREBUILT=1 OUT_DIR staging exits 0' [ "$rc" = 0 ]
 check 'scripts/vm.sh not called when OUT_DIR is set' not called '^vm\.sh '
-check 'staged mac.img, mac.conf, trustcache.bin exist and are non-empty (no leftover .stage.*)' bash -c 'test -s "$1/mac.img" -a -s "$1/mac.conf" -a -s "$1/trustcache.bin" && [ -z "$(ls -A "$1" | grep "^\.stage\.")" ]' _ "$OUT_STAGE"
+check 'staged mac.img, mac.conf, trustcache.bin exist and are non-empty (no leftover mount or .mk-macvm-disk.* dirs)' bash -c 'test -s "$1/mac.img" -a -s "$1/mac.conf" -a -s "$1/trustcache.bin" && [ "$(ls -A "$1" | sort | tr "\n" " ")" = "mac.conf mac.img trustcache.bin " ] && [ -z "$(ls -A "$(dirname "$1")" | grep "^\.mk-macvm-disk\.")" ]' _ "$OUT_STAGE"
 check 'OUT_DIR mode did not overwrite existing W/mac.conf or W/trustcache.bin' bash -c '[ "$(cat "$1/mac.conf")" = "keep-w-conf" ] && [ "$(cat "$1/trustcache.bin")" = "keep-w-tc" ]' _ "$T/work-prebuilt"
 check 'PREBUILT=1 removed xnulinux.shell.plist' test ! -e "$T/vols/data/Library/LaunchDaemons/xnulinux.shell.plist"
 check 'PREBUILT=1 omitted /private/etc/kcpassword' test ! -e "$T/vols/data/private/etc/kcpassword"

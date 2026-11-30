@@ -29,17 +29,22 @@ SRC=${SRC:-$HOME/.tart/vms/xnumac/disk.img}; W=${W:-$PWD/../macvm}; IMG=$W/mac.i
 APPS_DIR=${APPS:-$W/../apps}
 PREBUILT=${PREBUILT:-0}
 OUT_DIR=${OUT_DIR:-}
+OUT_DIR=${OUT_DIR%/}
 XCODE_APP=${XCODE_APP:-}
 CLT_PKG=${CLT_PKG:-}
 ZERO_FREE=${ZERO_FREE:-0}
 CLT_TMP=""
 STAGE_DIR=""
+IMG_TMP=""
 DEV=""
+# Validate inputs before any hdiutil call or file mutation so a bad invocation never removes an existing $W/mac.img.
+if [ ! -f "$SRC" ] || [ ! -r "$SRC" ]; then echo "SRC=$SRC: not a readable file" >&2; exit 1; fi
 # GPU is this host's own setting: an explicitly given path that does not hold a bundle is a mistake, not "build
 # without one" (that is what leaving GPU unset is for).
 if [ -n "${GPU-}" ] && [ ! -d "$GPU" ]; then echo "GPU=$GPU: no such bundle" >&2; exit 1; fi
 if [ -n "$XCODE_APP" ] && [ ! -d "$XCODE_APP" ]; then echo "XCODE_APP=$XCODE_APP: no such app bundle" >&2; exit 1; fi
 if [ -n "$CLT_PKG" ] && [ ! -f "$CLT_PKG" ]; then echo "CLT_PKG=$CLT_PKG: no such package" >&2; exit 1; fi
+if [ -n "$OUT_DIR" ] && [ -e "$OUT_DIR" ]; then echo "OUT_DIR=$OUT_DIR: already exists" >&2; exit 1; fi
 # Refuse to overwrite SRC with any artifact path in $W or $OUT_DIR.
 python3 - "$SRC" \
   "$W/mac.img" "$W/mac.conf" "$W/trustcache.bin" \
@@ -47,8 +52,6 @@ python3 - "$SRC" \
 import os, sys
 
 src = sys.argv[1]
-if not os.path.exists(src):
-    sys.exit(0)
 src_real = os.path.realpath(src)
 for dst in sys.argv[2:]:
     if not dst:
@@ -65,31 +68,60 @@ if [ "$PREBUILT" = 1 ]; then
 fi
 DISABLE="$DISABLE_BASE ${DISABLE:-}"
 cleanup() {
-  for m in "$W/cx" "$W/sysrw" "$W/data" "$W/sys" "$W/preboot"; do diskutil unmount force "$m" >/dev/null 2>&1 || true; done
-  [ -n "${DEV:-}" ] && { hdiutil detach "$DEV" -force >/dev/null 2>&1 || true; }
-  [ -n "${CLT_TMP:-}" ] && rm -rf "$CLT_TMP"
-  [ -n "${STAGE_DIR:-}" ] && rm -rf "$STAGE_DIR"
+  for m in "$W/cx" "$W/sysrw" "$W/data" "$W/sys" "$W/preboot"; do
+    diskutil unmount force "$m" >/dev/null 2>&1 || true
+  done
+  if [ -n "${DEV:-}" ]; then
+    hdiutil detach "$DEV" -force >/dev/null 2>&1 || true
+  fi
+  if [ -n "${IMG_TMP:-}" ]; then
+    rm -f "$IMG_TMP" || true
+  fi
+  if [ -n "${CLT_TMP:-}" ]; then
+    rm -rf "$CLT_TMP" || true
+  fi
+  if [ -n "${STAGE_DIR:-}" ]; then
+    rm -rf "$STAGE_DIR" || true
+  fi
 }
 trap cleanup EXIT
 if [ -n "$OUT_DIR" ]; then
-  mkdir -p "$OUT_DIR"
-  STAGE_DIR=$(mktemp -d "$OUT_DIR/.stage.XXXXXX")
+  mkdir -p "$(dirname "$OUT_DIR")"
+  STAGE_DIR=$(mktemp -d "$(dirname "$OUT_DIR")/.mk-macvm-disk.XXXXXX")
   W="$STAGE_DIR"
   IMG="$W/mac.img"
 fi
-# Images left attached by an earlier run: match only exact canonical paths ($SRC and, in non-staged mode, this run's $IMG)
-# so other mac.img images mounted elsewhere on the host are never detached. Fail loudly if a target device cannot detach.
-DETACH_TARGETS=("$SRC")
-[ -z "$STAGE_DIR" ] && DETACH_TARGETS+=("$IMG")
-for d in $(hdiutil info -plist | python3 -c 'import plistlib,sys,os
-targets = {os.path.realpath(a) for a in sys.argv[1:]}
+# Check currently attached images (capturing hdiutil info and python3 exit codes independently):
+# refuse to run if SRC is attached (never force-detach the caller's input disk), and in non-staged mode detach only
+# a previously attached copy of this exact $IMG path (without -force, so a busy image fails loudly).
+info_plist=$(hdiutil info -plist)
+DETACH_IMG=""
+if [ -z "$STAGE_DIR" ]; then DETACH_IMG="$IMG"; fi
+devs=$(printf '%s' "$info_plist" | python3 -c 'import plistlib, sys, os
+src_real = os.path.realpath(sys.argv[1])
+img_real = os.path.realpath(sys.argv[2]) if sys.argv[2] else None
 for i in plistlib.loads(sys.stdin.buffer.read()).get("images", []):
     p = i.get("image-path", "")
-    if p and os.path.realpath(p) in targets:
-        print(*[e["dev-entry"] for e in i.get("system-entities", []) if e.get("content-hint") == "GUID_partition_scheme"])' "${DETACH_TARGETS[@]}"); do
-  hdiutil detach "$d" -force >/dev/null
+    if not p:
+        continue
+    pr = os.path.realpath(p)
+    if pr == src_real:
+        sys.exit(f"SRC={sys.argv[1]} is currently attached; detach it before running mk-macvm-disk.sh")
+    if img_real is not None and pr == img_real:
+        print(*[e["dev-entry"] for e in i.get("system-entities", []) if e.get("content-hint") == "GUID_partition_scheme"])' \
+  "$SRC" "$DETACH_IMG")
+for d in $devs; do
+  hdiutil detach "$d" >/dev/null
 done
-mkdir -p "$W"; rm -f "$IMG"; cp -c "$SRC" "$IMG"	# an APFS clone of the installed disk: the installed one stays pristine
+mkdir -p "$W"
+if [ -n "$STAGE_DIR" ]; then
+  cp -c "$SRC" "$IMG"	# an APFS clone of the installed disk: the installed one stays pristine
+else
+  IMG_TMP="$IMG.tmp.$$"
+  cp -c "$SRC" "$IMG_TMP"
+  mv -f "$IMG_TMP" "$IMG"
+  IMG_TMP=""
+fi
 DEV=$(hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount "$IMG" 2>/dev/null | awk '/GUID_partition_scheme/{print $1}')
 sleep 3	# the containers' synthesized disks appear after the attach returns
 vol() {	# the APFS volume named $1 in the main container of this image (the names the installer gives)
@@ -381,13 +413,13 @@ fi
 hdiutil detach "$DEV" >/dev/null
 DEV=""
 if [ -n "$OUT_DIR" ]; then
+  for m in "$STAGE_DIR/cx" "$STAGE_DIR/sysrw" "$STAGE_DIR/data" "$STAGE_DIR/sys" "$STAGE_DIR/preboot"; do
+    if [ -d "$m" ]; then rmdir "$m"; fi
+  done
   for f in mac.img mac.conf trustcache.bin; do
     [ -s "$STAGE_DIR/$f" ] || { echo "missing or empty staged artifact: $STAGE_DIR/$f" >&2; exit 1; }
   done
-  for f in mac.img mac.conf trustcache.bin; do
-    mv -f "$STAGE_DIR/$f" "$OUT_DIR/$f"
-  done
-  rm -rf "$STAGE_DIR"
+  python3 -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$STAGE_DIR" "$OUT_DIR"
   STAGE_DIR=""
   trap - EXIT
   echo "staged in $OUT_DIR"
