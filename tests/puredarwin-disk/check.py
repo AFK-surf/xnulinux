@@ -15,8 +15,8 @@ nothing to replay, and was unmounted cleanly (XNU refuses a dirty volume without
 a journal that still holds transactions over what the host wrote); every member of the tarball is on the volume
 with its type, mode, owner, group, size, content and link target, a hard link as one file with its target on a Mac
 and as a file of its own on Linux; /sbin/fsck is the script's own. With AGENTD, that file is
-/usr/local/libexec/xnu-agentd and PLIST /Library/LaunchDaemons/org.xnulinux.agentd.plist, root's, with the directories
-that lead to them; without, neither is there.
+/usr/local/libexec/xnu-agentd and PLIST /System/Library/LaunchDaemons/org.xnulinux.agentd.plist (beside the network's
+job), root's, with the directories that lead to the program; without, neither is there.
 """
 import hashlib
 import io
@@ -169,9 +169,9 @@ def tree(root_tar, mount, agent=()):
     names, inode, bad, n = set(), {}, 0, 0
     added = {}		# what the script adds for the agent: its mode, and its content
     if agent:
-        added = {'usr/local': (0o755, None), 'usr/local/libexec': (0o755, None), 'Library': (0o755, None),
-                 'Library/LaunchDaemons': (0o755, None), 'usr/local/libexec/xnu-agentd': (0o755, open(agent[0], 'rb').read()),
-                 'Library/LaunchDaemons/org.xnulinux.agentd.plist': (0o644, open(agent[1], 'rb').read())}
+        added = {'usr/local': (0o755, None), 'usr/local/libexec': (0o755, None),
+                 'usr/local/libexec/xnu-agentd': (0o755, open(agent[0], 'rb').read()),
+                 'System/Library/LaunchDaemons/org.xnulinux.agentd.plist': (0o644, open(agent[1], 'rb').read())}
     for m in tar:
         name = m.name[2:] if m.name.startswith('./') else m.name
         if name in ('', '.'):

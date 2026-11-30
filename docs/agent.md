@@ -82,9 +82,9 @@ file server does, holds up that command and no other, and its signals and its ti
 | `/usr/local/libexec/xnu-mount-workspace`, `/etc/sudoers.d/xnulinux-workspace`, `/etc/synthetic.conf` | the workspace's helper, the rule that lets the user run it, and its mount point `/workspace` |
 
 `scripts/mk-puredarwin-disk.sh` with `AGENTD=<an xnu-agentd built on a Mac>` installs the agent and a daemon's job for
-it (`org.xnulinux.agentd.plist`): PureDarwin's launchd has no per-user domains, so the agent starts as root there and
-becomes the channel device's owner (uid 501) before anything else. That disk has no workspace helper and no sudoers
-rule.
+it (`/System/Library/LaunchDaemons/org.xnulinux.agentd.plist`, beside the network's): PureDarwin's launchd has no
+per-user domains, so the agent starts as root there and becomes the channel device's owner (uid 501) before anything
+else. That disk has no workspace helper and no sudoers rule.
 
 ### One disk, two kinds of boot
 
@@ -102,7 +102,8 @@ display is the host's choice when it loads `xnu.ko` (`fb_width`, `fb_height`; in
   console, logged in and not locked, and the Dock has a window on the screen). A command then reaches the window server.
   The password is made once for each instance of the disk and kept on its copy-on-write layer; the disk itself has
   none. A boot without a display in between removes it, and the next boot with one makes another, and removes the
-  keychains the user had: they were the old password's, and the login makes new ones.
+  user's login keychain and local items: they were the old password's, and the login makes new ones. A keychain the
+  user made beside them, with a password of its own, stays.
 
 ## The workspace
 

@@ -19,8 +19,9 @@
 #                xnu-agentd in that login session (/Library/LaunchAgents/org.xnulinux.agentd.gui.plist: Aqua), where
 #                its commands reach the window server.
 # A boot with a display after another one (the same instance, started again) keeps its password and what it enabled;
-# after a boot without one it starts over, with a new password. The keychains the user had go with the old password
-# (no one knows it any more, and the login keychain could not be opened): automatic login makes them new.
+# after a boot without one it starts over, with a new password. The user's login keychain and local items go with the
+# old password (no one knows it any more, and they could not be opened): automatic login makes them new. A keychain the
+# user made beside them has a password of its own, and stays.
 set -eu
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 UID_USER=501
@@ -31,14 +32,16 @@ say() { echo "xnulinux-session: $*"; }
 
 # The display's provider (AppleParavirtGPU) is there at every boot; the display is its client. Its line in the registry
 # says "busy 0" once no match of its clients is in progress: the display has then started, or failed to, for good.
+# Whether it is there is read from the answer that said so, not asked again: an ioreg that failed then would read as
+# "no display", and take a boot with one back.
 provider() { ioreg -r -c AppleParavirtGPU -d 2 -w 0; }
 n=0
-until provider | grep -q '<class AppleParavirtGPU,.* busy 0 '; do
+until reg=$(provider) && printf '%s\n' "$reg" | grep -q '<class AppleParavirtGPU,.* busy 0 '; do
   n=$((n + 1))
   [ $n -lt 300 ] || { say "the display's provider did not come up: no session"; exit 1; }
   sleep 0.2
 done
-if ! provider | grep -q '<class AppleParavirtDisplay,'; then
+if ! printf '%s\n' "$reg" | grep -q '<class AppleParavirtDisplay,'; then
   for s in com.apple.WindowServer com.apple.loginwindow; do
     launchctl disable "system/$s"
     ! launchctl print "system/$s" >/dev/null 2>&1 || launchctl bootout "system/$s"
@@ -69,20 +72,29 @@ NAME=$(dscl . -search /Users UniqueID "$UID_USER" | awk 'NR == 1 { print $1 }')
 if [ ! -s "$KCPASSWORD" ]; then
   pw=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')	# 192 random bits, as 48 hexadecimal digits
   [ ${#pw} = 48 ] || { say "no random password"; exit 1; }
-  # the keychains of a password before this one. As the user: the directory is the user's own, and what it or a link
-  # in its place leads to is nothing that root is to remove
-  KEYCHAINS=$(dscl . -read "/Users/$NAME" NFSHomeDirectory | awk '$1 == "NFSHomeDirectory:" { print $2 }')/Library/Keychains
-  case $KEYCHAINS in /*) ;; *) say "no home directory of $NAME"; exit 1;; esac
-  [ ! -d "$KEYCHAINS" ] || sudo -n -u "#$UID_USER" /bin/sh -c 'cd "$1" && rm -rf ./* ./.[!.]* ./..?*' sh "$KEYCHAINS"
+  # The home directory, as dscl prints it: after the key on its line, or, a value with a space in it, on the next line
+  # after one space. Anything else, "/" too, is no directory to remove from.
+  home=$(dscl . -read "/Users/$NAME" NFSHomeDirectory) || { say "no home directory of $NAME: dscl failed"; exit 1; }
+  HOME_DIR=$(printf '%s\n' "$home" | sed -n -e 's/^NFSHomeDirectory: //p' -e '/^NFSHomeDirectory:$/{n;s/^ //p;}')
+  case $HOME_DIR in /?*) ;; *) say "no home directory of $NAME: dscl says '$home'"; exit 1;; esac
+  # What a password before this one left: the login keychain and the local items (a directory named by the machine's
+  # UUID). As the user: the directory is the user's own, and what it or a link in its place leads to is nothing that
+  # root is to remove.
+  KEYCHAINS=$HOME_DIR/Library/Keychains
+  H='[0-9A-Fa-f]'
+  [ ! -d "$KEYCHAINS" ] ||
+    sudo -n -u "#$UID_USER" /bin/sh -c "cd \"\$1\" && rm -rf ./login.keychain* ./$H$H$H$H$H$H$H$H-*" sh "$KEYCHAINS"
   dscl . -passwd "/Users/$NAME" "$pw"
   (umask 077; kcpassword "$pw" > "$KCPASSWORD.new")
   mv -f "$KCPASSWORD.new" "$KCPASSWORD"
-  defaults write "$LOGIN" autoLoginUser -string "$NAME"
-  defaults write "$LOGIN" autoLoginUserUID -int "$UID_USER"
   say "a display: $NAME logs in automatically, with a password made for this instance"
 else
   say "a display: $NAME logs in automatically, as at this instance's first boot"
 fi
+# said at every boot with a display, not only with the password: a boot stopped after /etc/kcpassword was written is
+# finished by the next one
+defaults write "$LOGIN" autoLoginUser -string "$NAME"
+defaults write "$LOGIN" autoLoginUserUID -int "$UID_USER"
 DevToolsSecurity -enable
 if command -v automationmodetool >/dev/null; then automationmodetool enable-automationmode-without-authentication; fi
 for s in com.apple.WindowServer com.apple.loginwindow; do

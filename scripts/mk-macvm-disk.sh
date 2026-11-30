@@ -196,6 +196,7 @@ fi
 # installed (ad hoc, over the linker's own signature), before the trust cache is taken further down.
 if [ "$PREBUILT" = 1 ]; then
   AGENT_TMP=$(mktemp -d "$W/agent.XXXXXX")
+  AGENT_TMP=$(cd "$AGENT_TMP" && pwd)	# as make reads it from tools/agent: $W is the caller's, and may be relative
   make -s -C tools/agent hosted O="$AGENT_TMP"
   L=$D/usr/local
   sudo -n install -d -m 755 -o root -g wheel "$L" "$L/libexec" "$L/share" "$L/share/xnulinux"

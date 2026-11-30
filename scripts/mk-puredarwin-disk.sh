@@ -14,8 +14,9 @@
 #   MOUNT_NFS=<path> supplies a prebuilt arm64 Darwin /sbin/mount_nfs instead of building tools/puredarwin/mount_nfs.c)
 # With AGENTD=<an xnu-agentd built for the hosted system: tools/agent, `make hosted` on a Mac> the disk runs the
 # host's commands: the program as /usr/local/libexec/xnu-agentd and a launchd job that starts it at boot. PureDarwin's
-# launchd has no per-user domains, so the job is a daemon's: xnu-agentd starts as root and becomes the channel
-# device's owner, the user the commands run as. (No workspace helper and no sudoers rule: nothing mounts one there.)
+# launchd has no per-user domains, so the job is a daemon's, beside the network's: xnu-agentd starts as root and becomes
+# the channel device's owner, the user the commands run as. (No workspace helper and no sudoers rule: nothing mounts
+# one there.)
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 ROOT=$1 OUT=$2 SIZE=${3:-1g}
@@ -83,7 +84,7 @@ if [ "$(uname -s)" = Linux ]; then
   done
 fi
 if [ -n "${AGENTD:-}" ]; then
-  for d in usr/local/libexec Library/LaunchDaemons; do
+  for d in usr/local/libexec System/Library/LaunchDaemons; do
     p=$M
     for c in ${d//\// }; do	# each directory on the way is the root's own: a link there could lead out of it, to this host's files
       p=$p/$c
@@ -92,7 +93,7 @@ if [ -n "${AGENTD:-}" ]; then
     done
   done
   sudo install -m 755 -o 0 -g 0 "$AGENTD" "$M/usr/local/libexec/xnu-agentd"
-  sudo install -m 644 -o 0 -g 0 "$REPO/tools/hosted/launchd/org.xnulinux.agentd.plist" "$M/Library/LaunchDaemons/"
+  sudo install -m 644 -o 0 -g 0 "$REPO/tools/hosted/launchd/org.xnulinux.agentd.plist" "$M/System/Library/LaunchDaemons/"
 fi
 sudo rm -rf "$M/.fseventsd" "$M/.Spotlight-V100"
 F=$(mktemp)
