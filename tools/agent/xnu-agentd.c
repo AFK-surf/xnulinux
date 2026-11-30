@@ -505,7 +505,7 @@ static int on_start(const struct xe_frame *f)
 		xe_die("out of memory");
 	memcpy(s->start, f->data, f->len);
 	timeout = xe_get32(f->data + 4);
-	s->deadline = timeout ? xe_now_ms() + timeout : 0;
+	s->deadline = timeout ? xe_now_ms() + timeout + 1 : 0;	/* (the clock's milliseconds are whole: not before the limit has passed) */
 	if (!(xe_get32(f->data) & XE_START_WORKSPACE)) {
 		sess_spawn(s);
 	} else if (!mount_pid && (e = mount_start()) != 0) {

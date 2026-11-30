@@ -454,8 +454,8 @@ class AgentTest(Case):
         self.assertEqual((out, err, how), (b'', b'', (SIGNALED, 9)))
 
     def test_exec_that_waits_times_out(self):
-        self.held(1, timeout_ms=300)
         t = time.monotonic()
+        self.held(1, timeout_ms=300)
         self.assertEqual(self.link.rest(1)[3], (TIMED_OUT, 0))
         self.assertGreaterEqual(time.monotonic() - t, 0.3)
         self.assertEqual(self.sh('echo after', sid=2), (b'after\n', b'', (EXITED, 0)))
