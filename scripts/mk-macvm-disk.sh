@@ -29,7 +29,9 @@ SRC=${SRC:-$HOME/.tart/vms/xnumac/disk.img}; W=${W:-$PWD/../macvm}; IMG=$W/mac.i
 APPS_DIR=${APPS:-$W/../apps}
 PREBUILT=${PREBUILT:-0}
 OUT_DIR=${OUT_DIR:-}
-OUT_DIR=${OUT_DIR%/}
+# "/" keeps its slash: stripped to nothing it would read as "no OUT_DIR" and the run would send to the VM instead of
+# refusing an output directory that exists.
+[ "$OUT_DIR" = / ] || OUT_DIR=${OUT_DIR%/}
 XCODE_APP=${XCODE_APP:-}
 CLT_PKG=${CLT_PKG:-}
 ZERO_FREE=${ZERO_FREE:-0}
@@ -37,6 +39,16 @@ CLT_TMP=""
 STAGE_DIR=""
 IMG_TMP=""
 DEV=""
+# The mount points this run has mounted and not unmounted yet, in the order it mounted them. They and $DEV are all that
+# cleanup takes down: $W is a shared work directory, and a run that fails before its own attach must leave what
+# another run has mounted there alone.
+MOUNTED=()
+mounted() { MOUNTED+=("$1"); }
+unmounted() {
+  local m keep=()
+  for m in ${MOUNTED[@]+"${MOUNTED[@]}"}; do [ "$m" = "$1" ] || keep+=("$m"); done
+  MOUNTED=(${keep[@]+"${keep[@]}"})
+}
 # Validate inputs before any hdiutil call or file mutation so a bad invocation never removes an existing $W/mac.img.
 if [ ! -f "$SRC" ] || [ ! -r "$SRC" ]; then echo "SRC=$SRC: not a readable file" >&2; exit 1; fi
 # GPU is this host's own setting: an explicitly given path that does not hold a bundle is a mistake, not "build
@@ -68,8 +80,9 @@ if [ "$PREBUILT" = 1 ]; then
 fi
 DISABLE="$DISABLE_BASE ${DISABLE:-}"
 cleanup() {
-  for m in "$W/cx" "$W/sysrw" "$W/data" "$W/sys" "$W/preboot"; do
-    diskutil unmount force "$m" >/dev/null 2>&1 || true
+  local i
+  for ((i = ${#MOUNTED[@]} - 1; i >= 0; i--)); do	# last mounted first: the cryptex image is a file on Preboot
+    diskutil unmount force "${MOUNTED[i]}" >/dev/null 2>&1 || true
   done
   if [ -n "${DEV:-}" ]; then
     hdiutil detach "$DEV" -force >/dev/null 2>&1 || true
@@ -92,22 +105,22 @@ if [ -n "$OUT_DIR" ]; then
   IMG="$W/mac.img"
 fi
 # Check currently attached images (capturing hdiutil info and python3 exit codes independently):
-# refuse to run if SRC is attached (never force-detach the caller's input disk), and in non-staged mode detach only
-# a previously attached copy of this exact $IMG path (without -force, so a busy image fails loudly).
+# refuse to run if SRC is attached, under this name or another of the same file (never force-detach the caller's input
+# disk), and in non-staged mode detach only a previously attached copy of this exact $IMG path (without -force, so a
+# busy image fails loudly).
 info_plist=$(hdiutil info -plist)
 DETACH_IMG=""
 if [ -z "$STAGE_DIR" ]; then DETACH_IMG="$IMG"; fi
 devs=$(printf '%s' "$info_plist" | python3 -c 'import plistlib, sys, os
-src_real = os.path.realpath(sys.argv[1])
+src = sys.argv[1]
 img_real = os.path.realpath(sys.argv[2]) if sys.argv[2] else None
 for i in plistlib.loads(sys.stdin.buffer.read()).get("images", []):
     p = i.get("image-path", "")
     if not p:
         continue
-    pr = os.path.realpath(p)
-    if pr == src_real:
-        sys.exit(f"SRC={sys.argv[1]} is currently attached; detach it before running mk-macvm-disk.sh")
-    if img_real is not None and pr == img_real:
+    if os.path.exists(p) and os.path.samefile(p, src):
+        sys.exit(f"SRC={src} is currently attached; detach it before running mk-macvm-disk.sh")
+    if img_real is not None and os.path.realpath(p) == img_real:
         print(*[e["dev-entry"] for e in i.get("system-entities", []) if e.get("content-hint") == "GUID_partition_scheme"])' \
   "$SRC" "$DETACH_IMG")
 for d in $devs; do
@@ -133,9 +146,9 @@ vol() {	# the APFS volume named $1 in the main container of this image (the name
 DATA=$(vol Data); SYS=$(vol "Macintosh HD"); PRE=$(vol Preboot)
 echo "image on $DEV: system $SYS, data $DATA, preboot $PRE"
 mkdir -p "$W/data" "$W/sys" "$W/preboot"
-diskutil mount -mountPoint "$W/data" "$DATA" >/dev/null; sudo -n diskutil enableOwnership "$W/data" >/dev/null
-diskutil mount readOnly -mountPoint "$W/sys" "$SYS" >/dev/null
-diskutil mount -mountPoint "$W/preboot" "$PRE" >/dev/null; sudo -n diskutil enableOwnership "$W/preboot" >/dev/null
+diskutil mount -mountPoint "$W/data" "$DATA" >/dev/null; mounted "$W/data"; sudo -n diskutil enableOwnership "$W/data" >/dev/null
+diskutil mount readOnly -mountPoint "$W/sys" "$SYS" >/dev/null; mounted "$W/sys"
+diskutil mount -mountPoint "$W/preboot" "$PRE" >/dev/null; mounted "$W/preboot"; sudo -n diskutil enableOwnership "$W/preboot" >/dev/null
 D=$W/data
 # The system keybag the installer and the first boot made is sealed to the keys of the VM it ran in (Apple's virtual
 # platform keystore, xART in that VM's auxiliary storage); the hosted keystore (kexts/XnuEAN) has its own, so
@@ -343,10 +356,10 @@ PY
 # AppleImage4 makes out of iBoot's boot object manifests; a hosted boot has neither, so the images' trees are copied in.
 CX=$(ls -d "$W"/preboot/*/cryptex1/current | head -1)
 for c in OS:os App:app; do
-  mkdir -p "$W/cx"; hdiutil attach -readonly -nobrowse -mountpoint "$W/cx" "$CX/${c#*:}.dmg" >/dev/null
+  mkdir -p "$W/cx"; hdiutil attach -readonly -nobrowse -mountpoint "$W/cx" "$CX/${c#*:}.dmg" >/dev/null; mounted "$W/cx"
   sudo -n rm -rf "$W/preboot/Cryptexes/${c%%:*}"; sudo -n mkdir -p "$W/preboot/Cryptexes/${c%%:*}"
   sudo -n ditto "$W/cx" "$W/preboot/Cryptexes/${c%%:*}"
-  hdiutil detach "$W/cx" >/dev/null
+  hdiutil detach "$W/cx" >/dev/null; unmounted "$W/cx"
   echo "cryptex ${c%%:*}: $(sudo -n du -sh "$W/preboot/Cryptexes/${c%%:*}" | cut -f1)"
 done
 # ... and on the system volume too: dyld looks for a library outside the shared cache at its install name (e.g.
@@ -355,10 +368,11 @@ done
 # replaced), as the libraries sat before macOS moved them into the cryptex. This unseals the system volume; the hosted
 # kernel mounts an unsealed root when SIP allows it (lp-sip0 0x800).
 if [ "${MERGE_OS_CRYPTEX:-1}" = 1 ]; then
-  diskutil unmount "$W/sys" >/dev/null
+  diskutil unmount "$W/sys" >/dev/null; unmounted "$W/sys"
   mkdir -p "$W/sysrw" "$W/cx"
   if sudo -n mount -t apfs -o rw,nobrowse "/dev/$SYS" "$W/sysrw"; then
-    hdiutil attach -readonly -nobrowse -mountpoint "$W/cx" "$CX/os.dmg" >/dev/null
+    mounted "$W/sysrw"
+    hdiutil attach -readonly -nobrowse -mountpoint "$W/cx" "$CX/os.dmg" >/dev/null; mounted "$W/cx"
     for d in usr/lib usr/libexec usr/bin usr/sbin usr/share System/iOSSupport; do
       [ -d "$W/cx/$d" ] && sudo -n mkdir -p "$W/sysrw/$d" && sudo -n cp -Rpn "$W/cx/$d/." "$W/sysrw/$d/" 2>/dev/null || true	# cp -n exits 1 when it skips files
     done
@@ -370,13 +384,13 @@ if [ "${MERGE_OS_CRYPTEX:-1}" = 1 ]; then
         sudo -n cp -pn "$e" "$W/sysrw/System/Library/" 2>/dev/null || true
       fi
     done
-    hdiutil detach "$W/cx" >/dev/null
+    hdiutil detach "$W/cx" >/dev/null; unmounted "$W/cx"
     echo "OS cryptex merged into the system volume: $(ls "$W/sysrw/usr/lib/libLaunchServicesSupport.dylib" 2>&1)"
-    sync; sudo -n umount "$W/sysrw"
+    sync; sudo -n umount "$W/sysrw"; unmounted "$W/sysrw"
   else
     echo "cannot mount the system volume read-write"
   fi
-  diskutil mount readOnly -mountPoint "$W/sys" "$SYS" >/dev/null
+  diskutil mount readOnly -mountPoint "$W/sys" "$SYS" >/dev/null; mounted "$W/sys"
 fi
 sudo -n python3 scripts/extract-trustcache.py "$W/trustcache.bin" "$W/preboot"
 # what the boot needs to know of this disk (scripts/xnulinux-boot.sh): the system volume's APFS UUID (/chosen
@@ -404,9 +418,9 @@ if [ "$ZERO_FREE" = 1 ]; then
   sudo -n rm -f "$D/.xnulinux-zero-free"
   sync
 fi
-diskutil unmount "$W/data" >/dev/null
-diskutil unmount "$W/sys" >/dev/null
-diskutil unmount "$W/preboot" >/dev/null
+diskutil unmount "$W/data" >/dev/null; unmounted "$W/data"
+diskutil unmount "$W/sys" >/dev/null; unmounted "$W/sys"
+diskutil unmount "$W/preboot" >/dev/null; unmounted "$W/preboot"
 if [ "$ZERO_FREE" = 1 ]; then
   sudo -n fsck_apfs -n "${DEV}s2"
 fi
