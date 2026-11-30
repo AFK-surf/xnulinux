@@ -10,8 +10,10 @@
 # -uw for launchctl's remount, so /sbin/fsck (which launchctl runs first, on a read-only root) remounts it read-write as
 # PureDarwin's HFS images do. Nothing checks the disk, here or before a boot (xnulinux-boot.sh runs no fsck.hfsplus).
 #   mk-puredarwin-disk.sh ROOT.tar.gz OUT.img [SIZE (1g)]   prints the disk's configuration for xnulinux-boot.sh (MAC_CONF):
-#   ROOT_UUID and BOOT_UUID, the partition's GUID (optional DISK_UUID sets a deterministic partition GUID)
+#   ROOT_UUID and BOOT_UUID, the partition's GUID (optional DISK_UUID sets a deterministic partition GUID; optional
+#   MOUNT_NFS=<path> supplies a prebuilt arm64 Darwin /sbin/mount_nfs instead of building tools/puredarwin/mount_nfs.c)
 set -euo pipefail
+REPO=$(cd "$(dirname "$0")/.." && pwd)
 ROOT=$1 OUT=$2 SIZE=${3:-1g}
 if [ -n "${DISK_UUID:-}" ]; then
   uuid=$(printf '%s' "$DISK_UUID" | tr a-z A-Z)
@@ -22,6 +24,31 @@ if [ -n "${DISK_UUID:-}" ]; then
 else
   uuid=""
 fi
+MOUNT_NFS_TMP=""
+cleanup_work() {
+  [ -n "${MOUNT_NFS_TMP:-}" ] && rm -f "$MOUNT_NFS_TMP" || true
+}
+trap cleanup_work EXIT
+if [ -n "${MOUNT_NFS:-}" ]; then
+  MOUNT_NFS_BIN=$MOUNT_NFS
+else
+  MOUNT_NFS_TMP=$(mktemp)
+  bash "$REPO/scripts/build-mount-nfs.sh" "$MOUNT_NFS_TMP"
+  MOUNT_NFS_BIN=$MOUNT_NFS_TMP
+fi
+python3 - "$MOUNT_NFS_BIN" <<'PY'
+import struct, sys
+p = sys.argv[1]
+try:
+    hdr = open(p, 'rb').read(16)
+except OSError as e:
+    sys.exit(f'{p}: {e}')
+if len(hdr) < 16:
+    sys.exit(f'{p}: not an arm64 Mach-O executable')
+magic, cputype, _, filetype = struct.unpack('<IiiI', hdr)
+if magic != 0xfeedfacf or cputype != 0x0100000c or filetype != 2:
+    sys.exit(f'{p}: expected arm64 Mach-O executable (got magic={magic:#x} cputype={cputype:#x} filetype={filetype})')
+PY
 M=$(mktemp -d); D="$OUT.dmg"
 rm -f "$D"
 if [ "$(uname -s)" = Linux ]; then
@@ -30,13 +57,13 @@ if [ "$(uname -s)" = Linux ]; then
   sgdisk -o -n 1:2048:0 -t 1:af00 -c 1:PureDarwin -u 1:"$uuid" "$D" >/dev/null
   sudo modprobe hfsplus
   L=$(sudo losetup --show -fP "$D")
-  trap 'sudo umount "$M" 2>/dev/null || true; sudo losetup -d "$L" 2>/dev/null || true' EXIT
+  trap 'sudo umount "$M" 2>/dev/null || true; sudo losetup -d "$L" 2>/dev/null || true; cleanup_work' EXIT
   sudo mkfs.hfsplus -J -v PureDarwin "${L}p1" >/dev/null
   sudo mount -t hfsplus -o rw,force "${L}p1" "$M"
 else
   hdiutil create -quiet -size "$SIZE" -fs "Journaled HFS+" -volname PureDarwin -layout GPTSPUD "$D"
   hdiutil attach -quiet -owners on -nobrowse -mountpoint "$M" "$D"
-  trap 'hdiutil detach -quiet "$M" 2>/dev/null || true' EXIT
+  trap 'hdiutil detach -quiet "$M" 2>/dev/null || true; cleanup_work' EXIT
 fi
 sudo tar -xzf "$ROOT" -C "$M"
 if [ "$(uname -s)" = Linux ]; then
@@ -56,7 +83,44 @@ dev=$(/bin/df / | /bin/awk 'NR==2 {print $1}')
 /sbin/mount -t hfs -o update,rw "$dev" / && echo "xnulinux: root $dev remounted read-write"
 exit 0
 FSCK
+sudo install -d -m 755 -o 0 -g 0 "$M/sbin" "$M/System/Library/LaunchDaemons"
 sudo install -m 755 -o 0 -g 0 "$F" "$M/sbin/fsck"; rm -f "$F"
+sudo install -m 755 -o 0 -g 0 "$MOUNT_NFS_BIN" "$M/sbin/mount_nfs"
+cleanup_work
+if [ ! -x "$M/usr/sbin/netsetup" ]; then
+  echo "mk-puredarwin-disk.sh: $ROOT has no executable /usr/sbin/netsetup" >&2
+  exit 1
+fi
+F=$(mktemp)
+cat > "$F" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>org.xnulinux.network</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/sbin/netsetup</string>
+		<string>--wait</string>
+		<string>30</string>
+		<string>en0</string>
+		<string>192.168.77.2</string>
+		<string>255.255.255.0</string>
+		<string>192.168.77.1</string>
+		<string>192.168.77.1</string>
+		<string>192.168.77.255</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardOutPath</key>
+	<string>/dev/console</string>
+	<key>StandardErrorPath</key>
+	<string>/dev/console</string>
+</dict>
+</plist>
+PLIST
+sudo install -m 644 -o 0 -g 0 "$F" "$M/System/Library/LaunchDaemons/org.xnulinux.network.plist"; rm -f "$F"
 if [ "$(uname -s)" = Linux ]; then
   sync; sudo umount "$M"; sudo losetup -d "$L"; trap - EXIT; rmdir "$M"
 else

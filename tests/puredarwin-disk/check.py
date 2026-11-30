@@ -17,6 +17,7 @@ and as a file of its own on Linux; /sbin/fsck is the script's own.
 import hashlib
 import io
 import os
+import plistlib
 import stat
 import struct
 import sys
@@ -26,6 +27,14 @@ import zlib
 
 HFS_PLUS = uuid.UUID('48465300-0000-11AA-AA11-00306543ECAC')
 OWN = {'.journal', '.journal_info_block'}		# the journal's two files (Linux shows them, a Mac hides them)
+INSTALLED = {
+    'sbin/fsck',
+    'sbin/mount_nfs',
+    'System',
+    'System/Library',
+    'System/Library/LaunchDaemons',
+    'System/Library/LaunchDaemons/org.xnulinux.network.plist',
+}
 # Linux's hfsplus writes a hard link without the link chain macOS has kept since 10.5; XNU's hfs then marks the file as
 # having one, and fsck finds the volume corrupt after the first boot. The script stores such files as copies there.
 LINUX = sys.platform == 'linux'
@@ -43,6 +52,8 @@ def make_root(out):
         ('./usr', 'd', 0o755, 0, 0, None),
         ('./usr/bin', 'd', 0o755, 0, 0, None),
         ('./usr/bin/su', 'f', 0o4755, 0, 0, b'setuid\n'),
+        ('./usr/sbin', 'd', 0o755, 0, 0, None),
+        ('./usr/sbin/netsetup', 'f', 0o755, 0, 0, b'#!/bin/sh\nexit 0\n'),
         ('./etc', 'd', 0o755, 0, 0, None),
         ('./etc/master.passwd', 'f', 0o600, 0, 0, b'root:*:0:0::0:0:System Administrator:/var/root:/bin/sh\n'),
         ('./private', 'd', 0o755, 0, 0, None),
@@ -192,7 +203,7 @@ def tree(root_tar, mount):
     for d, dirs, files in os.walk(mount):
         for f in dirs + files:
             rel = os.path.relpath(os.path.join(d, f), mount)
-            if rel not in names and rel not in OWN and rel != 'sbin/fsck':
+            if rel not in names and rel not in OWN and rel not in INSTALLED:
                 extra.append(rel)
             st = os.lstat(os.path.join(d, f))
             if LINUX and stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
@@ -210,6 +221,31 @@ def tree(root_tar, mount):
         bad += 1
         print('/sbin/fsck is not the remount script, 0755 and root:wheel:',
               [oct(st.st_mode), st.st_uid, st.st_gid] if st else 'it is not there')
+    mnfs = os.path.join(mount, 'sbin/mount_nfs')
+    st = os.lstat(mnfs) if os.path.lexists(mnfs) else None
+    if not st or not stat.S_ISREG(st.st_mode) or [stat.S_IMODE(st.st_mode), st.st_uid, st.st_gid] != [0o755, 0, 0]:
+        bad += 1
+        print('/sbin/mount_nfs is not 0755 root:wheel:',
+              [oct(st.st_mode), st.st_uid, st.st_gid] if st else 'it is not there')
+    else:
+        hdr = open(mnfs, 'rb').read(16)
+        magic, cputype, _, filetype = struct.unpack('<IiiI', hdr) if len(hdr) == 16 else (0, 0, 0, 0)
+        if (magic, cputype, filetype) != (0xfeedfacf, 0x0100000c, 2):
+            bad += 1
+            print('/sbin/mount_nfs is not an arm64 Mach-O executable:', hex(magic), hex(cputype), filetype)
+    plist_p = os.path.join(mount, 'System/Library/LaunchDaemons/org.xnulinux.network.plist')
+    st = os.lstat(plist_p) if os.path.lexists(plist_p) else None
+    if not st or not stat.S_ISREG(st.st_mode) or [stat.S_IMODE(st.st_mode), st.st_uid, st.st_gid] != [0o644, 0, 0]:
+        bad += 1
+        print('org.xnulinux.network.plist is not 0644 root:wheel')
+    else:
+        pl = plistlib.load(open(plist_p, 'rb'))
+        want_args = ['/usr/sbin/netsetup', '--wait', '30', 'en0',
+                     '192.168.77.2', '255.255.255.0', '192.168.77.1', '192.168.77.1', '192.168.77.255']
+        if pl.get('Label') != 'org.xnulinux.network' or pl.get('RunAtLoad') is not True \
+                or pl.get('ProgramArguments') != want_args:
+            bad += 1
+            print('org.xnulinux.network.plist has unexpected contents:', pl)
     print(f'tree: {n} members compared, {bad} wrong')
     return bad
 

@@ -76,8 +76,10 @@ jobs:
         run: |
           scripts/free-kc/build.sh > "$RUNNER_TEMP/free-kc.log" 2>&1 || { tail -60 "$RUNNER_TEMP/free-kc.log"; exit 1; }
           tail -3 "$RUNNER_TEMP/free-kc.log"
-          # each of xnulinux's kexts in it is in its prelink info, by its bundle identifier
-          for k in XnuCPU XnuDisk XnuDrm XnuChan; do
-            grep -aq "org.xnulinux.driver.$k" /lib/firmware/xnu/kc-free.bin || { echo "$k is not in kc-free.bin"; exit 1; }
+          # each of xnulinux's kexts and the open-source network/NFS kexts is in its prelink info, by bundle identifier
+          for b in org.xnulinux.driver.XnuCPU org.xnulinux.driver.XnuDisk org.xnulinux.driver.XnuDrm \
+                   org.xnulinux.driver.XnuChan org.xnulinux.driver.XnuEthernet \
+                   com.apple.iokit.IONetworkingFamily com.apple.kext.triggers com.apple.filesystems.nfs; do
+            grep -aq "$b" /lib/firmware/xnu/kc-free.bin || { echo "$b is not in kc-free.bin"; exit 1; }
           done
           ls -l /lib/firmware/xnu/kc-free.bin
