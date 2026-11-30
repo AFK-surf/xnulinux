@@ -1,0 +1,14 @@
+--- !tapi-tbd
+# SPDX-License-Identifier: GPL-2.0-only
+tbd-version:     4
+targets:         [ arm64-macos ]
+install-name:    '/usr/lib/libSystem.B.dylib'
+current-version: 1351
+exports:
+  - targets:         [ arm64-macos ]
+    symbols:         [ ___error, ___stderrp, _fprintf, _free, _freeaddrinfo,
+                       _gai_strerror, _getaddrinfo, _if_indextoname, _inet_ntop,
+                       _inet_pton, _memcpy, _memset, _mount, _realloc, _strchr,
+                       _strcmp, _strerror, _strlen, _strncmp, _strtol,
+                       dyld_stub_binder ]
+...

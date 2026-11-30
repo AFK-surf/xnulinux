@@ -35,3 +35,5 @@ com.apple.iokit.IOAVFamily
 com.apple.driver.AppleVirtualPlatform
 com.apple.driver.AppleVPCredentialManager
 com.apple.driver.AppleVPKeyStore
+# NFSv2/v3/v4.0 client VFS (XNU k27 keeps only the syscall/hook dispatcher in bsd/nfs/nfs_syscalls.c; pulls in com.apple.kext.triggers)
+com.apple.filesystems.nfs
