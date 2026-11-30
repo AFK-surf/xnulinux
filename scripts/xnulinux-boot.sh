@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
-# In the VM: boot the hosted macOS. Builds fki.ko and xnu.ko against the running kernel (stops on a compile error, never
-# boots stale modules), brings up the hosted system's network (xnu0) and GPU bridge (xnudrmd, when there is a render node),
+# In the VM: boot the hosted macOS. Builds fki.ko (unless the kernel has fki built in) and xnu.ko against the running
+# kernel (stops on a compile error, never boots stale modules), brings up the hosted system's network (xnu0) and GPU bridge (xnudrmd, when there is a render node),
 # and loads xnu.ko on the disk mk-macvm-disk.sh made. Returns once XNU is running; xnu.ko stays loaded until the hosted
 # system halts or `xnulinux-boot.sh stop` ends it.
 #
@@ -58,28 +58,41 @@ build() {	# a module; on failure its compiler errors, modpost's, and what make s
   local log; log=$(make -s -C "$K" M="$PWD/$1" ${2:-} modules 2>&1) ||
     { { echo "$log" | grep -iE "error|\*\*\*" || echo "$log" | tail -5; } | head -20 >&2; exit 1; }
 }
-build fki-ko
-build xnu-ko "KBUILD_EXTRA_SYMBOLS=$PWD/fki-ko/Module.symvers"
+# fki built into the host kernel: vmlinux exports its symbols (the kernel's Module.symvers says so whether or not the
+# driver has parameters, the only case it has a /sys/module entry). There is then no fki.ko to build or load, and a
+# built-in fki of another FKI version is refused by xnu.ko's version check instead of an insmod of fki.ko that collides
+# with the kernel's symbols. Without a Module.symvers there are no headers to build against: the start stops here.
+FKI_BUILTIN=$(awk '$2 == "fki_version" && $3 == "vmlinux" { print 1; exit }' "$K/Module.symvers")
+if [ -n "$FKI_BUILTIN" ]; then
+  build xnu-ko
+else
+  build fki-ko
+  build xnu-ko "KBUILD_EXTRA_SYMBOLS=$PWD/fki-ko/Module.symvers"
+fi
 # XNU prints a lot (console lines, kprintf): to the ring buffer only (journalctl -k, scripts/vm-dmesg-shell.sh), not the
 # VM console, where a CPU printing waits for the console with interrupts off. Level 2, not 1: the console takes what is
 # below its level, and fki_log_alert's lines (an XNU panic, an XNU CPU gone silent) are KERN_ALERT (1)
 sudo dmesg -n "${CONLEVEL:-2}"
-# fki has the hosted kernel's DRAM from its load at boot (scripts/vm-install-fki-service.sh): reload it only when it changed,
-# with the same carve-out
-CARVE="carve_base=$(cat /sys/module/fki/parameters/carve_base 2>/dev/null || echo 0x200000000) carve_mb=$(cat /sys/module/fki/parameters/carve_mb 2>/dev/null || echo 8156)"
-# Not loaded at all: its load at boot failed (after a kernel update fki.ko was still the old kernel's, until the build
-# above). Then with what xnulinux-fki.service loads it with, which is where a host's own carve-out is written down.
-if [ ! -d /sys/module/fki ]; then
-  # (no such unit on a host where fki.ko is loaded by hand: sed's failure must not end the script here, under set -e)
-  UNIT_ARGS=$(sed -n 's|^ExecStart=.*/fki-ko/fki\.ko  *||p' /etc/systemd/system/xnulinux-fki.service 2>/dev/null | head -1 || true)
-  [ -z "$UNIT_ARGS" ] || CARVE=$UNIT_ARGS
-fi
-# (an fki.ko from before cpu_list has none: set -e must not stop here)
-CPULIST=$(tr -d '\n' 2>/dev/null < /sys/module/fki/parameters/cpu_list || true); [ -z "$CPULIST" ] || CARVE="$CARVE cpu_list=$CPULIST"
-if [ "$(cat /sys/module/fki/srcversion 2>/dev/null)" != "$(modinfo -F srcversion fki-ko/fki.ko)" ]; then
-  sudo systemctl stop xnudrmd 2>/dev/null || true	# it holds fki's /dev/xnu-hostcall
-  sudo rmmod fki 2>/dev/null || true
-  sudo insmod fki-ko/fki.ko $CARVE ${FKI_ARGS:-}
+# fki has the hosted kernel's DRAM from its load at boot (scripts/vm-install-fki-service.sh): load it when it is not
+# loaded, reload it only when it changed, with the same carve-out
+if [ -z "$FKI_BUILTIN" ]; then
+  CARVE="carve_base=$(cat /sys/module/fki/parameters/carve_base 2>/dev/null || echo 0x200000000) carve_mb=$(cat /sys/module/fki/parameters/carve_mb 2>/dev/null || echo 8156)"
+  # Not loaded at all: its load at boot failed (after a kernel update fki.ko was still the old kernel's, until the build
+  # above). Then with what xnulinux-fki.service loads it with, which is where a host's own carve-out is written down.
+  if [ ! -d /sys/module/fki ]; then
+    # (no such unit on a host where fki.ko is loaded by hand: sed's failure must not end the script here, under set -e)
+    UNIT_ARGS=$(sed -n 's|^ExecStart=.*/fki-ko/fki\.ko  *||p' /etc/systemd/system/xnulinux-fki.service 2>/dev/null | head -1 || true)
+    [ -z "$UNIT_ARGS" ] || CARVE=$UNIT_ARGS
+  fi
+  # (an fki.ko from before cpu_list has none: set -e must not stop here)
+  CPULIST=$(tr -d '\n' 2>/dev/null < /sys/module/fki/parameters/cpu_list || true); [ -z "$CPULIST" ] || CARVE="$CARVE cpu_list=$CPULIST"
+  # srcversion is empty on both sides on a kernel without CONFIG_MODULE_SRCVERSION_ALL: not loaded is its own test
+  SRCVERSION=$(modinfo -F srcversion fki-ko/fki.ko)
+  if [ ! -d /sys/module/fki ] || [ "$(cat /sys/module/fki/srcversion 2>/dev/null)" != "$SRCVERSION" ]; then
+    sudo systemctl stop xnudrmd 2>/dev/null || true	# it holds fki's /dev/xnu-hostcall
+    sudo rmmod fki 2>/dev/null || true
+    sudo insmod fki-ko/fki.ko $CARVE ${FKI_ARGS:-}
+  fi
 fi
 [ "$(cat /sys/module/fki/parameters/carve_mb 2>/dev/null)" != 0 ] ||
   echo "fki has no carve-out (scripts/vm-install-fki-service.sh): the allocation from CMA may fail" >&2

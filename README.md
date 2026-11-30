@@ -136,7 +136,7 @@ The Linux side and the XNU side are kept apart by license and meet only at FKI. 
 
 | Path | License | What |
 |---|---|---|
-| `fki-ko/`, `linux/` | GPL-2.0-only | FKI: the out-of-tree module for stock kernels, and the same as an in-tree driver |
+| `fki-ko/`, `linux/` | GPL-2.0-only | FKI: the out-of-tree module for stock kernels that `xnu.ko` runs on; `linux/` is a minimal in-tree driver of the FKI v0 subset only |
 | `xnu-ko/` | APSL-2.0 | `xnu.ko`: loads XNU's kernel collection and runs it; calls Linux only through `fki_*` |
 | `xnu-patches/` | APSL-2.0 | The LINUX64 machine layer and the other changes to XNU's sources, and their shared headers |
 | `kexts/` | APSL-2.0 | The hosted system's kexts (CPU, disk, keystore, Metal accelerator, DRM bridge) |
