@@ -5,7 +5,8 @@
 // the same evdev-to-report translation. Its events come from the host instead of virtio-input: Linux evdev records
 // {u16 type, u16 code, s32 value} that tools/hosted/xnu-input.py appends to xnu.ko's input_in file, read through the hosted
 // kernel's upcall (linux64_input_read, bsd/kern/linux64_host.c). Keys (EV_KEY codes below 0x100) go to the keyboard; buttons,
-// absolute X/Y (0..32767 across the screen) and the wheel to the tablet; SYN_REPORT ends a frame.
+// absolute X/Y (0..32767 across the screen) and the wheel to the tablet; SYN_REPORT ends a frame. Without input_in the host
+// says so (-ENODEV) and the polling thread ends: the devices stay registered, idle. Another read error is retried.
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
@@ -20,6 +21,7 @@ enum : uint16_t { evSyn = 0, evKey = 1, evRel = 2, evAbs = 3, synReport = 0 };
 enum : uint16_t { absX = 0x00, absY = 0x01, relWheel = 0x08, btnLeft = 0x110, btnRight = 0x111, btnMiddle = 0x112 };
 enum class Kind : uint8_t { keyboard, tablet };
 constexpr unsigned pollMs = 4;
+constexpr long noInputSource = -19;   // Linux's -ENODEV (linux64_input_read): the host has no input source
 
 // usb_kbd_keycode of Linux (drivers/hid/usbhid/usbkbd.c): HID usage -> Linux key code; inverted at start (DroidVMInput's table).
 const uint8_t hidToLinux[256] = {
@@ -231,13 +233,26 @@ void XnuInput::report()
 void XnuInput::pollThread(void *self, wait_result_t)
 {
   XnuInput *input = static_cast<XnuInput *>(self);
+  bool failing = false;
   for (;;) {
     long bytes = linux64_input_read(input->fEvents, sizeof(input->fEvents));
+    if (bytes == noInputSource) {
+      // no input_in: no event will come. The polling ends here; the devices stay, so the system still sees a keyboard
+      // (no Keyboard Setup Assistant).
+      IOLog("XnuInput: the host has no input source: polling stops\n");
+      break;
+    }
+    // another error is the source's (a failed allocation for the read, say): said once, and the next poll reads the
+    // same records again (the host's offset did not move)
+    if (bytes < 0 && !failing)
+      IOLog("XnuInput: reading the host's input failed (%ld): trying again\n", bytes);
+    failing = bytes < 0;
     for (long i = 0; i + 8 <= bytes; i += 8)
       input->event(input->fEvents[i / 8]);
     if (bytes < static_cast<long>(sizeof(input->fEvents)))
       IOSleep(pollMs);
   }
+  thread_terminate(current_thread());
 }
 
 // Module start/stop for the collection's kext entry; the driver starts through IOKit matching.

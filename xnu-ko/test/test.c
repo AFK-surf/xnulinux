@@ -111,8 +111,23 @@ void fki_thread_stop(void *thread) {}
 int fki_thread_should_stop(void) { return 1; }
 void fki_thread_wait(const volatile unsigned long *flag) {}
 void fki_thread_wake(void *thread) {}
+/*
+ * A host file is 1 MB long when opened. Read past that (what was appended after the load, as input_in's records are):
+ * host_in, or host_in_err when it is not 0. fki_file_sync answers host_sync and counts the calls.
+ */
+static const void *host_in; static unsigned long host_in_len; static long host_in_err, host_sync; static int host_syncs;
 void *fki_file_open(const char *path, int writable, fki_u64 *size) { if (size) *size = 1 << 20; return host_files ? &host_files : 0; }
-long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 off) { return -9; }
+long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 off)
+{
+	if (write || off < 1 << 20) return -9;
+	if (host_in_err) return host_in_err;
+	off -= 1 << 20;
+	if (off >= host_in_len) return 0;
+	if (len > host_in_len - off) len = host_in_len - off;
+	memcpy(buf, (const char *)host_in + off, len);
+	return (long)len;
+}
+long fki_file_sync(void *file) { host_syncs++; return host_sync; }
 long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off) { return -9; }
 void fki_file_close(void *file) {}
 long fki_net_send(const void *frame, unsigned long len) { return -19; }
@@ -854,6 +869,78 @@ static int c_rd_512(void) { small(); blobs(137 * 512, 0); return insmod(0, hande
 static int c_tc_only(void) { small(); blobs(0, 16384 - 8); fb_width = want.fb_w = 0; return insmod(0, handed); }	/* with its header, 16 KB exactly */
 static int c_hostdisk(void) { small(); host_files = 1; hostdisk = "/var/tmp/root.img"; want.md0 = 1; return insmod(0, handed); }
 
+/* disk=: a flush is the host's fsync of its file, its error as it is; without disk=, -ENXIO and no fsync */
+static int synced(void)
+{
+	long long r = 1;
+	int bad = 0;
+
+	xnu_hook_body(LINUX64_CALL_DISK_SYNC, (unsigned long)&r, 0);
+	CK(r == 0 && host_syncs == 1, "a flush: %lld after %d fsyncs, not 0 after 1", r, host_syncs);
+	host_sync = -5;
+	xnu_hook_body(LINUX64_CALL_DISK_SYNC, (unsigned long)&r, 0);
+	CK(r == -5 && host_syncs == 2, "a flush whose fsync fails with -EIO: %lld after %d fsyncs", r, host_syncs);
+	return bad;
+}
+static int c_disk_sync(void) { small(); host_files = 1; disk = "/var/tmp/disk.img"; return insmod(0, synced); }
+static int not_synced(void)
+{
+	long long r = 1;
+	int bad = 0;
+
+	xnu_hook_body(LINUX64_CALL_DISK_SYNC, (unsigned long)&r, 0);
+	CK(r == -6 && host_syncs == 0, "a flush without a disk: %lld after %d fsyncs, not -6 after 0", r, host_syncs);
+	return bad;
+}
+static int c_disk_sync_none(void) { small(); return insmod(0, not_synced); }
+
+/* input_in: whole records appended since the load, then 0 while none wait, a read error as it is (the next read starts
+ * where it would have); without it, -ENODEV */
+static long input_read(void *buf, unsigned long len)
+{
+	struct linux64_buf_req q = { .buf = buf, .len = len, .result = 1 };
+
+	xnu_hook_body(LINUX64_CALL_INPUT_READ, (unsigned long)&q, 0);
+	return (long)q.result;
+}
+static int input_events(void)
+{
+	static const struct { unsigned short type, code; int value; } ev[] = { { 1, 30, 1 }, { 0, 0, 0 }, { 1, 30, 0 } };
+	unsigned char buf[20];
+	long n;
+	int bad = 0;
+
+	host_in = ev; host_in_len = sizeof(ev) - 4;	/* the third record half written */
+	n = input_read(buf, sizeof(buf));
+	CK(n == 16 && !memcmp(buf, ev, 16), "the first read: %ld bytes, not the first two records", n);
+	n = input_read(buf, sizeof(buf));
+	CK(n == 0, "with half a record waiting: %ld, not 0", n);
+	host_in_len = sizeof(ev);
+	n = input_read(buf, sizeof(buf));
+	CK(n == 8 && !memcmp(buf, &ev[2], 8), "the third record once whole: %ld bytes", n);
+	CK(input_read(buf, sizeof(buf)) == 0, "with none waiting: not 0");
+	host_in_len = sizeof(ev) + sizeof(ev);	/* three more records (the same again) */
+	host_in = memcpy(malloc(host_in_len), ev, sizeof(ev)); memcpy((char *)host_in + sizeof(ev), ev, sizeof(ev));
+	host_in_err = -12;			/* the host's read fails for once (-ENOMEM) */
+	CK((n = input_read(buf, sizeof(buf))) == -12, "a read error: %ld, not -12", n);
+	host_in_err = 0;
+	n = input_read(buf, sizeof(buf));
+	CK(n == 16 && !memcmp(buf, ev, 16), "after the read error, the records it did not read: %ld bytes", n);
+	free((void *)host_in);
+	return bad;
+}
+static int c_input(void) { small(); host_files = 1; input_in = "/var/tmp/input"; return insmod(0, input_events); }
+static int no_input(void)
+{
+	unsigned char buf[64];
+	long n = input_read(buf, sizeof(buf));
+	int bad = 0;
+
+	CK(n == -19, "without input_in: %ld, not -ENODEV", n);
+	return bad;
+}
+static int c_input_none(void) { small(); return insmod(0, no_input); }
+
 /* what a load is refused for, with nothing left held: no image; a kernel without the hook; one built for another linux64_abi.h */
 static int c_no_image(void) { small(); blobs(4096, 4096); firmware[0].name = "elsewhere"; return insmod(-2, 0); }
 static int c_no_hook(void)
@@ -1230,6 +1317,10 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "a RAM disk of whole sectors, not whole 4 KB pages: md0 holds all of it", c_rd_512 },
 	{ "a trust cache that ends on a page, no framebuffer", c_tc_only },
 	{ "hostdisk: rd=md0 and no RAMDisk", c_hostdisk },
+	{ "disk=: a flush is the host's fsync, -EIO from it as it is", c_disk_sync },
+	{ "no disk=: a flush is -ENXIO, no fsync", c_disk_sync_none },
+	{ "input_in: whole records appended since the load, 0 while none wait, a read error as it is and then the same records", c_input },
+	{ "no input_in: -ENODEV, so XnuInput stops polling", c_input_none },
 	{ "fb_height=0: no framebuffer, no Video, no /arm-io/gpu", c_fb_none },
 	{ "fb_width=-1280: none either", c_fb_neg },
 	{ "a 1366 x 767 framebuffer", c_fb_odd },
