@@ -25,6 +25,8 @@
 // something and not how much (bsd/miscfs/specfs: spec_filtops). So EVFILT_READ and EVFILT_WRITE want NOTE_LOWAT with a
 // data of 1, as libdispatch's sources ask for them, and are refused (EINVAL) without it or with another watermark: the
 // host says when a ring stops being empty or full, not how full it is, and a wait for more than that would not be woken.
+// (Nor is a watermark to be raised above 1 later, with another kevent for the same registration: XNU looks at it only when
+// the registration is made.)
 // poll(2) registers without a watermark and so answers POLLNVAL here, as for XNU's other devices of this kind: select(2)
 // or a kevent is the way to wait. The end of the stream is a readable event whose read returns 0; EV_EOF is not this
 // filter's to set. With EV_CLEAR an event comes at each such change, so a reader reads until EAGAIN before it waits again.

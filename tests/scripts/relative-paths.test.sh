@@ -20,6 +20,11 @@ check 'console-send-file.sh FILE (a file where the caller is): it is what gets t
 check "... also when the repository has a file of that name" [ "$(typed)" = "the caller's notes" ]
 : > "$VM/dev/xnu-chan0"; /bin/bash "$R/scripts/console-send-file.sh" nothing.txt /tmp/precious >> "$T/out" 2>&1; s=$?
 check '... and a file that is not there is an error, with nothing typed (the first line typed removes REMOTE)' [ $s != 0 -a ! -s "$VM/dev/xnu-chan0" ]
+stub base64 <<'EOF'
+printf aGFsZiBvZiBp; exit 1	# half of it, then an error (the file could not be read to its end)
+EOF
+: > "$VM/dev/xnu-chan0"; /bin/bash "$R/scripts/console-send-file.sh" here.txt /tmp/precious >> "$T/out" 2>&1; s=$?; rm "$T/bin/base64"
+check '... a file that cannot be read and encoded to its end is an error too, with nothing typed' [ $s != 0 -a ! -s "$VM/dev/xnu-chan0" ]
 rm -f "$VM/dev/xnu-chan0"; mkdir "$VM/dev/xnu-chan0"	# a console channel that does not open (on the host: somebody has it, EBUSY)
 /bin/bash "$R/scripts/console-send-file.sh" here.txt /tmp/h >> "$T/out" 2>&1; s=$?
 check '... a console channel that cannot be opened is an error' [ $s != 0 ]
