@@ -162,6 +162,7 @@ if [ "${1:-}" = "-c" ]; then shift; fi
 exec /bin/cp "$@"
 EOF
 stub ditto <<'EOF'
+[ -z "${DITTO_CX_FAILS:-}" ] || [ "${1##*/}" != cx ] || { echo 'ditto: the stand-in was told to fail on a cryptex' >&2; exit 1; }
 mkdir -p "$2"
 exec /bin/cp -Rp "$1/." "$2/"
 EOF
@@ -197,7 +198,7 @@ case $1 in
     else
       echo "/dev/disk25          GUID_partition_scheme"
     fi ;;
-  detach) exit 0 ;;
+  detach) [[ "hdiutil $*" != ${RELEASE_FAILS:-} ]] || exit 1 ;;
 esac
 EOF
 stub diskutil <<'EOF'
@@ -220,6 +221,7 @@ case $1 in
       disk25s3) rmdir "$mp" 2>/dev/null || true; ln -s "$T/vols/preboot" "$mp" ;;
     esac ;;
   unmount)
+    [[ "diskutil $*" != ${RELEASE_FAILS:-} ]] || exit 1
     mp="${2:-}"; [ "$mp" = "force" ] && mp="${3:-}"
     if [ -L "$mp" ]; then rm -f "$mp"; mkdir -p "$mp"; fi ;;
   enableOwnership) exit 0 ;;
@@ -274,7 +276,27 @@ check 'ZERO_FREE=1 propagates non-ENOSPC dd errors' not env DD_FAKE_ERR="dd: Per
   W="$T/work-dderr" SRC="$V/xnumac/disk.img" PREBUILT=1 OUT_DIR="$T/stage-dderr" ZERO_FREE=1 MERGE_OS_CRYPTEX=0 \
   /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" > "$T/dderr.out" 2>&1
 # ... and the failed run takes down what it had mounted then (the cryptex images were detached already), last first
-check 'a run failing with volumes mounted force-unmounts exactly those and detaches its image' [ "$(grep -E '^(diskutil unmount force|hdiutil detach .* -force)' "$T/calls" | sed 's|.*/\.mk-macvm-disk\.[^/]*/||' | tr '\n' ' ')" = 'preboot sys data hdiutil detach /dev/disk25 -force ' ]
+released() { grep -E '^(diskutil unmount force|hdiutil detach .* -force)' "$T/calls" | sed 's|/[^ ]*/\.mk-macvm-disk\.[^/]*/||' | paste -sd, -; }
+staged() { ls -A "$T" | grep '^\.mk-macvm-disk\.'; }	# the staging directory of a run with OUT_DIR=$T/...
+volumes='diskutil unmount force preboot,diskutil unmount force sys,diskutil unmount force data,hdiutil detach /dev/disk25 -force'
+check 'a run failing with volumes mounted force-unmounts exactly those and detaches its image' [ "$(released)" = "$volumes" ]
+
+# A run failing with a cryptex image attached detaches that first (an unmount would leave Preboot, which has the image's
+# file, busy), then removes its staging directory. With something that cannot be released, the directory is kept.
+cx_fails() {	# cx_fails [the release that fails too, as a pattern of its command line]
+  : > "$T/calls"
+  env DITTO_CX_FAILS=1 RELEASE_FAILS="${1:-}" SRC="$V/xnumac/disk.img" OUT_DIR="$T/stage-cx" MERGE_OS_CRYPTEX=0 \
+    /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" > "$T/cx.out" 2>&1
+}
+check 'a failing cryptex copy fails the run' not cx_fails
+check '... which force-detaches the cryptex image before it unmounts Preboot' [ "$(released)" = "hdiutil detach cx -force,$volumes" ]
+check '... and removes its staging directory' not staged
+for held in 'diskutil unmount force */preboot' 'hdiutil detach */cx -force' 'hdiutil detach /dev/disk25 -force'; do
+  check "with '$held' failing, the run fails" not cx_fails "$held"
+  check '... releases the rest all the same' [ "$(released)" = "hdiutil detach cx -force,$volumes" ]
+  check '... and keeps its staging directory, saying so' eval '[ -s "$T/$(staged)/mac.img" ] && grep -q "^cleanup: $T/$(staged) is kept" "$T/cx.out"'
+  rm -rf "$T"/.mk-macvm-disk.*
+done
 
 # CLT_PKG must reject install-location containing ..
 cat > "$T/fake-clt-src/CLTools_Executables.pkg/PackageInfo" <<'EOF'
@@ -285,5 +307,5 @@ check 'CLT_PKG rejects install-location with ..' not env \
   W="$T/work-cltbad" SRC="$V/xnumac/disk.img" PREBUILT=1 OUT_DIR="$T/stage-cltbad" CLT_PKG="$T/fake-clt.pkg" MERGE_OS_CRYPTEX=0 \
   /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" > "$T/cltbad.out" 2>&1
 
-[ $FAILED = 0 ] || sed 's/^/    | /' "$T/out" "$T/link.out" "$T/prebuilt.out" "$T/root.out" "$T/dderr.out" "$T/calls"
+[ $FAILED = 0 ] || sed 's/^/    | /' "$T/out" "$T/link.out" "$T/prebuilt.out" "$T/root.out" "$T/dderr.out" "$T/cx.out" "$T/calls"
 finish

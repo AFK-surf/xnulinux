@@ -39,14 +39,16 @@ CLT_TMP=""
 STAGE_DIR=""
 IMG_TMP=""
 DEV=""
-# The mount points this run has mounted and not unmounted yet, in the order it mounted them. They and $DEV are all that
-# cleanup takes down: $W is a shared work directory, and a run that fails before its own attach must leave what
-# another run has mounted there alone.
+# The mount points this run has mounted and not unmounted yet, in the order it mounted them, each with what is mounted
+# there: a volume of $DEV, or a disk image attached on it (a cryptex). They and $DEV are all that cleanup takes down:
+# $W is a shared work directory, and a run that fails before its own attach must leave what another run has mounted
+# there alone.
 MOUNTED=()
-mounted() { MOUNTED+=("$1"); }
+mounted() { MOUNTED+=("volume $1"); }
+attached() { MOUNTED+=("image $1"); }
 unmounted() {
   local m keep=()
-  for m in ${MOUNTED[@]+"${MOUNTED[@]}"}; do [ "$m" = "$1" ] || keep+=("$m"); done
+  for m in ${MOUNTED[@]+"${MOUNTED[@]}"}; do [ "${m#* }" = "$1" ] || keep+=("$m"); done
   MOUNTED=(${keep[@]+"${keep[@]}"})
 }
 # Validate inputs before any hdiutil call or file mutation so a bad invocation never removes an existing $W/mac.img.
@@ -79,13 +81,19 @@ if [ "$PREBUILT" = 1 ]; then
   DISABLE_BASE="$DISABLE_BASE com.apple.WindowServer com.apple.loginwindow com.apple.softwareupdated com.apple.metadata.mds"
 fi
 DISABLE="$DISABLE_BASE ${DISABLE:-}"
+# Runs only when the run has failed (a run that succeeds takes the trap off first), so the exit status is not 0 already.
 cleanup() {
-  local i
+  local i m held=0
   for ((i = ${#MOUNTED[@]} - 1; i >= 0; i--)); do	# last mounted first: the cryptex image is a file on Preboot
-    diskutil unmount force "${MOUNTED[i]}" >/dev/null 2>&1 || true
+    m=${MOUNTED[i]#* }
+    case ${MOUNTED[i]%% *} in
+      # detached, not unmounted: an unmount leaves the image's device attached, and Preboot, which has its file, busy
+      image) hdiutil detach "$m" -force >/dev/null 2>&1;;
+      volume) diskutil unmount force "$m" >/dev/null 2>&1;;
+    esac || { echo "cleanup: $m is still mounted" >&2; held=1; }
   done
   if [ -n "${DEV:-}" ]; then
-    hdiutil detach "$DEV" -force >/dev/null 2>&1 || true
+    hdiutil detach "$DEV" -force >/dev/null 2>&1 || { echo "cleanup: $DEV is still attached" >&2; held=1; }
   fi
   if [ -n "${IMG_TMP:-}" ]; then
     rm -f "$IMG_TMP" || true
@@ -94,7 +102,11 @@ cleanup() {
     rm -rf "$CLT_TMP" || true
   fi
   if [ -n "${STAGE_DIR:-}" ]; then
-    rm -rf "$STAGE_DIR" || true
+    if [ $held = 0 ]; then
+      rm -rf "$STAGE_DIR" || true
+    else	# rm -rf would go into the volumes still mounted in it, and take the file of an image still attached
+      echo "cleanup: $STAGE_DIR is kept: remove it once the above is released" >&2
+    fi
   fi
 }
 trap cleanup EXIT
@@ -356,7 +368,7 @@ PY
 # AppleImage4 makes out of iBoot's boot object manifests; a hosted boot has neither, so the images' trees are copied in.
 CX=$(ls -d "$W"/preboot/*/cryptex1/current | head -1)
 for c in OS:os App:app; do
-  mkdir -p "$W/cx"; hdiutil attach -readonly -nobrowse -mountpoint "$W/cx" "$CX/${c#*:}.dmg" >/dev/null; mounted "$W/cx"
+  mkdir -p "$W/cx"; hdiutil attach -readonly -nobrowse -mountpoint "$W/cx" "$CX/${c#*:}.dmg" >/dev/null; attached "$W/cx"
   sudo -n rm -rf "$W/preboot/Cryptexes/${c%%:*}"; sudo -n mkdir -p "$W/preboot/Cryptexes/${c%%:*}"
   sudo -n ditto "$W/cx" "$W/preboot/Cryptexes/${c%%:*}"
   hdiutil detach "$W/cx" >/dev/null; unmounted "$W/cx"
@@ -372,7 +384,7 @@ if [ "${MERGE_OS_CRYPTEX:-1}" = 1 ]; then
   mkdir -p "$W/sysrw" "$W/cx"
   if sudo -n mount -t apfs -o rw,nobrowse "/dev/$SYS" "$W/sysrw"; then
     mounted "$W/sysrw"
-    hdiutil attach -readonly -nobrowse -mountpoint "$W/cx" "$CX/os.dmg" >/dev/null; mounted "$W/cx"
+    hdiutil attach -readonly -nobrowse -mountpoint "$W/cx" "$CX/os.dmg" >/dev/null; attached "$W/cx"
     for d in usr/lib usr/libexec usr/bin usr/sbin usr/share System/iOSSupport; do
       [ -d "$W/cx/$d" ] && sudo -n mkdir -p "$W/sysrw/$d" && sudo -n cp -Rpn "$W/cx/$d/." "$W/sysrw/$d/" 2>/dev/null || true	# cp -n exits 1 when it skips files
     done
