@@ -1,23 +1,31 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # The hosted kernel builds: scripts/vm-xnu-build.sh on a new arm64 Ubuntu 24.04 machine, as README step 1 runs it in
 # the VM. macOS-DroidVM's toolchain, the k27 tree, xnu-patches applied in order, xnulinux's corecrypto in place of
-# XNU's, the kernel compiled with its own flags (warnings are errors) and linked. Nothing else in CI compiles
-# xnu-patches. The build fetches what the script fetches (macOS-DroidVM, Apple's open sources and command line
-# tools) onto the runner and keeps none of it: no artifact, no cache.
+# XNU's, the kernel compiled with its own flags (warnings are errors) and linked; xnulinux's kexts compiled against
+# it, every one; and the collection without Apple's kexts linked from them (scripts/free-kc/build.sh: the one link of
+# a kext against the kernel's symbols that needs nothing of Apple's). Nothing else in CI compiles xnu-patches or
+# kexts/. The build fetches what the scripts fetch (macOS-DroidVM, Apple's open sources and command line tools,
+# PureDarwin, Mbed TLS) onto the runner and keeps none of it: no artifact, no cache.
 name: xnu-kernel
 on:
   push:
     paths:
       - .github/workflows/xnu-kernel.yml
       - xnu-patches/**
+      - kexts/**
       - scripts/vm-xnu-build.sh
       - scripts/vm-xnu-rebuild.sh
+      - scripts/free-kc/**
+      - scripts/kclink/**
   pull_request:
     paths:
       - .github/workflows/xnu-kernel.yml
       - xnu-patches/**
+      - kexts/**
       - scripts/vm-xnu-build.sh
       - scripts/vm-xnu-rebuild.sh
+      - scripts/free-kc/**
+      - scripts/kclink/**
 jobs:
   kernel:
     runs-on: ubuntu-24.04-arm
@@ -55,3 +63,21 @@ jobs:
               off += size
           print(f'{len(want)} patches applied; kernel of {len(d)} bytes built and installed')
           PY
+      - name: The kexts
+        # vm-xnu-rebuild.sh leaves a kext that does not compile out of the collection and goes on: here that is an error
+        run: |
+          if grep -E 'kext .* failed to build' "$RUNNER_TEMP/build.log"; then exit 1; fi
+          for j in kexts/*/*.json; do
+            n=$(basename "$j" .json); o=~/w/dvm/out/x12377/native-kexts/$n/objects.json
+            [ -s "$o" ] || { echo "$n: not built"; exit 1; }
+            echo "$n: $(python3 -c 'import json, sys; print(len(json.load(open(sys.argv[1]))))' "$o") object(s)"
+          done
+      - name: The collection without Apple's kexts
+        run: |
+          scripts/free-kc/build.sh > "$RUNNER_TEMP/free-kc.log" 2>&1 || { tail -60 "$RUNNER_TEMP/free-kc.log"; exit 1; }
+          tail -3 "$RUNNER_TEMP/free-kc.log"
+          # each of xnulinux's kexts in it is in its prelink info, by its bundle identifier
+          for k in XnuCPU XnuDisk XnuDrm XnuChan; do
+            grep -aq "org.xnulinux.driver.$k" /lib/firmware/xnu/kc-free.bin || { echo "$k is not in kc-free.bin"; exit 1; }
+          done
+          ls -l /lib/firmware/xnu/kc-free.bin

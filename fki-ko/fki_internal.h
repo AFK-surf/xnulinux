@@ -15,4 +15,8 @@ void fki_fpsimd_forget(void);
 int fki_cpu_map(int cpu);
 int fki_hostcall_init(void);
 void fki_hostcall_exit(void);
+int fki_chan_init(void);
+void fki_chan_exit(void);
+/* Raise host events (fki.h: FKI_EVENT_*), from any Linux context. */
+void fki_event_raise(unsigned int events);
 #endif

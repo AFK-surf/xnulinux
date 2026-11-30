@@ -23,7 +23,7 @@
 #ifndef _LINUX64_ABI_H_
 #define _LINUX64_ABI_H_
 
-#define LINUX64_ABI_VERSION 6
+#define LINUX64_ABI_VERSION 7
 
 enum linux64_call {
 	LINUX64_CALL_KERNEL_TABLES  = 210,	/* boot: a1 = XNU's kernel L1 table; the host installs its kernel-range entries */
@@ -57,11 +57,12 @@ enum linux64_call {
 	LINUX64_CALL_RANDOM         = 822,	/* a1 = buffer, a2 = length: bytes from the host's cryptographic generator */
 	LINUX64_CALL_DISK_SYNC      = 823,	/* a1 = i64 *: what was written to the system disk to stable storage; 0 or a
 					 * negative errno into *a1 */
+	LINUX64_CALL_CHAN           = 824,	/* a1 = struct linux64_chan_req: one of the byte channels to the host's processes */
 	LINUX64_CALL_HOSTCALL       = 830,	/* a1 = struct linux64_hostcall_req: a message to a Linux service and its reply */
 	LINUX64_CALL_CPU_START      = 840,	/* a1 = a CPU's MPIDR, a2 = its cpu_data_t: the host enters linux64_cpu_entry(a2) there */
 	LINUX64_CALL_IPI            = 841,	/* a1 = the target CPU's MPIDR: its linux64_ipi_pending slot is set; make it look */
 	LINUX64_CALL_HALT           = 992,	/* a1 = 1 restart, 0 halt: the hosted system shut down (halt_all_cpus); the run ends */
-	LINUX64_CALL_CONSOLE_READ   = 993,	/* a1 = struct linux64_buf_req: console input bytes */
+	LINUX64_CALL_CONSOLE_READ   = 993,	/* a1 = struct linux64_buf_req: console input bytes, result 0 when none wait */
 	LINUX64_CALL_RAMDISK_RW     = 994,	/* a1 = struct linux64_rw_req on the host-file md disk */
 	LINUX64_CALL_RAMDISK_SIZE   = 995,	/* a1 = u64 *: the host-file md disk's size, 0 when there is none */
 	LINUX64_CALL_CONSOLE_WRITE  = 996,	/* a1 = bytes, a2 = length: /dev/console output */
@@ -182,6 +183,47 @@ struct linux64_hostcall_req {
 	__UINT64_TYPE__ max;
 	__INT64_TYPE__ result;
 };
+
+/*
+ * Byte channels (LINUX64_CALL_CHAN): each a stream of bytes each way between XNU's end and a device of the host's that
+ * one process there has open. No op waits: a read or a write moves what is there or fits now (result: the bytes moved,
+ * 0 when none), and the host says when to come again with the channel's event (below). Channel 0 is the host's own
+ * (what is written to its device is the console's input, LINUX64_CALL_CONSOLE_READ): opening it here is -EBUSY.
+ *
+ * An end that opens has nothing to read. A write while the host's device is not open is -EPIPE. A reader has read all
+ * there will be when a state says LINUX64_CHAN_HUP with `in` 0: the device was open and has closed.
+ */
+#define LINUX64_CHANNELS 2
+
+enum {
+	LINUX64_CHAN_OP_OPEN  = 0,	/* XNU's end: 0, -EBUSY when it is open, -ENODEV when the host has no such channel */
+	LINUX64_CHAN_OP_CLOSE = 1,
+	LINUX64_CHAN_OP_READ  = 2,	/* into buf, at most len bytes */
+	LINUX64_CHAN_OP_WRITE = 3,	/* from buf, at most len bytes */
+	LINUX64_CHAN_OP_STATE = 4,	/* result: LINUX64_CHAN_* bits; in: the bytes that wait to be read; out: the room to write */
+};
+
+#define LINUX64_CHAN_OPEN (1U << 0)	/* the host's device is open */
+#define LINUX64_CHAN_HUP  (1U << 1)	/* it was open since XNU's end opened, and has closed */
+
+struct linux64_chan_req {
+	__UINT32_TYPE__ chan;
+	__UINT32_TYPE__ op;
+	void *buf;
+	__UINT64_TYPE__ len;
+	__UINT64_TYPE__ in, out;
+	__INT64_TYPE__ result;
+};
+
+/*
+ * Host events: what happened on the host's side of something XNU may be waiting on. The host sets their bits in
+ * linux64_host_events, together with linux64_ipi_pending of XNU's boot CPU, where that CPU returns from a call into
+ * the host (it makes that CPU call when it idles or runs user code: an interrupt of the host's); XNU takes them as it
+ * takes that CPU's interrupts (linux64_ipi_take). LINUX64_EVENT_CHAN(n): channel n's device opened or closed, wrote to
+ * a ring that was empty or read from one that was full. An event says where to look: one may come with nothing new
+ * behind it.
+ */
+#define LINUX64_EVENT_CHAN(n) (1U << (n))
 
 struct linux64_assert_info {
 	const char *file;

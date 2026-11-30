@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
 # In the VM, after scripts/vm-xnu-rebuild.sh: a kernel collection with none of Apple's kexts. The hosted kernel and xnulinux's
-# own kexts (XnuCPU, XnuDisk, XnuDrm), plus the kexts a Darwin userland needs, built from PureDarwin's sources as arm64e with
+# own kexts (XnuCPU, XnuDisk, XnuDrm, XnuChan), plus the kexts a Darwin userland needs, built from PureDarwin's sources as arm64e with
 # this kernel's own compile flags and headers (scripts/free-kc/kcc.py): a permissive AMFI, pthread, IOStorageFamily,
 # HFSEncodings and hfs; and xnulinux's own corecrypto kext (kexts/free/corecrypto: Mbed TLS behind the kernel's corecrypto
 # interface). It boots PureDarwin's userland from an HFS+ disk (scripts/mk-puredarwin-disk.sh, which prints its pd.conf):
@@ -75,7 +75,7 @@ for c in kmod-start osmalloc loadtag kalloc-type; do ( cd $F/compat && $K $O/com
 python3 $POC/scripts/free-kc/genspec.py $S $O $O/specs corecrypto amfi pthread IOStorageFamily HFSEncodings hfs
 
 N="$O/specs/corecrypto.json $O/specs/amfi.json $O/specs/pthread.json $O/specs/IOStorageFamily.json $O/specs/HFSEncodings.json $O/specs/hfs.json"
-for k in XnuCPU XnuDisk XnuDrm; do N="$N $POC/kexts/$k/$k.json"; done
+for k in XnuCPU XnuDisk XnuDrm XnuChan; do N="$N $POC/kexts/$k/$k.json"; done
 # the collection is linked into an empty one made from layout numbers and XNU's own pseudo-extensions (mk-template.py):
 # nothing of Apple's kernelcache is read
 python3 $POC/scripts/free-kc/mk-template.py $POC/scripts/free-kc/layout.json $DVM/out/k27/xnu \

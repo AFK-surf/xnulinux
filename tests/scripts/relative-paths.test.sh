@@ -8,15 +8,18 @@ sandbox_repo kexts
 R=$T/repo; mkdir -p "$T/there"; cd "$T/there" || exit 1
 
 # console-send-file.sh: the hosted console gets the caller's file, whatever the repository has under that name
-echo 127.0.0.1 > "$T/vm.ip"; : > "$T/vmkey"; stub_ssh	# scripts/vm.sh's, next to the repository; the VM's console-in
+echo 127.0.0.1 > "$T/vm.ip"; : > "$T/vmkey"; stub_ssh	# scripts/vm.sh's, next to the repository; the VM's console channel
+vmstub sudo <<'EOF'
+exec "$@"
+EOF
 echo "the caller's notes" > notes.txt; echo "the repository's notes" > "$R/notes.txt"; echo 'only here' > here.txt
-typed() { sed -n 's/^echo \(.*\) >> .*/\1/p' "$VM/var/tmp/console-in" | python3 -c 'import base64, sys; sys.stdout.write(base64.b64decode(sys.stdin.read()).decode())'; }
+typed() { sed -n 's/^echo \(.*\) >> .*/\1/p' "$VM/dev/xnu-chan0" | python3 -c 'import base64, sys; sys.stdout.write(base64.b64decode(sys.stdin.read()).decode())'; }
 /bin/bash "$R/scripts/console-send-file.sh" here.txt /tmp/h > "$T/out" 2>&1; s=$?
 check 'console-send-file.sh FILE (a file where the caller is): it is what gets typed' [ "$s $(typed)" = '0 only here' ]
-: > "$VM/var/tmp/console-in"; /bin/bash "$R/scripts/console-send-file.sh" notes.txt /tmp/n >> "$T/out" 2>&1
+: > "$VM/dev/xnu-chan0"; /bin/bash "$R/scripts/console-send-file.sh" notes.txt /tmp/n >> "$T/out" 2>&1
 check "... also when the repository has a file of that name" [ "$(typed)" = "the caller's notes" ]
-: > "$VM/var/tmp/console-in"; /bin/bash "$R/scripts/console-send-file.sh" nothing.txt /tmp/precious >> "$T/out" 2>&1; s=$?
-check '... and a file that is not there is an error, with nothing typed (the first line typed removes REMOTE)' [ $s != 0 -a ! -s "$VM/var/tmp/console-in" ]
+: > "$VM/dev/xnu-chan0"; /bin/bash "$R/scripts/console-send-file.sh" nothing.txt /tmp/precious >> "$T/out" 2>&1; s=$?
+check '... and a file that is not there is an error, with nothing typed (the first line typed removes REMOTE)' [ $s != 0 -a ! -s "$VM/dev/xnu-chan0" ]
 [ $FAILED = 0 ] || sed 's/^/    | /' "$T/out"
 
 # xnulinux-boot.sh: stopped at its first build step by a make that fails, after it has read its configuration and before
@@ -78,10 +81,11 @@ done
 for r in iokit/DEVELOPMENT/IOPlatformExpert.cpo.json bsd/DEVELOPMENT/bsd_init.o.json; do
   echo '{"directory": "/", "file": "x.c", "arguments": ["cc", "-c", "x.c", "-o", "x.o"]}' > "$O/build/xnu/k27-obj/DEVELOPMENT_ARM64_BCM2837/$r"
 done
-for k in XnuCPU XnuDisk XnuDrm; do mkdir -p $O/native-kexts/$k; echo '[]' > $O/native-kexts/$k/objects.json; done	# vm-xnu-rebuild.sh's
+for k in XnuCPU XnuDisk XnuDrm XnuChan; do mkdir -p $O/native-kexts/$k; echo '[]' > $O/native-kexts/$k/objects.json; done	# vm-xnu-rebuild.sh's
 echo 'Darwin Kernel Version 27.2.0: a stand-in' > $X/kernel-k27.macho
 DVM=dvm FREE_KC_WORK=free-kc OUT=$T/out.d/kc-free.bin /bin/bash "$R/scripts/free-kc/build.sh" > "$T/out" 2>&1; s=$?
 check 'free-kc/build.sh with DVM=dvm FREE_KC_WORK=free-kc: the collection is built' [ $s = 0 -a -s "$T/out.d/kc-free.bin" ]
+check "... of its own kexts and xnulinux's four (XnuCPU, XnuDisk, XnuDrm, XnuChan): 10" grep -qx 'wrote .* with 10 kexts' "$T/out"
 check '... its objects in FREE_KC_WORK, none beside the sources they were compiled from' \
   eval '[ -s free-kc/obj/corecrypto/objects.json ] && [ -z "$(find "$R/kexts" free-kc/src -name objects.json)" ]'
 [ $FAILED = $f ] || tail -8 "$T/out" | sed 's/^/    | /'
