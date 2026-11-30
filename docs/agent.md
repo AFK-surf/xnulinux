@@ -71,6 +71,39 @@ before anything else.
 A command is started without waiting for it: its way to its directory and its program, which can take as long as a
 file server does, holds up that command and no other, and its signals and its time limit work meanwhile.
 
+`scripts/mk-macvm-disk.sh` with `PREBUILT=1` builds the two programs and installs, all root's:
+
+| | |
+|---|---|
+| `/usr/local/libexec/xnu-agentd` | the agent (signed ad hoc where it is installed, as the helper is) |
+| `/usr/local/libexec/xnulinux-session`, `/Library/LaunchDaemons/org.xnulinux.session.plist` | the job that makes each boot's session (below) |
+| `/Library/LaunchAgents/org.xnulinux.agentd.gui.plist` | the agent's job in a login session (`xnu-agentd --gui`, Aqua) |
+| `/usr/local/share/xnulinux/org.xnulinux.agentd.tui.plist` | the agent's job in a boot without a display |
+| `/usr/local/libexec/xnu-mount-workspace`, `/etc/sudoers.d/xnulinux-workspace`, `/etc/synthetic.conf` | the workspace's helper, the rule that lets the user run it, and its mount point `/workspace` |
+
+`scripts/mk-puredarwin-disk.sh` with `AGENTD=<an xnu-agentd built on a Mac>` installs the agent and a daemon's job for
+it (`org.xnulinux.agentd.plist`): PureDarwin's launchd has no per-user domains, so the agent starts as root there and
+becomes the channel device's owner (uid 501) before anything else. That disk has no workspace helper and no sudoers
+rule.
+
+### One disk, two kinds of boot
+
+A `PREBUILT=1` disk has WindowServer and loginwindow disabled and a user without a password. Whether a boot has a
+display is the host's choice when it loads `xnu.ko` (`fb_width`, `fb_height`; in a boot bundle, `display`), and
+`xnulinux-session` (`tools/hosted/xnulinux-session`) follows it at each boot:
+
+- **No display.** WindowServer and loginwindow are disabled, and what a boot with a display left on the same disk is
+  taken back: the two are taken out of launchd, and `/etc/kcpassword` and the automatic login are removed. The agent
+  is started in the user's launchd domain (`launchctl bootstrap user/501`), where commands have the user's Mach
+  bootstrap without a login. For builds and anything that needs no window.
+- **A display.** The user gets a random password made at this boot, known only to automatic login; developer mode and
+  UI automation are allowed; WindowServer and loginwindow are enabled and started, and the user is logged in. launchd
+  starts the agent in that login session, and the agent says HELLO only once the desktop is up (the session is on the
+  console, logged in and not locked, and the Dock has a window on the screen). A command then reaches the window server.
+  The password is made once for each instance of the disk and kept on its copy-on-write layer; the disk itself has
+  none. A boot without a display in between removes it, and the next boot with one makes another, and removes the
+  keychains the user had: they were the old password's, and the login makes new ones.
+
 ## The workspace
 
 A START can ask for the workspace: the agent then runs `sudo -n /usr/local/libexec/xnu-mount-workspace` first, once
@@ -97,3 +130,28 @@ The host writes `/etc/xnulinux/workspace.conf`, as root, when it gives the hoste
 lets that somebody's commands in: the file is root's and only root's to write, and the helper takes it as true.
 `/usr/local/libexec/xnu-mount-workspace` and the rule that lets uid 501 run it with no argument
 (`tools/agent/sudoers.d/xnulinux-workspace`, as `/etc/sudoers.d/xnulinux-workspace`) are root's too.
+
+## A boot bundle
+
+`scripts/xnulinux-boot.sh --bundle BOOT.json --disk DISK` boots a system that a `boot.json` describes, instead of one
+configured in `/etc/xnulinux.conf` (`scripts/boot-bundle.py` has the format):
+
+```json
+{
+  "schema_version": 1,
+  "image": "xnu/kc.bin",
+  "trustcache": "xnu/trustcache.bin",
+  "root_uuid": "…", "boot_uuid": "…", "preboot_uuid": "…",
+  "cpus": 4,
+  "ram_mb": 7900,
+  "bootargs": "amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10",
+  "display": null
+}
+```
+
+`"display": null` boots without a display (`fb_width=0 fb_height=0`); `{"width": 1280, "height": 800, "hz": 30}` boots
+with one of that size and refresh rate. `image` and `trustcache` are names under the host's firmware path. The bundle
+holds everything of a boot that belongs to the system and nothing of the host, so one bundle and one disk boot alike
+on every host that has `fki`; what is the host's own (the GPU bridge, the keystore file) stays in the environment.
+An optional `golden_verity` member (`root_hash`, `salt`, `data_blocks`) describes the disk's dm-verity tree for
+whoever sets that device up; the boot script checks its form and does not use it.

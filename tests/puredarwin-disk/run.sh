@@ -12,8 +12,8 @@ W=$(mktemp -d); M="$W/mnt"; mkdir "$M"
 trap 'rm -rf "$W"' EXIT
 python3 "$HERE/check.py" --make-root "$W/root.tar.gz"
 
-check_disk() {
-  local img=$1 conf=$2
+check_disk() {	# check_disk IMG CONF [AGENTD PLIST]
+  local img=$1 conf=$2; shift 2
   [ ! -e "$img.dmg" ] || { echo "the script left its work file $img.dmg"; exit 1; }
   if [ "$(uname -s)" = Linux ]; then
     local L
@@ -21,14 +21,14 @@ check_disk() {
     trap 'sudo umount "$M" 2>/dev/null || true; sudo losetup -d "$L" 2>/dev/null || true; rm -rf "$W"' EXIT
     sudo fsck.hfsplus -fn "${L}p1"
     sudo mount -t hfsplus -o ro "${L}p1" "$M"
-    sudo python3 "$HERE/check.py" "$img" "$conf" "$W/root.tar.gz" "$M"
+    sudo python3 "$HERE/check.py" "$img" "$conf" "$W/root.tar.gz" "$M" "$@"
     sudo umount "$M"
     sudo losetup -d "$L"
     trap 'rm -rf "$W"' EXIT
   else
     trap 'sudo hdiutil detach -quiet "$M" 2>/dev/null || true; rm -rf "$W"' EXIT
     sudo hdiutil attach -quiet -readonly -owners on -nobrowse -imagekey diskimage-class=CRawDiskImage -mountpoint "$M" "$img"
-    sudo python3 "$HERE/check.py" "$img" "$conf" "$W/root.tar.gz" "$M"
+    sudo python3 "$HERE/check.py" "$img" "$conf" "$W/root.tar.gz" "$M" "$@"
     sudo hdiutil detach -quiet "$M"
     trap 'rm -rf "$W"' EXIT
   fi
@@ -52,5 +52,22 @@ if DISK_UUID="not-a-uuid" bash "$SCRIPT" "$W/root.tar.gz" "$W/pd-bad.img" 64m >/
   exit 1
 fi
 [ ! -e "$W/pd-bad.img" ] || { echo "invalid DISK_UUID created $W/pd-bad.img"; exit 1; }
+
+# AGENTD: the disk runs the host's commands (a stand-in for the program, with the header of an arm64 Mach-O executable:
+# what is checked is that it is one, where it is put, and whose it is)
+printf '\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00\x02\x00\x00\x00stand-in xnu-agentd\n' > "$W/xnu-agentd"
+AGENTD="$W/xnu-agentd" bash "$SCRIPT" "$W/root.tar.gz" "$W/pd-agent.img" 64m > "$W/pd-agent.conf"
+check_disk "$W/pd-agent.img" "$W/pd-agent.conf" "$W/xnu-agentd" "$HERE/../../tools/hosted/launchd/org.xnulinux.agentd.plist"
+if AGENTD="$W/no-such-agentd" bash "$SCRIPT" "$W/root.tar.gz" "$W/pd-noagent.img" 64m >/dev/null 2>&1; then
+  echo "expected a missing AGENTD to fail"
+  exit 1
+fi
+[ ! -e "$W/pd-noagent.img" ] || { echo "a missing AGENTD made $W/pd-noagent.img"; exit 1; }
+printf 'not a program of the hosted system\n' > "$W/not-agentd"
+if AGENTD="$W/not-agentd" bash "$SCRIPT" "$W/root.tar.gz" "$W/pd-notagent.img" 64m >/dev/null 2>&1; then
+  echo "expected an AGENTD that is no arm64 Mach-O executable to fail"
+  exit 1
+fi
+[ ! -e "$W/pd-notagent.img" ] || { echo "an AGENTD that is no program made $W/pd-notagent.img"; exit 1; }
 
 echo "mk-puredarwin-disk.sh on $(uname -s): ok"

@@ -12,9 +12,29 @@
 #   mk-puredarwin-disk.sh ROOT.tar.gz OUT.img [SIZE (1g)]   prints the disk's configuration for xnulinux-boot.sh (MAC_CONF):
 #   ROOT_UUID and BOOT_UUID, the partition's GUID (optional DISK_UUID sets a deterministic partition GUID; optional
 #   MOUNT_NFS=<path> supplies a prebuilt arm64 Darwin /sbin/mount_nfs instead of building tools/puredarwin/mount_nfs.c)
+# With AGENTD=<an xnu-agentd built for the hosted system: tools/agent, `make hosted` on a Mac> the disk runs the
+# host's commands: the program as /usr/local/libexec/xnu-agentd and a launchd job that starts it at boot. PureDarwin's
+# launchd has no per-user domains, so the job is a daemon's: xnu-agentd starts as root and becomes the channel
+# device's owner, the user the commands run as. (No workspace helper and no sudoers rule: nothing mounts one there.)
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 ROOT=$1 OUT=$2 SIZE=${3:-1g}
+arm64_executable() {	# what the hosted system can run: said before a disk is made of anything else
+  python3 - "$1" <<'PY'
+import struct, sys
+p = sys.argv[1]
+try:
+    hdr = open(p, 'rb').read(16)
+except OSError as e:
+    sys.exit(f'{p}: {e}')
+if len(hdr) < 16:
+    sys.exit(f'{p}: not an arm64 Mach-O executable')
+magic, cputype, _, filetype = struct.unpack('<IiiI', hdr)
+if magic != 0xfeedfacf or cputype != 0x0100000c or filetype != 2:
+    sys.exit(f'{p}: expected arm64 Mach-O executable (got magic={magic:#x} cputype={cputype:#x} filetype={filetype})')
+PY
+}
+[ -z "${AGENTD:-}" ] || arm64_executable "$AGENTD"
 if [ -n "${DISK_UUID:-}" ]; then
   uuid=$(printf '%s' "$DISK_UUID" | tr a-z A-Z)
   if [[ ! "$uuid" =~ ^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$ ]]; then
@@ -36,19 +56,7 @@ else
   bash "$REPO/scripts/build-mount-nfs.sh" "$MOUNT_NFS_TMP"
   MOUNT_NFS_BIN=$MOUNT_NFS_TMP
 fi
-python3 - "$MOUNT_NFS_BIN" <<'PY'
-import struct, sys
-p = sys.argv[1]
-try:
-    hdr = open(p, 'rb').read(16)
-except OSError as e:
-    sys.exit(f'{p}: {e}')
-if len(hdr) < 16:
-    sys.exit(f'{p}: not an arm64 Mach-O executable')
-magic, cputype, _, filetype = struct.unpack('<IiiI', hdr)
-if magic != 0xfeedfacf or cputype != 0x0100000c or filetype != 2:
-    sys.exit(f'{p}: expected arm64 Mach-O executable (got magic={magic:#x} cputype={cputype:#x} filetype={filetype})')
-PY
+arm64_executable "$MOUNT_NFS_BIN"
 M=$(mktemp -d); D="$OUT.dmg"
 rm -f "$D"
 if [ "$(uname -s)" = Linux ]; then
@@ -73,6 +81,18 @@ if [ "$(uname -s)" = Linux ]; then
   sudo find "$M" -xdev -type f -links +1 -print0 | while IFS= read -r -d '' f; do
     sudo cp -p "$f" "$f.mkpd" && sudo mv -f "$f.mkpd" "$f"
   done
+fi
+if [ -n "${AGENTD:-}" ]; then
+  for d in usr/local/libexec Library/LaunchDaemons; do
+    p=$M
+    for c in ${d//\// }; do	# each directory on the way is the root's own: a link there could lead out of it, to this host's files
+      p=$p/$c
+      [ ! -L "$p" ] || { echo "${p#"$M"} of the root is a link: the agent is not installed through it" >&2; exit 1; }
+      [ -d "$p" ] || sudo install -d -m 755 -o 0 -g 0 "$p"
+    done
+  done
+  sudo install -m 755 -o 0 -g 0 "$AGENTD" "$M/usr/local/libexec/xnu-agentd"
+  sudo install -m 644 -o 0 -g 0 "$REPO/tools/hosted/launchd/org.xnulinux.agentd.plist" "$M/Library/LaunchDaemons/"
 fi
 sudo rm -rf "$M/.fseventsd" "$M/.Spotlight-V100"
 F=$(mktemp)

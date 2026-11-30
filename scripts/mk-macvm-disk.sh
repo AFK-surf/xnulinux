@@ -18,7 +18,10 @@
 #  - OUT_DIR=<dir>              : stage mac.img, mac.conf and trustcache.bin locally (skip scripts/vm.sh)
 #  - PREBUILT=1                 : golden-disk mode (gui-user.py --no-password, no xnulinux.shell; disables WindowServer
 #                                 and loginwindow by default for zero-overhead headless boots, while pre-writing the ByHost
-#                                 sRGB profile for the hosted unique-chip-id so on-demand GUI sessions get sRGB immediately)
+#                                 sRGB profile for the hosted unique-chip-id so on-demand GUI sessions get sRGB immediately).
+#                                 The disk runs the host's commands and serves boots with and without a display:
+#                                 xnu-agentd, the workspace's helper with its sudoers rule and mount point (tools/agent),
+#                                 and the job that makes each boot's session (tools/hosted/xnulinux-session)
 #  - XCODE_APP=<path/Xcode.app> : copy Xcode.app into /Applications, link xcode-select, write license acceptance keys
 #  - CLT_PKG=<path/CLT.pkg>     : expand Command Line Tools package into /Library/Developer/CommandLineTools
 #  - ZERO_FREE=1                : purge caches/logs, zero free space on Data before unmount, verify with fsck_apfs -n
@@ -36,6 +39,7 @@ XCODE_APP=${XCODE_APP:-}
 CLT_PKG=${CLT_PKG:-}
 ZERO_FREE=${ZERO_FREE:-0}
 CLT_TMP=""
+AGENT_TMP=""
 STAGE_DIR=""
 IMG_TMP=""
 DEV=""
@@ -100,6 +104,9 @@ cleanup() {
   fi
   if [ -n "${CLT_TMP:-}" ]; then
     rm -rf "$CLT_TMP" || true
+  fi
+  if [ -n "${AGENT_TMP:-}" ]; then
+    rm -rf "$AGENT_TMP" || true
   fi
   if [ -n "${STAGE_DIR:-}" ]; then
     if [ $held = 0 ]; then
@@ -181,6 +188,32 @@ if [ -d "$GPU" ]; then
   sudo -n chown -R root:wheel "$D/Library/GPUBundles"
 else
   echo "no GPU bundle at $GPU: the hosted system runs without a Metal device"
+fi
+# PREBUILT=1: the host's commands and the boot's session. xnu-agentd and the workspace's helper are built here, for
+# this Mac's architecture, which is the hosted system's. Everything is root's and nobody else's to write: the helper is
+# what the user may run as root, and the session job runs as root at every boot. So are the directories that lead to
+# them (each one itself: what else is in them is not this script's). The two programs are signed where they are
+# installed (ad hoc, over the linker's own signature), before the trust cache is taken further down.
+if [ "$PREBUILT" = 1 ]; then
+  AGENT_TMP=$(mktemp -d "$W/agent.XXXXXX")
+  make -s -C tools/agent hosted O="$AGENT_TMP"
+  L=$D/usr/local
+  sudo -n install -d -m 755 -o root -g wheel "$L" "$L/libexec" "$L/share" "$L/share/xnulinux"
+  sudo -n mkdir -p "$D/Library/LaunchAgents" "$D/private/etc/sudoers.d"
+  sudo -n install -m 755 -o root -g wheel "$AGENT_TMP/xnu-agentd" "$AGENT_TMP/xnu-mount-workspace" tools/hosted/xnulinux-session "$L/libexec/"
+  sudo -n codesign -f -s - "$L/libexec/xnu-agentd" "$L/libexec/xnu-mount-workspace"
+  sudo -n install -m 644 -o root -g wheel tools/hosted/launchd/org.xnulinux.session.plist "$D/Library/LaunchDaemons/"
+  sudo -n install -m 644 -o root -g wheel tools/hosted/launchd/org.xnulinux.agentd.gui.plist "$D/Library/LaunchAgents/"
+  # (not where launchd looks by itself: the session job loads it, in a boot without a display)
+  sudo -n install -m 644 -o root -g wheel tools/hosted/launchd/org.xnulinux.agentd.tui.plist "$L/share/xnulinux/"
+  sudo -n install -m 440 -o root -g wheel tools/agent/sudoers.d/xnulinux-workspace "$D/private/etc/sudoers.d/"
+  # /workspace, where the helper mounts: the system volume's root is read-only, and synthetic.conf's names are made
+  # in it at each boot
+  sudo -n grep -qx workspace "$D/private/etc/synthetic.conf" 2>/dev/null ||
+    echo workspace | sudo -n tee -a "$D/private/etc/synthetic.conf" >/dev/null
+  rm -rf "$AGENT_TMP"
+  AGENT_TMP=""
+  echo "agent: xnu-agentd, xnu-mount-workspace, the session job"
 fi
 # Third-party applications for the hosted system (e.g. Google Chrome, fetched from its vendor on this host; never in the
 # repo): every *.app in $APPS goes to /Applications on the Data volume.

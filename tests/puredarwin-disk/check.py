@@ -4,15 +4,19 @@
 
     check.py --make-root ROOT.tar.gz        a small root file system as a tarball (no root needed: the members' owners
                                             and modes are written into the archive)
-    check.py IMG CONF ROOT.tar.gz MOUNT     IMG is the disk, CONF what the script printed, MOUNT the volume mounted
-                                            read-only with owners (run as root)
+    check.py IMG CONF ROOT.tar.gz MOUNT [AGENTD PLIST]
+                                            IMG is the disk, CONF what the script printed, MOUNT the volume mounted
+                                            read-only with owners (run as root); AGENTD and PLIST: the script was
+                                            given that xnu-agentd (AGENTD=) and installs it with that launchd job
 
 The second form checks what the hosted kernel depends on: the GUID partition table has one Apple HFS+ partition whose
 unique GUID is CONF's ROOT_UUID and BOOT_UUID (xnu.ko finds the root by it); the volume is HFS+ with a journal that has
 nothing to replay, and was unmounted cleanly (XNU refuses a dirty volume without a journal for good, and would replay
 a journal that still holds transactions over what the host wrote); every member of the tarball is on the volume
 with its type, mode, owner, group, size, content and link target, a hard link as one file with its target on a Mac
-and as a file of its own on Linux; /sbin/fsck is the script's own.
+and as a file of its own on Linux; /sbin/fsck is the script's own. With AGENTD, that file is
+/usr/local/libexec/xnu-agentd and PLIST /Library/LaunchDaemons/org.xnulinux.agentd.plist, root's, with the directories
+that lead to them; without, neither is there.
 """
 import hashlib
 import io
@@ -160,9 +164,14 @@ def volume(img, start):
     print(f'volume: HFS+, journal of {jsize >> 10} kB {state}, unmounted cleanly (attributes {attr:#x})')
 
 
-def tree(root_tar, mount):
+def tree(root_tar, mount, agent=()):
     tar = tarfile.open(root_tar)
     names, inode, bad, n = set(), {}, 0, 0
+    added = {}		# what the script adds for the agent: its mode, and its content
+    if agent:
+        added = {'usr/local': (0o755, None), 'usr/local/libexec': (0o755, None), 'Library': (0o755, None),
+                 'Library/LaunchDaemons': (0o755, None), 'usr/local/libexec/xnu-agentd': (0o755, open(agent[0], 'rb').read()),
+                 'Library/LaunchDaemons/org.xnulinux.agentd.plist': (0o644, open(agent[1], 'rb').read())}
     for m in tar:
         name = m.name[2:] if m.name.startswith('./') else m.name
         if name in ('', '.'):
@@ -203,7 +212,7 @@ def tree(root_tar, mount):
     for d, dirs, files in os.walk(mount):
         for f in dirs + files:
             rel = os.path.relpath(os.path.join(d, f), mount)
-            if rel not in names and rel not in OWN and rel not in INSTALLED:
+            if rel not in names and rel not in OWN and rel not in INSTALLED and rel not in added:
                 extra.append(rel)
             st = os.lstat(os.path.join(d, f))
             if LINUX and stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
@@ -246,7 +255,14 @@ def tree(root_tar, mount):
                 or pl.get('ProgramArguments') != want_args:
             bad += 1
             print('org.xnulinux.network.plist has unexpected contents:', pl)
-    print(f'tree: {n} members compared, {bad} wrong')
+    for rel, (mode, data) in added.items():
+        p = os.path.join(mount, rel)
+        st = os.lstat(p) if os.path.lexists(p) else None
+        kind = st and (stat.S_ISREG(st.st_mode) if data is not None else stat.S_ISDIR(st.st_mode))
+        if not kind or [stat.S_IMODE(st.st_mode), st.st_uid, st.st_gid] != [mode, 0, 0] or (data is not None and open(p, 'rb').read() != data):
+            bad += 1
+            print("the agent's", rel, 'is not there as it should be:', [oct(st.st_mode), st.st_uid, st.st_gid] if st else 'missing')
+    print(f'tree: {n} members compared{", the agent installed" if agent else ""}, {bad} wrong')
     return bad
 
 
@@ -255,4 +271,4 @@ if sys.argv[1] == '--make-root':
 else:
     img, conf, root_tar, mount = sys.argv[1:5]
     volume(img, partition(img, conf))
-    sys.exit(1 if tree(root_tar, mount) else 0)
+    sys.exit(1 if tree(root_tar, mount, sys.argv[5:7]) else 0)

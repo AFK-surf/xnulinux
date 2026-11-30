@@ -6,7 +6,7 @@
 # which ends the script there (on Linux its `cp -c` does, one line earlier). No image is touched; diskutil and sudo
 # are stand-ins that fail, should the script ever get to them. The full run further down has stand-ins of its own.
 . "$(dirname "$0")/lib.sh"
-sandbox_repo tools/hosted/gui-user.py
+sandbox_repo tools/hosted tools/agent
 check 'mk-macvm-disk.sh syntax ok' bash -n "$REPO/scripts/mk-macvm-disk.sh"
 check 'mk-puredarwin-disk.sh syntax ok' bash -n "$REPO/scripts/mk-puredarwin-disk.sh"
 
@@ -182,6 +182,19 @@ EOF
 stub fsck_apfs <<'EOF'
 exit 0
 EOF
+stub install <<'EOF'
+# what is installed is root's: said in the call (checked below), not done here, where nobody is root
+args=(); while [ $# -gt 0 ]; do case $1 in -o|-g) shift 2;; *) args+=("$1"); shift;; esac; done
+exec /usr/bin/install "${args[@]}"
+EOF
+stub codesign <<'EOF'
+exit 0
+EOF
+stub make <<'EOF'
+# tools/agent's programs for the hosted system: built where O= says
+o=; for a in "$@"; do case $a in O=*) o=${a#O=};; esac; done
+case " $* " in *" -C tools/agent hosted "*) printf 'built-agentd\n' > "$o/xnu-agentd"; printf 'built-helper\n' > "$o/xnu-mount-workspace";; *) exit 2;; esac
+EOF
 stub sudo <<'EOF'
 if [ "${1:-}" = "-n" ]; then shift; fi
 env_vars=()
@@ -203,13 +216,33 @@ esac
 EOF
 stub diskutil <<'EOF'
 case $1 in
+  # (answers in one write, as the real one's are: under the script's pipefail, a `diskutil info | grep -q` whose grep
+  # has its match and is gone before a second write would end as a failed pipeline, now and then)
   list)
-    printf '   1: APFS Volume Macintosh HD disk25s1\n   2: APFS Volume Data disk25s2\n   3: APFS Volume Preboot disk25s3\n' ;;
+    exec cat <<'X'
+   1: APFS Volume Macintosh HD disk25s1
+   2: APFS Volume Data disk25s2
+   3: APFS Volume Preboot disk25s3
+X
+    ;;
   info)
     case $2 in
-      disk25s1) printf '   APFS Physical Store: disk25s2\n   Volume Name: Macintosh HD\n   Volume UUID: AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE\n' ;;
-      disk25s2) printf '   APFS Physical Store: disk25s2\n   Volume Name: Data\n' ;;
-      disk25s3) printf '   APFS Physical Store: disk25s2\n   Volume Name: Preboot\n' ;;
+      disk25s1) exec cat <<'X'
+   APFS Physical Store: disk25s2
+   Volume Name: Macintosh HD
+   Volume UUID: AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE
+X
+      ;;
+      disk25s2) exec cat <<'X'
+   APFS Physical Store: disk25s2
+   Volume Name: Data
+X
+      ;;
+      disk25s3) exec cat <<'X'
+   APFS Physical Store: disk25s2
+   Volume Name: Preboot
+X
+      ;;
     esac ;;
   mount)
     mp=""; dev=""; while [ $# -gt 0 ]; do
@@ -263,6 +296,46 @@ dev = gp['com.apple.ColorSync.Devices']['Device.mntr.44726F69-6456-4D00-0000-000
 assert dev['CustomProfiles']['1'] == '/System/Library/ColorSync/Profiles/sRGB Profile.icc', gp
 EOF
 
+# PREBUILT=1: the host's commands and the boot's session are on the disk, root's alone to write
+mode() { python3 -c 'import os, stat, sys; print(oct(stat.S_IMODE(os.stat(sys.argv[1]).st_mode)))' "$1"; }
+DV=$T/vols/data
+check 'PREBUILT=1 built xnu-agentd and the workspace helper for the hosted system, and installed them' eval \
+  'called "^make -s -C tools/agent hosted O=" && [ "$(cat "$DV/usr/local/libexec/xnu-agentd")" = built-agentd ] &&
+   [ "$(cat "$DV/usr/local/libexec/xnu-mount-workspace")" = built-helper ] &&
+   [ "$(mode "$DV/usr/local/libexec/xnu-agentd")$(mode "$DV/usr/local/libexec/xnu-mount-workspace")" = 0o7550o755 ]'
+check '... with the session job, as the repository has it, and its launchd job' eval \
+  'cmp -s "$REPO/tools/hosted/xnulinux-session" "$DV/usr/local/libexec/xnulinux-session" && [ "$(mode "$DV/usr/local/libexec/xnulinux-session")" = 0o755 ] &&
+   cmp -s "$REPO/tools/hosted/launchd/org.xnulinux.session.plist" "$DV/Library/LaunchDaemons/org.xnulinux.session.plist"'
+check "... the agent's job for a login session where launchd looks, the one for a boot without a display where it does not" eval \
+  'cmp -s "$REPO/tools/hosted/launchd/org.xnulinux.agentd.gui.plist" "$DV/Library/LaunchAgents/org.xnulinux.agentd.gui.plist" &&
+   cmp -s "$REPO/tools/hosted/launchd/org.xnulinux.agentd.tui.plist" "$DV/usr/local/share/xnulinux/org.xnulinux.agentd.tui.plist" &&
+   [ -z "$(find "$DV/Library" -name "org.xnulinux.agentd.tui.plist")" ]'
+check "... the sudoers rule for the helper, readable by root alone" eval \
+  'cmp -s "$REPO/tools/agent/sudoers.d/xnulinux-workspace" "$DV/private/etc/sudoers.d/xnulinux-workspace" && [ "$(mode "$DV/private/etc/sudoers.d/xnulinux-workspace")" = 0o440 ]'
+check '... /workspace among the names made in the root at boot, once' [ "$(cat "$DV/private/etc/synthetic.conf")" = workspace ]
+ST="$T/\.mk-macvm-disk\.[A-Za-z0-9_]*"	# the run's staging directory, as a pattern: its volumes and its work are in it
+check "... all of it root's, file by file: every install says so" eval \
+  '[ "$(grep -c "^install " "$T/calls")" = 6 ] && [ "$(grep -c "^install .*-o root -g wheel " "$T/calls")" = 6 ]'
+check "... and the directories that lead to the programs, each one itself" called \
+  "^install -d -m 755 -o root -g wheel $ST/data/usr/local $ST/data/usr/local/libexec $ST/data/usr/local/share $ST/data/usr/local/share/xnulinux\$"
+check '... with nothing given away below a directory that was there' not called '^chown -R [^ ]* .*/(usr/local|private/etc)'
+check '... the two programs signed where they are installed' called \
+  "^codesign -f -s - $ST/data/usr/local/libexec/xnu-agentd $ST/data/usr/local/libexec/xnu-mount-workspace\$"
+check '... before the trust cache is taken' eval \
+  '[ "$(grep -n -m1 "^codesign " "$T/calls" | cut -d: -f1)" -lt "$(grep -n -m1 "extract-trustcache.py" "$T/calls" | cut -d: -f1)" ]'
+check '... built in a directory of its own, which is gone' eval \
+  'called "^make -s -C tools/agent hosted O=$ST/agent\.[A-Za-z0-9]{6}\$" && [ -z "$(find "$OUT_STAGE" "$T/work-prebuilt" -name "agent.*")" ]'
+check '... and every plist of it is one' python3 - "$DV" <<'EOF'
+import plistlib, sys
+D = sys.argv[1]
+for p, label in (('Library/LaunchDaemons/org.xnulinux.session.plist', 'org.xnulinux.session'),
+                 ('Library/LaunchAgents/org.xnulinux.agentd.gui.plist', 'org.xnulinux.agentd.gui'),
+                 ('usr/local/share/xnulinux/org.xnulinux.agentd.tui.plist', 'org.xnulinux.agentd.tui')):
+    assert plistlib.load(open(f'{D}/{p}', 'rb'))['Label'] == label, p
+gui = plistlib.load(open(f'{D}/Library/LaunchAgents/org.xnulinux.agentd.gui.plist', 'rb'))
+assert gui['LimitLoadToSessionType'] == 'Aqua' and gui['ProgramArguments'] == ['/usr/local/libexec/xnu-agentd', '--gui'], gui
+EOF
+
 # OUT_DIR=/ is an output directory that exists, not "no OUT_DIR": refused before any disk tool or the VM is reached
 : > "$T/calls"
 check 'OUT_DIR=/ is refused' not env SRC="$HOME/fresh.img" OUT_DIR=/ /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" > "$T/root.out" 2>&1
@@ -289,6 +362,7 @@ cx_fails() {	# cx_fails [the release that fails too, as a pattern of its command
     /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" > "$T/cx.out" 2>&1
 }
 check 'a failing cryptex copy fails the run' not cx_fails
+check '... which, not being PREBUILT=1, built no agent' not called '^make '
 check '... which force-detaches the cryptex image before it unmounts Preboot' [ "$(released)" = "hdiutil detach cx -force,$volumes" ]
 check '... and removes its staging directory' not staged
 for held in 'diskutil unmount force */preboot' 'hdiutil detach */cx -force' 'hdiutil detach /dev/disk25 -force'; do
