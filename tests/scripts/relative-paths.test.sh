@@ -20,6 +20,13 @@ check 'console-send-file.sh FILE (a file where the caller is): it is what gets t
 check "... also when the repository has a file of that name" [ "$(typed)" = "the caller's notes" ]
 : > "$VM/dev/xnu-chan0"; /bin/bash "$R/scripts/console-send-file.sh" nothing.txt /tmp/precious >> "$T/out" 2>&1; s=$?
 check '... and a file that is not there is an error, with nothing typed (the first line typed removes REMOTE)' [ $s != 0 -a ! -s "$VM/dev/xnu-chan0" ]
+rm -f "$VM/dev/xnu-chan0"; mkdir "$VM/dev/xnu-chan0"	# a console channel that does not open (on the host: somebody has it, EBUSY)
+/bin/bash "$R/scripts/console-send-file.sh" here.txt /tmp/h >> "$T/out" 2>&1; s=$?
+check '... a console channel that cannot be opened is an error' [ $s != 0 ]
+rmdir "$VM/dev/xnu-chan0"; mkfifo "$VM/dev/xnu-chan0"; ( : < "$VM/dev/xnu-chan0" ) &	# one that is read no more (on the host: the run over, EPIPE)
+/bin/bash "$R/scripts/console-send-file.sh" here.txt /tmp/h >> "$T/out" 2>&1; s=$?; wait
+check '... and one that stops taking the lines is an error' [ $s != 0 ]
+rm -f "$VM/dev/xnu-chan0"
 [ $FAILED = 0 ] || sed 's/^/    | /' "$T/out"
 
 # xnulinux-boot.sh: stopped at its first build step by a make that fails, after it has read its configuration and before

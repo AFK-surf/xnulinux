@@ -56,6 +56,7 @@ static int dev_open_as(struct file *f, unsigned int n, unsigned int flags)
 }
 static int dev_open(unsigned int n, unsigned int flags) { return dev_open_as(&dev[n], n, flags); }
 static void dev_close(unsigned int n) { chan_fops.release(&ino, &dev[n]); }
+static int dev_again(unsigned int n, unsigned int flags) { dev_close(n); return dev_open(n, flags); }	/* as a process that read the end of its stream */
 static long dev_read(unsigned int n, void *buf, size_t len) { return chan_fops.read(&dev[n], buf, len, 0); }
 static long dev_write(unsigned int n, const void *buf, size_t len) { return chan_fops.write(&dev[n], buf, len, 0); }
 static unsigned int dev_poll(unsigned int n) { return chan_fops.poll(&dev[n], 0); }	/* a look: no entry left on the queue */
@@ -207,8 +208,9 @@ static void c_refused(void)
 
 /*
  * The end of the stream: an end reads it once the other, having been open with it, has closed, and after what the
- * other wrote. Before the other end was open there is none (nothing to read yet), and it is over when the other end
- * is open again.
+ * other wrote. Before the other end was open there is none (nothing to read yet). It stays the end when the other end
+ * is open again, whose writes find no room meanwhile: until the end that read it closes and opens, or (the foreign
+ * kernel's) begins again in one step.
  */
 static void c_hup(void)
 {
@@ -227,20 +229,39 @@ static void c_hup(void)
 	CK(dev_read(0, b, 8) == 3 && !memcmp(b, "bye", 3), "what the foreign end wrote before it closed is not read");
 	CK(dev_read(0, b, 8) == 0 && dev_poll(0) == EPOLLHUP, "then: not the end of the stream (0 bytes), or polls %#x", dev_poll(0));
 	CK(fki_chan_open(0) == 0, "the foreign end does not open again");
-	CK(dev_read(0, b, 8) == -EAGAIN && dev_poll(0) == (EPOLLOUT | EPOLLWRNORM), "the foreign end back: the device polls %#x", dev_poll(0));
+	CK(dev_read(0, b, 8) == 0 && dev_poll(0) == EPOLLHUP && dev_write(0, "x", 1) == -EPIPE,
+	    "the foreign end back: the device's stream is no longer over (it polls %#x)", dev_poll(0));
+	CK(fki_chan_state(0, &in, &out) == FKI_CHAN_OPEN && out == 0 && fki_chan_write(0, "new", 3) == 0,
+	    "... or the new foreign end's write goes before the device has left the stream that is over (room for %lu)", out);
+	CK(dev_again(0, O_NONBLOCK) == 0 && dev_read(0, b, 8) == -EAGAIN && dev_poll(0) == (EPOLLOUT | EPOLLWRNORM),
+	    "the device closed and open again: it polls %#x", dev_poll(0));
+	CK(fki_chan_state(0, &in, &out) == FKI_CHAN_OPEN && out == CHAN_RING && fki_chan_write(0, "new", 3) == 3 && dev_read(0, b, 8) == 3 && !memcmp(b, "new", 3),
+	    "... and the two are not in a new stream (the foreign end's state %#x, room for %lu)", fki_chan_state(0, &in, &out), out);
 	/* and the foreign end's view of the device */
-	CK(fki_chan_state(0, &in, &out) == FKI_CHAN_OPEN, "the foreign end's state with the device open: %#x", fki_chan_state(0, &in, &out));
 	CK(dev_write(0, "ls\n", 3) == 3, "the device's write");
 	dev_close(0);	/* as `printf 'ls\n' > /dev/xnu-chan0` leaves it */
 	CK(fki_chan_state(0, &in, &out) == FKI_CHAN_HUP && in == 3 && out == 0, "the device closed with 3 bytes unread: state %#x, %lu to read",
 	    fki_chan_state(0, &in, &out), in);
+	CK(dev_open(0, O_NONBLOCK) == 0, "the device does not open again");	/* the next process, before the end of the first one's stream is read */
+	CK(fki_chan_state(0, &in, &out) == (FKI_CHAN_OPEN | FKI_CHAN_HUP) && in == 3 && out == 0, "the device back: state %#x, %lu to read, room for %lu",
+	    fki_chan_state(0, &in, &out), in, out);
+	CK(dev_write(0, "ps\n", 3) == -EAGAIN && !(dev_poll(0) & (EPOLLOUT | EPOLLHUP)), "its write goes into a stream that is over (it polls %#x)", dev_poll(0));
 	CK(fki_chan_read(0, b, 8) == 3 && !memcmp(b, "ls\n", 3), "what the device wrote before it closed is not read");
-	CK(fki_chan_state(0, &in, &out) == FKI_CHAN_HUP && in == 0, "then: not the end of the stream");
-	CK(dev_open(0, O_NONBLOCK) == 0, "the device does not open again");
-	CK(fki_chan_state(0, &in, &out) == FKI_CHAN_OPEN, "the device back: state %#x", fki_chan_state(0, &in, &out));
+	CK(fki_chan_state(0, &in, &out) == (FKI_CHAN_OPEN | FKI_CHAN_HUP) && in == 0, "then: not the end of the stream");
+	CK(fki_chan_write(0, "x", 1) == -EPIPE, "a foreign write into its stream that is over is not -EPIPE");
+	CK(fki_chan_reopen(0) == 0 && fki_chan_state(0, &in, &out) == FKI_CHAN_OPEN && in == 0 && out == CHAN_RING,
+	    "the foreign end begins again: state %#x, room for %lu", fki_chan_state(0, &in, &out), out);
+	CK(dev_poll(0) == (EPOLLOUT | EPOLLWRNORM) && dev_write(0, "ps\n", 3) == 3 && fki_chan_read(0, b, 8) == 3 && !memcmp(b, "ps\n", 3),
+	    "... and the device's write does not go, or arrive");
+	CK(dev_write(0, "zz", 2) == 2 && fki_chan_reopen(0) == 0 && fki_chan_read(0, b, 8) == 0, "the foreign end begins again in the middle of a stream: it reads what was written before");
+	CK(dev_read(0, b, 8) == 0 && dev_poll(0) == EPOLLHUP, "... or the stream is not over for the device");
+	CK(fki_chan_reopen(FKI_CHANNELS) == -ENODEV, "a channel that is not there begins again");
 	fki_chan_close(0);
+	CK(fki_chan_reopen(0) == -EBADF, "a foreign end that is not open begins again");
 	CK(fki_chan_open(0) == 0 && fki_chan_state(0, &in, &out) == FKI_CHAN_OPEN, "the foreign end reopened with the device open: not just open");
 	dev_close(0);
+	CK(fki_chan_state(0, &in, &out) == 0, "the device, never in a stream with this foreign end, closed: state %#x, not 0 (no end of a stream)",
+	    fki_chan_state(0, &in, &out));
 	fki_chan_close(0);
 	CK(fki_chan_open(0) == 0 && fki_chan_state(0, &in, &out) == 0, "a foreign end opened with the device closed: state %#x, not 0 (no end of a stream)",
 	    fki_chan_state(0, &in, &out));
@@ -249,9 +270,11 @@ static void c_hup(void)
 
 /*
  * An end that opens has nothing to read: what was written to it before is dropped, whoever opens what in between. A
- * write whose reader closes while its bytes are copied in is refused then, and none of it is read later.
+ * write whose reader closes while its bytes are copied in is refused then, and none of it is read later: not by a
+ * reader that is open again before the copy is over either.
  */
 static void foreign_closes(void) { fki_chan_close(1); }
+static void foreign_closes_and_opens(void) { fki_chan_close(1); fki_chan_open(1); }
 static void c_reopen(void)
 {
 	char b[8];
@@ -262,14 +285,20 @@ static void c_reopen(void)
 	fki_chan_close(1);
 	CK(fki_chan_open(1) == 0 && fki_chan_read(1, b, 8) == 0, "the foreign end, opened again, reads what was written to the one before");
 	fki_chan_state(1, &in, &out);
-	CK(in == 0 && out == CHAN_RING - 3, "... or sees %lu to read, room for %lu (what it wrote itself is the device's to read still)", in, out);
-	dev_close(1);
-	CK(dev_open(1, O_NONBLOCK) == 0 && dev_read(1, b, 8) == -EAGAIN, "the device, opened again, reads what was written to the one before");
+	CK(in == 0 && out == 0, "... or sees %lu to read, room for %lu (the device has the end of its stream to read first)", in, out);
+	CK(dev_again(1, O_NONBLOCK) == 0 && dev_read(1, b, 8) == -EAGAIN, "the device, opened again, reads what was written to the one before");
 	CK(dev_write(1, "new", 3) == 3 && fki_chan_read(1, b, 8) == 3 && !memcmp(b, "new", 3), "the new session's bytes do not arrive");
 	host_copying = foreign_closes;
 	CK(dev_write(1, "late", 4) == -EPIPE, "a write whose reader closed while it was copied in is not -EPIPE");
 	host_copying = 0;
 	CK(fki_chan_open(1) == 0 && fki_chan_read(1, b, 8) == 0, "... or the next opener reads it");
+	CK(dev_again(1, O_NONBLOCK) == 0 && dev_write(1, "ok", 2) == 2 && fki_chan_read(1, b, 8) == 2, "a new stream's bytes do not arrive");
+	host_copying = foreign_closes_and_opens;
+	CK(dev_write(1, "late", 4) == -EPIPE, "a write whose reader closed and opened again while it was copied in is not -EPIPE");
+	host_copying = 0;
+	fki_chan_state(1, &in, &out);
+	CK(fki_chan_read(1, b, 8) == 0 && in == 0, "... or the new opener reads it (%lu bytes wait)", in);
+	CK(dev_read(1, b, 8) == 0 && dev_poll(1) == EPOLLHUP, "... or the stream is not over for the writer");
 	neither(1);
 }
 
@@ -326,6 +355,21 @@ static void c_wakes(void)
 	neither(1);
 }
 
+/*
+ * A poll beside a read or a write of the same file reads a ring's two indices while one of them moves: it is told
+ * there is something (never more than the ring holds), not a number that wrapped.
+ */
+static void c_beside(void)
+{
+	struct chan_ring r = { .head = CHAN_RING + 5, .tail = 0 };	/* a tail from before the reader took more */
+
+	CK(ring_bytes(&r) == CHAN_RING, "bytes with an old tail: %u, not the ring's size", ring_bytes(&r));
+	r = (struct chan_ring){ .head = 0, .tail = 5 };			/* a head from before the writer added more */
+	CK(ring_room(&r) == CHAN_RING, "room with an old head: %u, not the ring's size", ring_room(&r));
+	r = (struct chan_ring){ .head = 0xfffffff0u + 100, .tail = 0xfffffff0u };	/* the indices run free, round the u32 */
+	CK(ring_bytes(&r) == 100 && ring_room(&r) == CHAN_RING - 100, "100 bytes across the indices' wrap: %u, room for %u", ring_bytes(&r), ring_room(&r));
+}
+
 /* ---- with threads ---- */
 
 static void until(const int *what, int is) { while (__atomic_load_n(what, __ATOMIC_SEQ_CST) != is) sched_yield(); }
@@ -368,14 +412,22 @@ static void c_sleep(void)
 	fki_chan_close(1);
 	pthread_join(t, 0);
 	CK(io.result == 0, "a read asleep when the foreign end closes: %ld, not the end of the stream", io.result);
-	CK(fki_chan_open(1) == 0 && dev_write(1, big, CHAN_RING) == CHAN_RING, "the ring filled again");
+	CK(fki_chan_open(1) == 0 && dev_again(1, 0) == 0 && dev_write(1, big, CHAN_RING) == CHAN_RING, "the ring filled again");
 	io = (struct io){ 1, 1, big, 10, 0 };
 	pthread_create(&t, 0, io_thread, &io); until(&chans[1].wait.sleepers, 1);
 	fki_chan_close(1);
 	pthread_join(t, 0);
 	CK(io.result == -EPIPE, "a write asleep when the foreign end closes: %ld, not -EPIPE", io.result);
 
-	CK(fki_chan_open(1) == 0, "the foreign end does not open");
+	/* the next process's write, the foreign end not yet at the end of the stream before: asleep until that end begins again */
+	CK(fki_chan_open(1) == 0 && dev_again(1, 0) == 0 && dev_again(1, 0) == 0, "the ends do not open");
+	io = (struct io){ 1, 1, big, 10, 0 };
+	pthread_create(&t, 0, io_thread, &io); until(&chans[1].wait.sleepers, 1);
+	CK(fki_chan_read(1, in, sizeof(in)) == 0 && fki_chan_reopen(1) == 0, "the foreign end reads bytes of the stream that is over, or does not begin again");
+	pthread_join(t, 0);
+	CK(io.result == 10 && fki_chan_read(1, in, sizeof(in)) == 10 && is_seq(in, 0, 10), "a write asleep until the foreign end began again: %ld, not its 10 bytes", io.result);
+
+	CK(dev_again(1, 0) == 0 && fki_chan_reopen(1) == 0, "the ends do not begin again");
 	io = (struct io){ 1, 0, in, sizeof(in), 0 };
 	pthread_create(&t, 0, io_thread, &io); until(&chans[1].wait.sleepers, 1);
 	__atomic_store_n(&host_signal, 1, __ATOMIC_SEQ_CST); wake_up_interruptible(&chans[1].wait);
@@ -456,11 +508,12 @@ static const struct { const char *what; void (*run)(void); } cases[] = {
 	{ "bytes each way in pieces of any size, in order, round the ring", c_stream },
 	{ "a full ring takes the part that fits, then nothing (the device: -EAGAIN, the foreign kernel: 0)", c_full },
 	{ "a write without the other end is -EPIPE; an end that is not open, a channel that is not there, an address that faults", c_refused },
-	{ "the end of the stream: after the other end closed and its last bytes, not before it was ever open, over when it is back", c_hup },
-	{ "an end that opens has nothing to read", c_reopen },
+	{ "the end of the stream: after the other end closed and its last bytes, not before it was ever open, kept until this end leaves it", c_hup },
+	{ "an end that opens has nothing to read, not what a writer was still copying in when it opened either", c_reopen },
+	{ "a ring read by another thread than its reader or writer: something, never a wrapped number", c_beside },
 	{ "host events: bytes into an empty ring, room in a full one, the device's open and close; none otherwise", c_events },
 	{ "wakeups of the device's sleepers: the same on the other side, on a stack of Linux's from inside fki_enter()", c_wakes },
-	{ "a read or a write of the device sleeps until the foreign kernel gives it bytes, room, its close, or a signal comes", c_sleep },
+	{ "a read or a write of the device sleeps until the foreign kernel gives it bytes, room, its close, a new stream, or a signal comes", c_sleep },
 	{ "16 MB each way at once, the device's reader and writer sleeping, the foreign kernel never: every byte once, in order", c_flow },
 };
 

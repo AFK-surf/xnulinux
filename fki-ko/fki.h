@@ -222,8 +222,11 @@ long fki_hostcall(const void *req, unsigned long len, void *reply, unsigned long
  * not; one open at a time, another is refused with -EBUSY).
  *
  * An end that opens has nothing to read: what was written to it before is dropped. Bytes written to an end that is not
- * open are refused (-EPIPE), and an end reads the end of the stream (the device: 0 bytes and EPOLLHUP; the foreign
- * kernel: FKI_CHAN_HUP) once it has read what the other end wrote before it closed. Until the other end has been open
+ * open are refused (-EPIPE). A stream is two ends open together, and it is over when one of them closes: the other
+ * reads what was written before the close and then the end of the stream (the device: 0 bytes and EPOLLHUP; the foreign
+ * kernel: FKI_CHAN_HUP), and its writes are refused (-EPIPE), until it closes and opens again itself. That holds
+ * whoever opens the closed end meanwhile: the new opener's writes find no room until then, so no byte of one stream is
+ * read in another, and a reader that comes late still reads where its stream ended. Until the other end has been open
  * at all there is no end of the stream, only nothing to read yet.
  *
  * The foreign kernel's calls never wait: they move what fits now. From inside fki_enter() or ordinary Linux context, on
@@ -231,14 +234,24 @@ long fki_hostcall(const void *req, unsigned long len, void *reply, unsigned long
  */
 #define FKI_CHANNELS 2
 #define FKI_CHAN_OPEN (1U << 0)	/* the device is open */
-#define FKI_CHAN_HUP  (1U << 1)	/* the device was open since this end opened, and has closed */
+#define FKI_CHAN_HUP  (1U << 1)	/* this end's stream is over: the device, open with it, has closed (and may be open again) */
 /* The foreign kernel's end: 0, -EBUSY when it is open already, -ENODEV when there is no such channel. */
 int fki_chan_open(unsigned int chan);
 void fki_chan_close(unsigned int chan);
+/*
+ * The foreign kernel's end, open, closes and opens in one step: what it has not read is dropped and a stream that was
+ * over for it is behind it, without the device finding this end closed in between (a process waiting to write to it
+ * would be refused there). For an end that stays open across the device's openers, when it has read the end of a
+ * stream. 0, -EBADF when the end is not open.
+ */
+int fki_chan_reopen(unsigned int chan);
 /* Bytes moved: fewer than len when no more wait (read) or fit (write), 0 when none; or a negative errno. */
 long fki_chan_read(unsigned int chan, void *buf, unsigned long len);
 long fki_chan_write(unsigned int chan, const void *buf, unsigned long len);
-/* FKI_CHAN_* bits; into *in the bytes that wait to be read, into *out the room to write (0 while the device is not open). */
+/*
+ * FKI_CHAN_* bits; into *in the bytes that wait to be read, into *out the room to write (0 while a write would not go:
+ * the device is not open, or this end's stream or the device's previous one is over and not left yet).
+ */
 unsigned int fki_chan_state(unsigned int chan, unsigned long *in, unsigned long *out);
 /*
  * Host events: what happens on the host's side of something the foreign kernel may be waiting on. FKI_EVENT_CHAN(n):

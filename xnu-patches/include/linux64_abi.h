@@ -190,8 +190,11 @@ struct linux64_hostcall_req {
  * 0 when none), and the host says when to come again with the channel's event (below). Channel 0 is the host's own
  * (what is written to its device is the console's input, LINUX64_CALL_CONSOLE_READ): opening it here is -EBUSY.
  *
- * An end that opens has nothing to read. A write while the host's device is not open is -EPIPE. A reader has read all
- * there will be when a state says LINUX64_CHAN_HUP with `in` 0: the device was open and has closed.
+ * An end that opens has nothing to read. A write while the host's device is not open is -EPIPE. A stream is the two
+ * ends open together and is over when the device closes: a reader has read all of it when a state says
+ * LINUX64_CHAN_HUP with `in` 0, writes are -EPIPE from then on, and both stay so, whoever opens the device meanwhile,
+ * until XNU's end closes and opens again. The device's next opener has no room to write until then, and XNU's end has
+ * none (`out` 0) while a device that was left in a stream by XNU's close has not closed and opened again itself.
  */
 #define LINUX64_CHANNELS 2
 
@@ -204,7 +207,7 @@ enum {
 };
 
 #define LINUX64_CHAN_OPEN (1U << 0)	/* the host's device is open */
-#define LINUX64_CHAN_HUP  (1U << 1)	/* it was open since XNU's end opened, and has closed */
+#define LINUX64_CHAN_HUP  (1U << 1)	/* XNU's end's stream is over: the device, open with it, has closed (it may be open again) */
 
 struct linux64_chan_req {
 	__UINT32_TYPE__ chan;
@@ -217,9 +220,9 @@ struct linux64_chan_req {
 
 /*
  * Host events: what happened on the host's side of something XNU may be waiting on. The host sets their bits in
- * linux64_host_events, together with linux64_ipi_pending of XNU's boot CPU, where that CPU returns from a call into
- * the host (it makes that CPU call when it idles or runs user code: an interrupt of the host's); XNU takes them as it
- * takes that CPU's interrupts (linux64_ipi_take). LINUX64_EVENT_CHAN(n): channel n's device opened or closed, wrote to
+ * linux64_host_events (an atomic or), together with linux64_ipi_pending of XNU's boot CPU, where that CPU returns from a
+ * call into the host (it makes that CPU call when it idles or runs user code: an interrupt of the host's); XNU takes
+ * them as it takes its CPUs' interrupts (linux64_ipi_take: an atomic exchange with 0, on whichever CPU gets there first). LINUX64_EVENT_CHAN(n): channel n's device opened or closed, wrote to
  * a ring that was empty or read from one that was full. An event says where to look: one may come with nothing new
  * behind it.
  */

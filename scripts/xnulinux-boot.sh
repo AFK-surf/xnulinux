@@ -31,8 +31,10 @@ if [ "${1:-}" = stop ]; then	# end the running hosted system (its disk synced fi
     irqs_back
     echo "no hosted system is running"; exit 0
   fi
-  # typed into the hosted console (fki's channel 0). A run that is over takes nothing (EPIPE), and is stopped all the same
-  e=$(printf 'sync\n' | sudo tee -a /dev/xnu-chan0 2>&1 >/dev/null) && sleep 3 || echo "no sync typed into the hosted console: ${e##*: }" >&2
+  # typed into the hosted console (fki's channel 0). A run that is over takes nothing (EPIPE), and one whose console no
+  # longer reads (a hosted kernel that hangs) would keep the write waiting for good: 5 s. It is stopped all the same
+  if e=$(printf 'sync\n' | sudo timeout 5 tee -a /dev/xnu-chan0 2>&1 >/dev/null); then sleep 3
+  else [ $? != 124 ] || e="not taken within 5 s"; echo "no sync typed into the hosted console: ${e##*: }" >&2; fi
   echo 1 | sudo tee /sys/module/xnu/parameters/stop_run >/dev/null
   # every XNU CPU sees the stop at its next host call; one in a long one (disk I/O while the VM shuts down) takes a while
   for _ in $(seq 1 600); do pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null || break; sleep 0.2; done

@@ -13,10 +13,21 @@
 //   read    what waits, blocking for the first byte; 0 at the end of the stream (the host's process had the device open and
 //           closed it, and what it wrote before is read). Before that process has opened it there is no end: only nothing yet.
 //   write   all of it, blocking for room; what fits when the descriptor does not block. EPIPE (and SIGPIPE, as on a pipe:
-//           F_SETNOSIGPIPE) while the host's device is not open.
-//   select and kqueue: readable with bytes or at the end of the stream, writable with the host's device open and room.
-// An opener starts with nothing to read: what the host wrote before the open is dropped there. The bytes are the two ends'
-// own (their frames, their handshake after either end reopens); this driver only moves them.
+//           F_SETNOSIGPIPE) while the host's device is not open, and once the stream is over.
+//   select, poll and kqueue: readable with bytes or at the end of the stream; writable with room, or when a write would
+//           fail because the stream is over.
+// A stream that is over stays over for this opener, whoever opens the host's device meanwhile: it closes and opens again
+// for the next one, and the host's new process waits for that before its bytes go (no frame of one stream follows half a
+// frame of another). An opener starts with nothing to read: what the host wrote before the open is dropped there. The
+// bytes are the two ends' own (their frames, their handshake); this driver only moves them.
+//
+// kqueue reaches a character device through its select entry, as XNU has it for devices that say whether there is
+// something and not how much (bsd/miscfs/specfs: spec_filtops). So EVFILT_READ and EVFILT_WRITE want NOTE_LOWAT with a
+// data of 1, as libdispatch's sources ask for them, and are refused (EINVAL) without it or with another watermark: the
+// host says when a ring stops being empty or full, not how full it is, and a wait for more than that would not be woken.
+// poll(2) registers without a watermark and so answers POLLNVAL here, as for XNU's other devices of this kind: select(2)
+// or a kevent is the way to wait. The end of the stream is a readable event whose read returns 0; EV_EOF is not this
+// filter's to set. With EV_CLEAR an event comes at each such change, so a reader reads until EAGAIN before it waits again.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
@@ -39,7 +50,6 @@ void linux64_chan_close(unsigned int chan);
 long linux64_chan_read(unsigned int chan, void *buffer, unsigned long size);
 long linux64_chan_write(unsigned int chan, const void *bytes, unsigned long length);
 unsigned int linux64_chan_state(unsigned int chan, unsigned long *in, unsigned long *out);
-int cdevsw_setkqueueok(int major, const struct cdevsw *, int flags);   // conf.h declares it to the kernel's own files only
 }
 
 namespace {
@@ -142,7 +152,7 @@ int chanWrite(dev_t, struct uio *uio, int ioflag)
     while (uio_resid(uio) > 0) {
         unsigned long left = (unsigned long)uio_resid(uio), in, out;
         unsigned int state = linux64_chan_state(kChan, &in, &out);
-        if (!(state & LINUX64_CHAN_OPEN)) {
+        if (!(state & LINUX64_CHAN_OPEN) || (state & LINUX64_CHAN_HUP)) {
             err = EPIPE;
             break;
         }
@@ -174,8 +184,10 @@ int chanWrite(dev_t, struct uio *uio, int ioflag)
     return err;
 }
 
-// Ready: the bytes that wait, or the room (what a kevent reports as its data; 1 at the end of the stream, where a read
-// returns at once). Not ready: 0, the selecting thread recorded under the lock chanEvent takes before it wakes them.
+// Ready: the bytes that wait, or the room; 1 where a read or a write returns at once without them (the end of the stream).
+// Recorded ready or not, under the lock chanEvent takes before it wakes: select(2) ignores a record it does not need, and a
+// kevent is on the selinfo's list only by being recorded here (filt_spec_common), which a later event of an EV_CLEAR one
+// depends on, its last look having found the device ready.
 int chanSelect(dev_t, int which, void *wql, proc_t p)
 {
     unsigned long in, out, ready = 0;
@@ -184,12 +196,10 @@ int chanSelect(dev_t, int which, void *wql, proc_t p)
     unsigned int state = linux64_chan_state(kChan, &in, &out);
     if (which == FREAD) {
         ready = in ? in : (state & LINUX64_CHAN_HUP) ? 1 : 0;
-        if (!ready)
-            selrecord(p, &gReadSel, wql);
+        selrecord(p, &gReadSel, wql);
     } else if (which == FWRITE) {
-        ready = (state & LINUX64_CHAN_OPEN) ? out : 0;
-        if (!ready)
-            selrecord(p, &gWriteSel, wql);
+        ready = out ? out : (state & LINUX64_CHAN_HUP) ? 1 : 0;
+        selrecord(p, &gWriteSel, wql);
     }
     IOLockUnlock(gLock);
     return ready < INT_MAX ? (int)ready : INT_MAX;
@@ -207,7 +217,9 @@ int chanIoctl(dev_t, u_long cmd, caddr_t data, int, proc_t)
     case FIOASYNC:
         return *(int *)data ? ENOTTY : 0;   // no SIGIO from here
     case FIONREAD:
+        IOLockLock(gLock);   // (not beside a read, which moves what is counted)
         linux64_chan_state(kChan, &in, &out);
+        IOLockUnlock(gLock);
         *(int *)data = in < INT_MAX ? (int)in : INT_MAX;
         return 0;
     }
@@ -257,7 +269,6 @@ bool XnuChan::start(IOService *provider)
         IOLog("XnuChan: no character device slot\n");
         return false;
     }
-    cdevsw_setkqueueok(major, &gCdevsw, 0);   // kqueue through chanSelect
     if (!devfs_make_node(makedev(major, kChan), DEVFS_CHAR, kOwner, kGroup, 0600, "xnuchan%u", kChan)) {
         IOLog("XnuChan: no /dev/xnuchan%u\n", kChan);
         cdevsw_remove(major, &gCdevsw);

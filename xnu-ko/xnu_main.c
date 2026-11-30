@@ -639,8 +639,25 @@ static void host_events_post(unsigned slot)
 	ev = fki_events() & xnu_chans;	/* taken whatever they are: fki_idle_until() does not sleep on one that is pending */
 	if (!ev || !xnu_host_events)
 		return;
-	*xnu_host_events |= ev;
-	xnu_ipi_pending[slot] = 1;
+	/* XNU takes the events on whichever of its CPUs gets to them first (an exchange with 0): or them in, in one step */
+	__atomic_fetch_or(xnu_host_events, ev, __ATOMIC_RELEASE);
+	__atomic_store_n(&xnu_ipi_pending[slot], 1, __ATOMIC_RELEASE);
+}
+
+/*
+ * The console's input: what the host's processes write to channel 0, one after another (`printf 'ls\n' >
+ * /dev/xnu-chan0` opens, writes and closes). Each one's close is the end of a stream for this end, which stays open for
+ * the whole run: when it has read all of it, it begins again in one step, and the next process's write, which found no
+ * room until then, goes. It never finds this end closed in between, where it would be refused.
+ */
+static long console_input(void *buf, unsigned long len)
+{
+	unsigned long in, out;
+	long n = fki_chan_read(CONSOLE_CHAN, buf, len);
+
+	if (n == 0 && (fki_chan_state(CONSOLE_CHAN, &in, &out) & FKI_CHAN_HUP) && !in)
+		fki_chan_reopen(CONSOLE_CHAN);
+	return n;
 }
 
 /* XNU's end of a channel: LINUX64_CALL_CHAN. The result, or a negative errno. */
@@ -973,7 +990,7 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 	if (call == LINUX64_CALL_CONSOLE_READ) {		/* console input: what the host wrote to channel 0, 0 when nothing waits */
 		struct linux64_buf_req *q = (struct linux64_buf_req *)a1;
 		if (!q) return 0;
-		q->result = console_open ? fki_chan_read(CONSOLE_CHAN, q->buf, (unsigned long)q->len) : 0;
+		q->result = console_open ? console_input(q->buf, (unsigned long)q->len) : 0;
 		return 0;
 	}
 	if (call == LINUX64_CALL_CHAN) {		/* one of XNU's byte channels: q->result = the op's result or -errno */

@@ -137,24 +137,54 @@ long fki_hostcall(const void *req, unsigned long len, void *reply, unsigned long
 /*
  * The host's byte channels, answering as fki_chan.c does (fki.h). A channel's device is open or not (dev), has written
  * in[] (in_len bytes of it not read yet) and has room for what is written to it in out[] (out_len bytes taken so far).
+ * A stream is over for the end that was left in it (hup, dev_hup) until that end closes or opens again.
  * host_events: what fki_events() answers next.
  */
 static struct host_chan {
-	int foreign, dev, met;		/* the foreign end is open; the device is; it has been since the foreign end opened */
+	int foreign, dev;		/* the foreign end is open; the device is */
+	int hup, dev_hup;		/* the foreign end's stream is over; the device's is */
+	int closes;			/* fki_chan_close()'s calls */
 	unsigned char in[16], out[8];
 	unsigned long in_len, out_len;
 } host_chan[FKI_CHANNELS];
 static unsigned int host_events;
-static void dev_open(unsigned int n, int open) { host_chan[n].dev = open; host_chan[n].met |= open && host_chan[n].foreign; }
-static void dev_writes(unsigned int n, const char *bytes) { host_chan[n].in_len = strlen(bytes); memcpy(host_chan[n].in, bytes, host_chan[n].in_len); }
+static void dev_open(unsigned int n, int open)
+{
+	struct host_chan *c = &host_chan[n];
+
+	if (!open && c->dev && c->foreign && !c->dev_hup) c->hup = 1;
+	if (open && !c->dev) c->out_len = 0;	/* an end that opens has nothing to read */
+	c->dev = open; c->dev_hup = 0;
+}
+/* The device's write: 1 when it went (the foreign end is open, and has left the stream before this one) */
+static int dev_writes(unsigned int n, const char *bytes)
+{
+	struct host_chan *c = &host_chan[n];
+
+	if (!c->dev || !c->foreign || c->hup || c->dev_hup) return 0;
+	c->in_len = strlen(bytes); memcpy(c->in, bytes, c->in_len);
+	return 1;
+}
+static void foreign_left(struct host_chan *c) { if (c->dev && !c->hup) c->dev_hup = 1; c->hup = 0; }
 int fki_chan_open(unsigned int n)
 {
 	if (n >= FKI_CHANNELS) return -19;
 	if (host_chan[n].foreign) return -16;
-	host_chan[n].foreign = 1; host_chan[n].met = host_chan[n].dev; host_chan[n].in_len = 0;
+	host_chan[n].foreign = 1; host_chan[n].in_len = 0;
 	return 0;
 }
-void fki_chan_close(unsigned int n) { if (n < FKI_CHANNELS) host_chan[n].foreign = host_chan[n].met = 0; }
+void fki_chan_close(unsigned int n)
+{
+	if (n >= FKI_CHANNELS) return;
+	foreign_left(&host_chan[n]); host_chan[n].foreign = 0; host_chan[n].closes++;
+}
+int fki_chan_reopen(unsigned int n)
+{
+	if (n >= FKI_CHANNELS) return -19;
+	if (!host_chan[n].foreign) return -9;
+	foreign_left(&host_chan[n]); host_chan[n].in_len = 0;
+	return 0;
+}
 long fki_chan_read(unsigned int n, void *buf, unsigned long len)
 {
 	struct host_chan *c = &host_chan[n < FKI_CHANNELS ? n : 0];
@@ -171,7 +201,8 @@ long fki_chan_write(unsigned int n, const void *buf, unsigned long len)
 
 	if (n >= FKI_CHANNELS) return -19;
 	if (!c->foreign) return -9;
-	if (!c->dev) return -32;
+	if (!c->dev || c->hup) return -32;
+	if (c->dev_hup) return 0;
 	if (len > sizeof(c->out) - c->out_len) len = sizeof(c->out) - c->out_len;
 	memcpy(c->out + c->out_len, buf, len); c->out_len += len;
 	return (long)len;
@@ -183,8 +214,8 @@ unsigned int fki_chan_state(unsigned int n, unsigned long *in, unsigned long *ou
 	*in = *out = 0;
 	if (n >= FKI_CHANNELS || !c->foreign) return 0;
 	*in = c->in_len;
-	if (c->dev) *out = sizeof(c->out) - c->out_len;
-	return (c->dev ? FKI_CHAN_OPEN : 0) | (c->met && !c->dev ? FKI_CHAN_HUP : 0);
+	if (c->dev && !c->hup && !c->dev_hup) *out = sizeof(c->out) - c->out_len;
+	return (c->dev ? FKI_CHAN_OPEN : 0) | (c->hup ? FKI_CHAN_HUP : 0);
 }
 unsigned int fki_events(void) { unsigned int e = host_events; host_events = 0; return e; }
 int fki_contig_alloc(unsigned long size, struct fki_region *r) { asked = size; return -12; }
@@ -1003,7 +1034,9 @@ static int c_input_none(void) { small(); return insmod(0, no_input); }
 
 /*
  * The console's input is what a host process wrote to channel 0 (the module's own end of it, open from the load to the
- * unload): as much as is asked for, then the rest, then 0. XNU does not get at that channel.
+ * unload): as much as is asked for, then the rest, then 0. One process after another writes there, each one's close the
+ * end of a stream: the module, having read all of one, begins again without closing its end, and only then does the next
+ * process's write go. XNU does not get at that channel.
  */
 static long chan_op(unsigned int chan, unsigned int op, void *buf, unsigned long len, struct linux64_chan_req *state)
 {
@@ -1027,14 +1060,28 @@ static int console_typed(void)
 	int bad = 0;
 
 	CK(host_chan[0].foreign, "the module has not opened channel 0");
+	host_chan[0].closes = 0;
 	CK((n = console_read(buf, sizeof(buf))) == 0, "nothing typed yet: %ld, not 0", n);
 	dev_open(0, 1); dev_writes(0, "ls\n"); dev_open(0, 0);	/* as `printf 'ls\n' > /dev/xnu-chan0` leaves it */
 	CK((n = console_read(buf, 2)) == 2 && !memcmp(buf, "ls", 2), "two bytes asked of three typed: %ld", n);
 	CK((n = console_read(buf, sizeof(buf))) == 1 && buf[0] == '\n', "the third: %ld", n);
+	dev_open(0, 1);			/* the next process is there before the module has read the end of the first one's stream */
+	CK(host_chan[0].hup && !dev_writes(0, "ps\n"), "its write goes while the first stream's end is not read");
 	CK((n = console_read(buf, sizeof(buf))) == 0, "none left: %ld, not 0", n);
+	CK(!host_chan[0].hup && host_chan[0].foreign && !host_chan[0].closes && !host_chan[0].dev_hup,
+	    "having read the end of the stream, the module did not begin again in one step (%d closes)", host_chan[0].closes);
+	for (int i = 0; i < 3; i++) {	/* and so on, one process after another */
+		CK(dev_writes(0, "ps\n"), "process %d's write does not go", i);
+		dev_open(0, 0);
+		dev_open(0, 1);
+		CK((n = console_read(buf, sizeof(buf))) == 3 && !memcmp(buf, "ps\n", 3), "what process %d typed: %ld", i, n);
+		CK(host_chan[0].hup, "with its bytes read but not yet the end of its stream, the module began again");
+		CK((n = console_read(buf, sizeof(buf))) == 0 && !host_chan[0].hup && !host_chan[0].closes, "the end of process %d's stream: %ld", i, n);
+	}
 	CK((n = chan_op(0, LINUX64_CHAN_OP_OPEN, 0, 0, 0)) == -16, "XNU opening the console's channel: %ld, not -EBUSY", n);
-	dev_writes(0, "x");
+	CK(dev_writes(0, "x"), "the write does not go");
 	CK((n = chan_op(0, LINUX64_CHAN_OP_READ, buf, sizeof(buf), 0)) == -9 && host_chan[0].in_len == 1, "XNU reading it: %ld, not -EBADF", n);
+	dev_open(0, 0);
 	return bad;
 }
 static int c_console(void)
@@ -1085,12 +1132,16 @@ static int chan_ops(void)
 	CK((n = chan_op(1, LINUX64_CHAN_OP_WRITE, "x", 1, 0)) == -32, "a write to the closed device: %ld, not -EPIPE", n);
 	CK((n = chan_op(1, LINUX64_CHAN_OP_READ, buf, sizeof(buf), 0)) == 3 && !memcmp(buf, "bye", 3), "what it wrote before it closed: %ld", n);
 	CK((n = chan_op(1, LINUX64_CHAN_OP_STATE, 0, 0, &st)) == LINUX64_CHAN_HUP && !st.in, "the end of the stream: state %ld, in %llu", n, X(st.in));
-	dev_open(1, 1);			/* the host's process is back */
-	CK((n = chan_op(1, LINUX64_CHAN_OP_STATE, 0, 0, &st)) == LINUX64_CHAN_OPEN, "the device open again: state %ld", n);
+	dev_open(1, 1);			/* the host's process is back: the stream that is over stays over */
+	CK((n = chan_op(1, LINUX64_CHAN_OP_STATE, 0, 0, &st)) == (LINUX64_CHAN_OPEN | LINUX64_CHAN_HUP) && !st.in && !st.out,
+	    "the device open again: state %ld, in %llu out %llu", n, X(st.in), X(st.out));
+	CK((n = chan_op(1, LINUX64_CHAN_OP_WRITE, "x", 1, 0)) == -32, "a write then: %ld, not -EPIPE", n);
 	CK((n = chan_op(1, 99, 0, 0, 0)) == -22, "an op that is none: %ld, not -EINVAL", n);
 	CK((n = chan_op(1, LINUX64_CHAN_OP_CLOSE, 0, 0, 0)) == 0 && !host_chan[1].foreign, "close: %ld", n);
 	CK((n = chan_op(1, LINUX64_CHAN_OP_READ, buf, sizeof(buf), 0)) == -9, "a read after the close: %ld, not -EBADF", n);
 	CK((n = chan_op(1, LINUX64_CHAN_OP_OPEN, 0, 0, 0)) == 0, "open again: %ld", n);	/* and left open */
+	CK((n = chan_op(1, LINUX64_CHAN_OP_STATE, 0, 0, &st)) == LINUX64_CHAN_OPEN && st.out == 8, "a new stream with the process that is back: state %ld, out %llu",
+	    n, X(st.out));
 	return bad;
 }
 static int c_chan(void)
