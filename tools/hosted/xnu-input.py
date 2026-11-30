@@ -7,7 +7,8 @@
       click [X Y]       left click (at X,Y)
       rclick [X Y]      right click
       drag X1 Y1 X2 Y2  left-button drag
-      scroll N          wheel N notches (negative: down)
+      scroll N          wheel N notches (the event system scales them by their rate; with natural scrolling, positive: down)
+      scrollpx X Y      scroll by pixels, right and down positive (XnuInput's scroll service: exact, as a trackpad's)
       type TEXT         type TEXT (US layout)
       key NAME...       press and release keys together (e.g. key cmd space, key return, key cmd ,)
       sleep SECONDS
@@ -111,6 +112,14 @@ def main(argv):
             while n:
                 step = max(-127, min(127, n))
                 d.ev(EV_REL, 8, step); d.syn(); n -= step
+        elif cmd == 'scrollpx':
+            x, y = int(float(argv[i]) * 3), int(float(argv[i + 1]) * 3); i += 2   # 120 units a line of 40 pixels
+            d.ev(EV_KEY, 0x14a, 1); d.syn()                                      # BTN_TOUCH: a gesture
+            if x:
+                d.ev(EV_REL, 0x0c, x)                                            # REL_HWHEEL_HI_RES
+            if y:
+                d.ev(EV_REL, 0x0b, y)                                            # REL_WHEEL_HI_RES
+            d.syn(); d.ev(EV_KEY, 0x14a, 0); d.syn()
         elif cmd == 'type':     # all of it or none: text with a character missing is not what was asked for
             missing = sorted({ch for ch in argv[i] if chord(ch) is None})
             if missing:
