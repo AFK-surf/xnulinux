@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # scripts/xnulinux-boot.sh (start, --wait, stop) and scripts/install-service.sh on a stand-in host. The scripts are the
 # repository's, with one change made here: the system paths they name (/sys/module, /proc/irq, /run, /etc, /var/tmp,
-# /var/log, /dev/dri, /sys/devices/system/cpu, /lib/modules) start under a temporary directory. sudo runs its command; make, insmod,
+# /var/log, /dev/dri, /dev/xnu-chan0, /sys/devices/system/cpu, /lib/modules) start under a temporary directory. sudo runs its command; make, insmod,
 # rmmod, dmesg, journalctl, systemctl are stand-ins. The stand-in insmod of xnu.ko "runs" as the real one does (it
 # returns when the run ends) and ends as its scenario says: by a halt, a panic, a stop, or by not loading at all.
 . "$(dirname "$0")/lib.sh"
@@ -15,7 +15,7 @@ echo 'echo "vm-net-up: stand-in"' > "$P/scripts/vm-net-up.sh"
 for s in xnulinux-boot.sh install-service.sh; do	# the system paths, under $R
   sed -e "s|/sys/module|$R/sys/module|g" -e "s|/sys/devices/system/cpu|$R/sys/devices/system/cpu|g" -e "s|/proc/irq|$R/proc/irq|g" \
     -e "s|/proc/sys/vm|$R/proc/sys/vm|g" -e "s|/run/xnu-irq-affinity|$R/run/xnu-irq-affinity|g" -e "s|/etc/|$R/etc/|g" \
-    -e "s|/var/tmp|$R/var/tmp|g" -e "s|/var/log/xnulinux|$R/var/log/xnulinux|g" -e "s|/dev/dri|$R/dev/dri|g" -e "s|/lib/modules|$R/lib/modules|g" \
+    -e "s|/var/tmp|$R/var/tmp|g" -e "s|/var/log/xnulinux|$R/var/log/xnulinux|g" -e "s|/dev/dri|$R/dev/dri|g" -e "s|/dev/xnu-chan0|$R/dev/xnu-chan0|g" -e "s|/lib/modules|$R/lib/modules|g" \
     "$REPO/scripts/$s" > "$P/scripts/$s"
 done
 
@@ -113,8 +113,10 @@ check 'a start returns 0 once the hosted system runs, and says where its console
 check '... the console level lets an alert (an XNU panic) through to the VM console: 2' is "$T/conlevel" 2
 check "... Linux's device interrupts are off XNU's CPU (CPUS=1 of 4: mask e)" is "$R/proc/irq/default_smp_affinity" e
 check "... XNU's CPU is out of the deep idle states, the others are not" [ "$(cat "$R"/sys/devices/system/cpu/cpu[01]/cpuidle/state1/disable | tr -d '\n')" = 10 ]
+check '... and xnu.ko is given no console input file: its console reads channel 0' not called '^insmod xnu-ko/xnu.ko .*console_in='
 boot stop; s=$?
 check 'stop ends it: status 0, xnu.ko unloaded' [ $s = 0 -a ! -d "$R/sys/module/xnu" -a "$(grep -c '^hosted system stopped' "$T/out")" != 0 ]
+check '... after a sync typed into the hosted console (channel 0)' is "$R/dev/xnu-chan0" sync
 check '... and gives the interrupts their CPUs back, each its own (f, f, 3)' \
   [ "$(cat "$R/proc/irq/default_smp_affinity" "$R/proc/irq/1/smp_affinity" "$R/proc/irq/2/smp_affinity" | tr '\n' ' ')" = "f f 3 " ]
 check '... and the idle states' is "$R/sys/devices/system/cpu/cpu0/cpuidle/state1/disable" 0

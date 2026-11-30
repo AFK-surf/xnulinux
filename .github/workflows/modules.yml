@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Build fki.ko and xnu.ko against the newest generic arm64 Ubuntu kernel's headers (the host the project runs on:
-# Ubuntu 24.04 with its HWE kernel), and check that every source file names its license.
+# Ubuntu 24.04 with its HWE kernel), run fki's byte channels in user space (fki-ko/test/chan), and check that every
+# source file names its license.
 name: modules
 on:
   push:
@@ -25,6 +26,12 @@ jobs:
         run: |
           test "$(modinfo -F license fki-ko/fki.ko)" = GPL
           test "$(modinfo -F license xnu-ko/xnu.ko)" = Proprietary
+  chan:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: fki's byte channels in user space (AddressSanitizer)
+        run: fki-ko/test/chan/run.sh
   apple-kc:
     runs-on: ubuntu-24.04
     steps:

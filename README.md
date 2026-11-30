@@ -60,6 +60,10 @@ alongside `sysctl machdep.cpu` (`ARM processor`, `hw.cpufamily: 0`, `hw.ncpu: 4`
   share the user half of the address space layout (4K pages).
 - **Devices**: kexts in `kexts/` give macOS a disk (a file on the Linux side), a display (a framebuffer Linux reads), a
   keyboard and pointer, an Ethernet link (a Linux network interface), a keystore and a GPU bridge.
+- **Channels**: two streams of bytes between the hosted system and Linux processes, each a character device on the
+  Linux side (`fki-ko/fki_chan.c`). What is written to `/dev/xnu-chan0` is typed into the hosted console.
+  `/dev/xnu-chan1` is the other end of the hosted system's `/dev/xnuchan1` (`kexts/XnuChan`), for one process on
+  each side: a ring of bytes each way, and nothing polls either end (the side that waits is woken by the other).
 - **GPU**: Metal in the hosted macOS runs on `gpu/xnu-cpu-metal` (metal2vulkan over Vulkan). Vulkan reaches the Linux
   host's GPU through the DRM bridge (`kexts/XnuDrm` → host call → `gpu/xnu-drm/xnudrmd` → the Linux render node), using
   Mesa's Venus driver; without a supported DRM bridge backend it falls back to Mesa lavapipe on the CPU.
@@ -139,7 +143,7 @@ The Linux side and the XNU side are kept apart by license and meet only at FKI. 
 | `fki-ko/`, `linux/` | GPL-2.0-only | FKI: the out-of-tree module for stock kernels that `xnu.ko` runs on; `linux/` is a minimal in-tree driver of the FKI v0 subset only |
 | `xnu-ko/` | APSL-2.0 | `xnu.ko`: loads XNU's kernel collection and runs it; calls Linux only through `fki_*` |
 | `xnu-patches/` | APSL-2.0 | The LINUX64 machine layer and the other changes to XNU's sources, and their shared headers |
-| `kexts/` | APSL-2.0 | The hosted system's kexts (CPU, disk, keystore, Metal accelerator, DRM bridge) |
+| `kexts/` | APSL-2.0 | The hosted system's kexts (CPU, disk, keystore, Metal accelerator, DRM bridge, the byte channel) |
 | `kexts/XnuDisplay/`, `kexts/XnuEthernet/`, `kexts/XnuInput/` | BSD-2-Clause-Patent | Derived from [macOS-DroidVM](https://github.com/Droid-VM/macOS-DroidVM)'s kexts |
 | `gpu/xnu-cpu-metal/` | GPL-2.0-or-later | The Metal plugin over metal2vulkan (GPL-2.0-or-later); `XnuCpuMetalShim.h` is BSD-2-Clause-Patent (from [AdrenoMetal](https://github.com/UniXNU/AdrenoMetal)) |
 | `gpu/xnu-m2v-remote/` | GPL-2.0-or-later | The Metal plugin's renderer on another machine: the bridge's interface over a network (optional, `GPU=remote`) |

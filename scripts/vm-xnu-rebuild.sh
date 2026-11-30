@@ -49,8 +49,8 @@ if ! cmp -s /tmp/segaddrs.before k27/segaddrs.sh; then
   JOBS=12 bash k27/build-kernel27.sh 2>&1 | tail -3
 fi
 # xnulinux's own kexts (kexts/*/NAME.json + NAME.cpp), built against the k27 kernel's objects. With or without Apple's
-# kernelcache: the collection without Apple's kexts (scripts/free-kc/build.sh) links XnuCPU, XnuDisk and XnuDrm too,
-# and compiles its kexts against build/netinc; with the kernelcache they are linked into the collection below
+# kernelcache: the collection without Apple's kexts (scripts/free-kc/build.sh) links XnuCPU, XnuDisk, XnuDrm and XnuChan
+# too, and compiles its kexts against build/netinc; with the kernelcache they are linked into the collection below
 NATIVE=()
 # IONetworkingFamily's kernel headers (IOKit/network/*.h) for XnuEthernet: Apple's open source IONetworkingFamily-188 (APSL,
 # fetched here, not kept in the repository), whose __PRIVATE_SPI__ declarations name the reserved slots 2-5 the shipped family

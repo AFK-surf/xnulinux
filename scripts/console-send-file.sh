@@ -8,4 +8,4 @@ f=$1; r=$2
 { echo "rm -f $r.b64"
   base64 < "$f" | tr -d '\n' | fold -w 100 | while read -r l || [ -n "$l" ]; do echo "echo $l >> $r.b64"; done
   echo "base64 -D -i $r.b64 -o $r"
-} | bash "$P/scripts/vm.sh" 'while IFS= read -r l; do printf "%s\n" "$l" >> /var/tmp/console-in; sleep 0.3; done'
+} | bash "$P/scripts/vm.sh" 'while IFS= read -r l; do printf "%s\n" "$l" | sudo tee -a /dev/xnu-chan0 > /dev/null; sleep 0.3; done'

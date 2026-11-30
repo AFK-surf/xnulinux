@@ -201,6 +201,7 @@ void fki_linux_runs_ext(void (*fn)(void *), void *arg)
 struct fki_idle_args { fki_u64 ns; const volatile unsigned int *wake; };
 
 static struct task_struct *fki_idle_task[NR_CPUS];	/* the task sleeping in fki_idle_until on each CPU, for wakeups */
+static atomic_t fki_event_bits;				/* host events raised and not taken yet (fki_events) */
 
 static void fki_idle_body(void *p)
 {
@@ -211,8 +212,8 @@ static void fki_idle_body(void *p)
 	preempt_enable();
 	set_current_state(TASK_IDLE);
 	WRITE_ONCE(fki_idle_task[smp_processor_id()], current);
-	smp_mb();	/* pairs with fki_kick_cpu: it sees this task, or this sees the word it set first */
-	if (!a->wake || !READ_ONCE(*a->wake))
+	smp_mb();	/* pairs with fki_kick_cpu: it sees this task, or this sees the word (or the host event) it set first */
+	if ((!a->wake || !READ_ONCE(*a->wake)) && !(smp_processor_id() == fki_cpu_map(0) && atomic_read(&fki_event_bits)))
 		schedule_hrtimeout_range(&t, 50000, HRTIMER_MODE_REL);
 	__set_current_state(TASK_RUNNING);
 	WRITE_ONCE(fki_idle_task[smp_processor_id()], NULL);
@@ -281,6 +282,27 @@ void fki_kick_cpu(int cpu)
 	}
 }
 EXPORT_SYMBOL(fki_kick_cpu);
+
+/* ---- host events ---- */
+
+/*
+ * From any Linux context: the events are pending, and the foreign kernel's first CPU is made to look. Raised on that
+ * CPU itself there is nothing to wake or interrupt: the foreign kernel is off it, inside a call of fki's that let Linux
+ * run, and asks for its events (fki_events) when that call returns.
+ */
+void fki_event_raise(unsigned int events)
+{
+	atomic_or(events, &fki_event_bits);
+	preempt_disable();	/* fki_kick_cpu() asks which CPU this is */
+	fki_kick_cpu(0);
+	preempt_enable();
+}
+
+unsigned int fki_events(void)
+{
+	return atomic_read(&fki_event_bits) ? atomic_xchg(&fki_event_bits, 0) : 0;
+}
+EXPORT_SYMBOL(fki_events);
 
 void fki_realtime(fki_u64 *sec, fki_u64 *nsec)
 {
@@ -533,6 +555,12 @@ static int __init fki_init(void)
 	err = fki_arch_init();
 	if (err)
 		return err;
+	err = fki_chan_init();
+	if (err) {
+		pr_err("fki: no byte channels (%d)\n", err);
+		fki_arch_exit();
+		return err;
+	}
 	skb_queue_head_init(&fki_net_rxq);
 	err = fki_hostcall_init();
 	if (err)
@@ -558,6 +586,7 @@ static int __init fki_init(void)
 static void __exit fki_exit(void)
 {
 	fki_hostcall_exit();
+	fki_chan_exit();
 	if (fki_netdev) {
 		unregister_netdev(fki_netdev);
 		free_netdev(fki_netdev);

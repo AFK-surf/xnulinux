@@ -14,7 +14,7 @@ their install names change (otherwise their first page fails validation in every
 
 | Kext | From | Built as |
 |---|---|---|
-| XNU, `XnuCPU`, `XnuDisk`, `XnuDrm` | this repository | as for macOS (`vm-xnu-rebuild.sh`) |
+| XNU, `XnuCPU`, `XnuDisk`, `XnuDrm`, `XnuChan` | this repository | as for macOS (`vm-xnu-rebuild.sh`) |
 | `com.apple.kec.corecrypto` | xnulinux (`kexts/free/corecrypto`: Mbed TLS behind the corecrypto interface, `docs/corecrypto.md`) | |
 | `com.apple.kec.amfi` | PureDarwin's permissive AMFI stub | |
 | `com.apple.kec.pthread` | PureDarwin (Apple's libpthread kext) | |
@@ -47,7 +47,8 @@ kernel has; and a kext's load tag.
    `hfsplus` module, or a Mac) makes the HFS+ disk and prints its UUIDs.
 3. In the VM, after `scripts/vm-xnu-rebuild.sh`: `scripts/free-kc/build.sh`, which writes `/lib/firmware/xnu/kc-free.bin`.
 4. Boot it: `MAC_CONF=pd.conf DISK=pd.img IMAGE=xnu/kc-free.bin TRUSTCACHE= GPU=off scripts/xnulinux-boot.sh`. The console
-   (`CONSOLE_IN`) is PureDarwin's zsh. Its `halt` and `reboot` end the run.
+   (what root writes to `/dev/xnu-chan0`; its output is in the kernel log) is PureDarwin's zsh. Its `halt` and `reboot`
+   end the run.
 
 ## Apple's kexts, linked on the user's machine
 
