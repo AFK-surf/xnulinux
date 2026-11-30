@@ -27,9 +27,9 @@ check_disk() {	# check_disk IMG CONF [AGENTD PLIST]
     trap 'rm -rf "$W"' EXIT
   else
     trap 'sudo hdiutil detach -quiet "$M" 2>/dev/null || true; rm -rf "$W"' EXIT
-    sudo hdiutil attach -quiet -readonly -owners on -nobrowse -imagekey diskimage-class=CRawDiskImage -mountpoint "$M" "$img"
+    sudo hdiutil attach -readonly -owners on -nobrowse -imagekey diskimage-class=CRawDiskImage -mountpoint "$M" "$img" >/dev/null
     sudo python3 "$HERE/check.py" "$img" "$conf" "$W/root.tar.gz" "$M" "$@"
-    sudo hdiutil detach -quiet "$M"
+    sudo hdiutil detach "$M" >/dev/null	# (not -quiet: a failure here is to say why)
     trap 'rm -rf "$W"' EXIT
   fi
 }
