@@ -77,13 +77,13 @@ if [ ! -s "$KCPASSWORD" ]; then
   home=$(dscl . -read "/Users/$NAME" NFSHomeDirectory) || { say "no home directory of $NAME: dscl failed"; exit 1; }
   HOME_DIR=$(printf '%s\n' "$home" | sed -n -e 's/^NFSHomeDirectory: //p' -e '/^NFSHomeDirectory:$/{n;s/^ //p;}')
   case $HOME_DIR in /?*) ;; *) say "no home directory of $NAME: dscl says '$home'"; exit 1;; esac
-  # What a password before this one left: the login keychain and the local items (a directory named by the machine's
-  # UUID). As the user: the directory is the user's own, and what it or a link in its place leads to is nothing that
-  # root is to remove.
+  # What a password before this one left, by its whole name and nothing that only begins like it: the login keychain,
+  # and the local items, a directory named by the machine's UUID. As the user: the directory is the user's own, and
+  # what it or a link in its place leads to is nothing that root is to remove.
   KEYCHAINS=$HOME_DIR/Library/Keychains
-  H='[0-9A-Fa-f]'
-  [ ! -d "$KEYCHAINS" ] ||
-    sudo -n -u "#$UID_USER" /bin/sh -c "cd \"\$1\" && rm -rf ./login.keychain* ./$H$H$H$H$H$H$H$H-*" sh "$KEYCHAINS"
+  [ ! -d "$KEYCHAINS" ] || sudo -n -u "#$UID_USER" /bin/sh -c 'set -e; cd "$1"; h="[0-9A-Fa-f]"; h=$h$h$h$h
+    rm -f ./login.keychain-db
+    for d in ./$h$h-$h-$h-$h-$h$h$h; do [ ! -d "$d" ] || rm -rf "$d"; done' sh "$KEYCHAINS"
   dscl . -passwd "/Users/$NAME" "$pw"
   (umask 077; kcpassword "$pw" > "$KCPASSWORD.new")
   mv -f "$KCPASSWORD.new" "$KCPASSWORD"

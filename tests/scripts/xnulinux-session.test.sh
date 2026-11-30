@@ -69,11 +69,15 @@ instance() {	# a new instance of the disk
   mkdir -p "$R/etc" "$R/Users/xnu/Library"
 }
 K=$R/Users/xnu/Library/Keychains
-keychains() {	# keychains [DIRECTORY]: as a login leaves them, and one the user made, with a password of its own
-  local k=${1:-$K}
+keychains() {	# keychains [DIRECTORY]: as a login leaves them, and the user's own ($MADE) beside them
+  local k=${1:-$K} m
   mkdir -p "$k/1A2B3C4D-0000-0000-0000-000000000000"; : > "$k/1A2B3C4D-0000-0000-0000-000000000000/keychain-2.db"
-  : > "$k/login.keychain-db"; : > "$k/build.keychain-db"
+  : > "$k/login.keychain-db"; for m in $MADE; do : > "$k/$m"; done
 }
+# what the user made, each with a password of its own: names that begin as the login keychain's and the local items'
+# do, and a file (no directory) with a whole UUID for its name
+MADE='0123ABCD-build.keychain-db 1A2B3C4D-0000-0000-0000-000000000001 build.keychain-db login.keychain-backup.keychain-db'
+listing() { LC_ALL=C ls -A "$1" | tr '\n' ' '; }	# the names in a directory, in one order everywhere
 order() { grep -n -E -- "$1" "$T/calls" | head -1 | cut -d: -f1; }	# the line of the first call like that
 
 # ---- no display
@@ -137,7 +141,7 @@ check 'a display again after that: a new password, and automatic login as at a f
 check "... the login keychain and the local items of the password before are gone, removed as the user and before the new password is set" eval \
   '[ ! -e "$K/login.keychain-db" -a ! -e "$K/1A2B3C4D-0000-0000-0000-000000000000" ] && called "^sudo -n -u #501 /bin/sh -c " &&
    [ "$(order "^sudo -n -u #501 ")" -lt "$(order "^dscl \. -passwd")" ]'
-check "... and the keychain the user made is left: its password is its own" [ "$(ls -A "$K")" = build.keychain-db ]
+check "... and the keychains the user made are left, every one: their passwords are their own" [ "$(listing "$K")" = "$MADE " ]
 instance; boot display; s=$?
 check 'another instance: another password' [ $s = 0 -a "$(cat "$T/password")" != "$first" ]
 check 'a system without automationmodetool: not asked for, and not an error' not called '^automationmodetool'
@@ -149,7 +153,7 @@ check 'a display, ioreg failing at first: what a failed one printed is not an an
 instance; mkdir -p "$R/Users/x nu/Library"; keychains "$R/Users/x nu/Library/Keychains"; printf 'NFSHomeDirectory:\n %s\n' "$R/Users/x nu" > "$T/home-answer"
 boot display; s=$?
 check 'a home directory with a space in its name, as dscl prints one: its keychains are the ones removed' \
-  [ $s = 0 -a "$(ls -A "$R/Users/x nu/Library/Keychains")" = build.keychain-db ]
+  [ $s = 0 -a "$(listing "$R/Users/x nu/Library/Keychains")" = "$MADE " ]
 
 # ---- what stops it
 instance; boot none; s=$?
@@ -158,7 +162,7 @@ check "no display's provider at all: status 1, saying so, and no session of eith
 instance; : > "$T/no-user"; boot display; s=$?
 check 'a display and no user of uid 501: status 1, nothing enabled' [ $s = 1 -a "$(grep -c '^launchctl ' "$T/calls")" = 0 ]
 # (a home directory that is not known stops it before anything is removed or set: the keychains are there, untouched)
-kept() { [ "$(ls -A "$K" | tr '\n' ' ')" = '1A2B3C4D-0000-0000-0000-000000000000 build.keychain-db login.keychain-db ' ]; }
+kept() { [ "$(listing "$K")" = "${MADE/-build.keychain-db /-build.keychain-db 1A2B3C4D-0000-0000-0000-000000000000 } login.keychain-db " ]; }
 unset_up() { not called '^sudo ' && not called '^dscl \. -passwd' && [ ! -e "$R/etc/kcpassword" -a "$(grep -c '^launchctl ' "$T/calls")" = 0 ]; }
 instance; keychains; : > "$T/no-home"; boot display; s=$?
 check "a display and a dscl that fails on the user's home directory: status 1, saying so, before anything is removed" eval \

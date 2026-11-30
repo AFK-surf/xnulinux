@@ -195,8 +195,9 @@ fi
 # them (each one itself: what else is in them is not this script's). The two programs are signed where they are
 # installed (ad hoc, over the linker's own signature), before the trust cache is taken further down.
 if [ "$PREBUILT" = 1 ]; then
-  AGENT_TMP=$(mktemp -d "$W/agent.XXXXXX")
-  AGENT_TMP=$(cd "$AGENT_TMP" && pwd)	# as make reads it from tools/agent: $W is the caller's, and may be relative
+  # (not in $W, which is the caller's: make reads O= from tools/agent, and as targets, which a name with a space in it
+  # is not)
+  AGENT_TMP=$(mktemp -d /tmp/mk-macvm-agent.XXXXXX)
   make -s -C tools/agent hosted O="$AGENT_TMP"
   L=$D/usr/local
   sudo -n install -d -m 755 -o root -g wheel "$L" "$L/libexec" "$L/share" "$L/share/xnulinux"

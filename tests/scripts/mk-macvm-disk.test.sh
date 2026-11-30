@@ -191,9 +191,12 @@ stub codesign <<'EOF'
 exit 0
 EOF
 stub make <<'EOF'
-# tools/agent's programs for the hosted system: built where O= says, as make reads it: from the directory of -C
+# tools/agent's programs for the hosted system: built where O= says, as make reads it: from the directory of -C, and
+# as the targets' directory, which a name with a space in it cannot be
 o=; for a in "$@"; do case $a in O=*) o=${a#O=};; esac; done
 case " $* " in *" -C tools/agent hosted "*) ;; *) exit 2;; esac
+case $o in *[[:space:]]*) echo "make: *** No rule to make target '${o%%[[:space:]]*}'.  Stop." >&2; exit 2;; esac
+[ -z "${MAKE_FAILS:-}" ] || { echo 'make: the stand-in was told to fail' >&2; exit 2; }
 cd tools/agent && printf 'built-agentd\n' > "$o/xnu-agentd" && printf 'built-helper\n' > "$o/xnu-mount-workspace"
 EOF
 stub sudo <<'EOF'
@@ -324,8 +327,9 @@ check '... the two programs signed where they are installed' called \
   "^codesign -f -s - $ST/data/usr/local/libexec/xnu-agentd $ST/data/usr/local/libexec/xnu-mount-workspace\$"
 check '... before the trust cache is taken' eval \
   '[ "$(grep -n -m1 "^codesign " "$T/calls" | cut -d: -f1)" -lt "$(grep -n -m1 "extract-trustcache.py" "$T/calls" | cut -d: -f1)" ]'
+built_in() { sed -n 's/^make .* O=//p' "$T/calls"; }	# the directory make was told to build in
 check '... built in a directory of its own, which is gone' eval \
-  'called "^make -s -C tools/agent hosted O=$ST/agent\.[A-Za-z0-9]{6}\$" && [ -z "$(find "$OUT_STAGE" "$T/work-prebuilt" -name "agent.*")" ]'
+  '[[ $(built_in) =~ ^/tmp/mk-macvm-agent\.[A-Za-z0-9]{6}$ ]] && [ ! -e "$(built_in)" ]'
 check '... and every plist of it is one' python3 - "$DV" <<'EOF'
 import plistlib, sys
 D = sys.argv[1]
@@ -337,17 +341,21 @@ gui = plistlib.load(open(f'{D}/Library/LaunchAgents/org.xnulinux.agentd.gui.plis
 assert gui['LimitLoadToSessionType'] == 'Aqua' and gui['ProgramArguments'] == ['/usr/local/libexec/xnu-agentd', '--gui'], gui
 EOF
 
-# OUT_DIR as a relative path (the script's directories are then relative ones, from the repository): the agent is
-# built where the script then takes it from, though make reads O= from tools/agent
+# OUT_DIR as a relative path with a space in it (the script's directories are then such ones, from the repository):
+# the agent is built where make can build and the script then takes it from, which is none of them
 : > "$T/calls"; rm -f "$DV/usr/local/libexec/xnu-agentd"
-SRC="$V/xnumac/disk.img" PREBUILT=1 OUT_DIR=out MERGE_OS_CRYPTEX=0 /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" > "$T/relative.out" 2>&1
+SRC="$V/xnumac/disk.img" PREBUILT=1 OUT_DIR='Release Images/out' MERGE_OS_CRYPTEX=0 /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" > "$T/relative.out" 2>&1
 rc=$?
-check 'PREBUILT=1 with a relative OUT_DIR exits 0, the disk staged there from the repository' eval \
-  '[ "$rc" = 0 ] && [ "$(ls -A "$T/repo/out" | sort | tr "\n" " ")" = "mac.conf mac.img trustcache.bin " ]'
-check '... the agent built in a directory make was told in full, and installed from it' eval \
-  'called "^make -s -C tools/agent hosted O=$T/repo/\.mk-macvm-disk\.[A-Za-z0-9_]*/agent\.[A-Za-z0-9]{6}\$" &&
-   [ "$(cat "$DV/usr/local/libexec/xnu-agentd")" = built-agentd ]'
-check '... and nothing of it left in the repository' eval '[ -z "$(find "$T/repo" -name "agent.*" -o -name ".mk-macvm-disk.*")" ]'
+check 'PREBUILT=1 with a relative OUT_DIR that has a space in it exits 0, the disk staged there from the repository' eval \
+  '[ "$rc" = 0 ] && [ "$(ls -A "$T/repo/Release Images/out" | sort | tr "\n" " ")" = "mac.conf mac.img trustcache.bin " ]'
+check '... the agent built in a directory of its own again, installed from it, and the directory gone' eval \
+  '[[ $(built_in) =~ ^/tmp/mk-macvm-agent\.[A-Za-z0-9]{6}$ ]] && [ "$(cat "$DV/usr/local/libexec/xnu-agentd")" = built-agentd ] && [ ! -e "$(built_in)" ]'
+check '... and nothing but the disk left beside it' [ "$(ls -A "$T/repo/Release Images")" = out ]
+# ... and a build that fails ends the run, with its directory gone as well
+: > "$T/calls"
+check 'PREBUILT=1 with a make that fails: the run fails' not env MAKE_FAILS=1 SRC="$V/xnumac/disk.img" PREBUILT=1 OUT_DIR="$T/stage-nomake" MERGE_OS_CRYPTEX=0 \
+  /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" > "$T/nomake.out" 2>&1
+check '... and leaves neither its build directory nor a disk' eval '[ -n "$(built_in)" ] && [ ! -e "$(built_in)" ] && [ ! -e "$T/stage-nomake" ] && [ -z "$(ls -A "$T" | grep "^\.mk-macvm-disk\.")" ]'
 
 # OUT_DIR=/ is an output directory that exists, not "no OUT_DIR": refused before any disk tool or the VM is reached
 : > "$T/calls"
@@ -394,5 +402,5 @@ check 'CLT_PKG rejects install-location with ..' not env \
   W="$T/work-cltbad" SRC="$V/xnumac/disk.img" PREBUILT=1 OUT_DIR="$T/stage-cltbad" CLT_PKG="$T/fake-clt.pkg" MERGE_OS_CRYPTEX=0 \
   /bin/bash "$T/repo/scripts/mk-macvm-disk.sh" > "$T/cltbad.out" 2>&1
 
-[ $FAILED = 0 ] || sed 's/^/    | /' "$T/out" "$T/link.out" "$T/prebuilt.out" "$T/relative.out" "$T/root.out" "$T/dderr.out" "$T/cx.out" "$T/calls"
+[ $FAILED = 0 ] || sed 's/^/    | /' "$T/out" "$T/link.out" "$T/prebuilt.out" "$T/relative.out" "$T/nomake.out" "$T/root.out" "$T/dderr.out" "$T/cx.out" "$T/calls"
 finish
