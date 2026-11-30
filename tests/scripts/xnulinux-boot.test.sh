@@ -42,6 +42,10 @@ stub sleep <<'EOF'
 case $1 in 20) set -- 0.3;; 5) set -- 0.6;; 3|2|1) set -- 0.2;; esac	# the script's waits, shortened
 PATH=${PATH#*:} exec sleep "$@"
 EOF
+stub timeout <<'EOF'
+[ "$1" != 5 ] || set -- 0.5 "${@:2}"	# the stop's wait for the console, shortened
+PATH=${PATH#*:} exec timeout "$@"
+EOF
 stub dmesg <<'EOF'
 case ${1:-} in -n) echo "$2" > "$T/conlevel";; -C) : > "$T/ring";; *) cat "$T/ring";; esac
 EOF
@@ -163,6 +167,15 @@ host; /bin/bash "$P/scripts/xnulinux-boot.sh" --wait > "$T/out" 2>&1 & w=$!
 wait_for 10 grep -q '^booting' "$T/out"
 /bin/bash "$P/scripts/xnulinux-boot.sh" stop > "$T/out.stop" 2>&1; kill -TERM $w 2>/dev/null; wait $w; s=$?
 check 'a stop of the service: --wait ends with status 0 and "stopped"' [ $s = 0 -a "$(grep -c '^the hosted system stopped: ' "$T/out")" != 0 ]
+
+# ---- a stop when the hosted console takes no more input (its kernel hangs, the channel's ring full: a write waits for good)
+host; boot
+rm -f "$R/dev/xnu-chan0"; mkfifo "$R/dev/xnu-chan0"	# nobody reads it: a write to it waits, as one to the full channel does
+within 20 boot stop; s=$?
+check 'stop with a console that takes nothing: it does not wait for it, the run is stopped (status 0, xnu.ko unloaded)' \
+  [ $s = 0 -a ! -d "$R/sys/module/xnu" -a "$(grep -c '^hosted system stopped' "$T/out")" != 0 ]
+check '... and says the sync was not typed' grep -qx 'no sync typed into the hosted console: not taken within 5 s' "$T/out"
+rm -f "$R/dev/xnu-chan0"
 
 # ---- fki.ko not loaded at the start (its load at boot failed: after a kernel update it was the old kernel's)
 FKI=no host; echo "ExecStart=/usr/sbin/insmod /opt/xnulinux/fki-ko/fki.ko carve_base=0x400000000 carve_mb=4060" > "$R/etc/systemd/system/xnulinux-fki.service"

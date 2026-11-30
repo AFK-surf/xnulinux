@@ -425,13 +425,13 @@ index 0000000..99276e9
 +}
 +
 +/*
-+ * The host's events, where this CPU takes its interrupts (linux64_ipi_take), interrupts off: each channel's goes to
-+ * its thread call. One that is pending or running already runs once more, not once for every event.
++ * The host's events, where a CPU takes its interrupts (linux64_ipi_take), interrupts off: each channel's goes to its
++ * thread call. One that is pending or running already runs once more, not once for every event. (Any CPU: the exchange.)
 + */
 +void
 +linux64_host_events_take(void)
 +{
-+	unsigned int events = os_atomic_xchg(&linux64_host_events, 0, relaxed);
++	unsigned int events = os_atomic_xchg(&linux64_host_events, 0, acquire);
 +
 +	for (unsigned int chan = 0; chan < LINUX64_CHANNELS; chan++) {
 +		thread_call_t call = os_atomic_load(&linux64_chans[chan].call, acquire);
@@ -513,7 +513,7 @@ index 0000000..99276e9
 +
 +/*
 + * Bytes to the host's process: how many were taken (0: no room now), or a negative errno (-EPIPE: its device is not
-+ * open). One writer of a channel at a time.
++ * open, or the stream is over for this end). One writer of a channel at a time.
 + */
 +long linux64_chan_write(unsigned int chan, const void *bytes, unsigned long length);
 +long

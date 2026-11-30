@@ -59,7 +59,7 @@ extern unsigned int linux64_vint[LINUX64_CPU_SLOTS];
 #define LINUX64_VINT linux64_vint[linux64_cpu_slot()]
 /* Each CPU's pending inter-processor interrupt (set by the sender, taken where XNU's interrupts are enabled again) */
 extern unsigned int linux64_ipi_pending[LINUX64_CPU_SLOTS];
-/* The host's events not taken yet (LINUX64_EVENT_*): set by the host with the boot CPU's pending word */
+/* The host's events not taken yet (LINUX64_EVENT_*): or'ed in by the host with the boot CPU's pending word, both atomically */
 extern unsigned int linux64_host_events;
 /* enum linux64_counter */
 extern unsigned long linux64_dbg[LINUX64_NCOUNTERS];
