@@ -95,8 +95,11 @@ static int is_cpu(int c)
 
 struct inside { int irqs_off, preempt, cpu, fki_cpu, own_stack; };
 
-/* Kernels without CONFIG_PREEMPT_COUNT (e.g. voluntary-preempt cloud builds)
- * define preempt_count() as 0 even while preemption is disabled. */
+/*
+ * Without CONFIG_PREEMPT_COUNT (e.g. voluntary-preempt cloud builds),
+ * preempt_disable() is barrier() and does not increment the thread's
+ * preempt count: interrupts off is all that shows inside fki_enter().
+ */
 static int in_atomic_foreign(void)
 {
 	return irqs_disabled() && (!IS_ENABLED(CONFIG_PREEMPT_COUNT) || preempt_count());
@@ -135,7 +138,8 @@ static void t_enter(void)
 		k1[0] = read_sysreg_s(SYS_APIAKEYLO_EL1);
 		k1[1] = read_sysreg_s(SYS_APIAKEYHI_EL1);
 	}
-	CHECK(s.irqs_off && (!IS_ENABLED(CONFIG_PREEMPT_COUNT) || s.preempt != pre) && s.own_stack, "inside fki_enter(): interrupts %s, preempt count %#x (%#x outside), on %s stack",
+	CHECK(s.irqs_off && (!IS_ENABLED(CONFIG_PREEMPT_COUNT) || s.preempt != pre) && s.own_stack,
+	      "inside fki_enter(): interrupts %s, preempt count %#x (%#x outside), on %s stack",
 	      s.irqs_off ? "off" : "ON", s.preempt, pre, s.own_stack ? "the test's own" : "the TASK's");
 	CHECK(s.fki_cpu == s.cpu, "fki_cpu_id() = %d on Linux's CPU %d", s.fki_cpu, s.cpu);
 	if (pac) {

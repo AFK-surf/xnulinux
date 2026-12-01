@@ -95,7 +95,8 @@ for t in $all; do
     [ -z "$loop" ] || $S losetup -d "$loop"; loop=;;
   blob)
     load
-    [ -d /lib/firmware ] || { $S mkdir -p /lib/firmware && fwdir=1; }
+    if $S mkdir /lib/firmware 2>/dev/null; then fwdir=1
+    elif [ ! -d /lib/firmware ]; then echo "/lib/firmware could not be created" >&2; exit 2; fi
     head -c 300001 /dev/urandom | $S tee /lib/firmware/fki-ifacetest.bin > /dev/null
     mod blob blob=fki-ifacetest.bin n=300001
     $S rm -f /lib/firmware/fki-ifacetest.bin
