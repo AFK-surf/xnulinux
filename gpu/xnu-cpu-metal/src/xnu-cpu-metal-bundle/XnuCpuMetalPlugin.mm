@@ -2551,7 +2551,7 @@ static Xm2vDevice *xcmDeviceHandle() {
 // processes answer from it while their own device is still opening. In memory only: a new boot asks the device again.
 struct XcmCaps {
     uint32_t magic, version;            // 'XCAP', 1
-    char backend[16];                   // "venus" or "lavapipe": the driver the answers are of
+    char backend[16];                   // "venus": the driver the answers are of
     char name[128];
     uint64_t maxBufferLength, threads[3];
     uint32_t nFamilies, pad;
@@ -4117,8 +4117,10 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
 
     if (!customDriver && !useVenus) configureLavapipeEnv();
 
-    // The driver this process opens by itself (no override names another): what the registry's answers must be of
-    const char *backend = (customDriver || forcedBackend || (envLoader && envLoader[0])) ? nullptr : useVenus ? "venus" : "lavapipe";
+    // The driver this process opens by itself (no override names another), where its device is one to open behind the
+    // Metal device: what the registry's answers must be of. Venus only: its open waits for the host and loads nothing
+    // (below), and lavapipe's makes LLVM's JIT, which asks dyld for the process's images.
+    const char *backend = (customDriver || forcedBackend || (envLoader && envLoader[0]) || !useVenus) ? nullptr : "venus";
 
     void *directPfn = directDylib.empty() ? nullptr : xcmLoadDirectDriver(directDylib);
 

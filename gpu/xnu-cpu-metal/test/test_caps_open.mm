@@ -11,7 +11,7 @@
 // Nothing here depends on when a thread runs. The registry's answer, the block of the open and the wait for it pass
 // through the test (test_caps_open_hooks.mm): the open is held until the first wait for it, and starts from there.
 //
-// Usage: test_caps_open <bundle> <backend: lavapipe|venus> <first-use image>
+// Usage: test_caps_open <bundle> venus <first-use image>   (scripts/test-caps-open.sh; needs a Venus host)
 
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
@@ -46,7 +46,7 @@ extern "C" __attribute__((visibility("default"))) void xcm_test_first_use(void) 
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc < 4) {
-            fprintf(stderr, "Usage: %s <bundle_path> <lavapipe|venus> <first-use image>\n", argv[0]);
+            fprintf(stderr, "Usage: %s <bundle_path> venus <first-use image>\n", argv[0]);
             return 2;
         }
         // A wait that never ends (the open waiting for a thread that waits for it) is this test's failure, not a hang
