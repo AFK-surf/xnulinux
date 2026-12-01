@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
 # Scripts that are given a path relative to where the caller stands, and work somewhere else: console-send-file.sh
-# (LOCAL), xnulinux-boot.sh (MAC_CONF, DISK), free-kc/build.sh (FREE_KC_WORK, DVM) and build-host.sh (W). Each runs as
+# (LOCAL), xnulinux-boot.sh (MAC_CONF, DISK), free-kc/build.sh (FREE_KC_WORK, DVM, both with a space) and build-host.sh (W). Each runs as
 # it is from $T/there, a directory that is not the repository's, on stand-ins for what it calls.
 . "$(dirname "$0")/lib.sh"
 sandbox_repo kexts
@@ -119,8 +119,15 @@ for r in iokit/DEVELOPMENT/IOPlatformExpert.cpo.json bsd/DEVELOPMENT/bsd_init.o.
 done
 for k in XnuCPU XnuDisk XnuDrm XnuChan XnuEthernet; do mkdir -p $O/native-kexts/$k; echo '[]' > $O/native-kexts/$k/objects.json; done	# vm-xnu-rebuild.sh's
 echo 'Darwin Kernel Version 27.2.0: a stand-in' > $X/kernel-k27.macho
-DVM=dvm FREE_KC_WORK=free-kc OUT=$T/out.d/kc-free.bin /bin/bash "$R/scripts/free-kc/build.sh" > "$T/out" 2>&1; s=$?
-check 'free-kc/build.sh with DVM=dvm FREE_KC_WORK=free-kc: the collection is built' [ $s = 0 -a -s "$T/out.d/kc-free.bin" ]
+# run with a space in both names, beside directories named as the part before it: a path split at the space would be
+# another directory, which fetch would remove (rm -rf) and the build would write into
+mv free-kc 'free kc'; mv dvm 'the dvm'; mkdir free the; echo keep > free/sentinel; echo keep > the/sentinel
+DVM='the dvm' FREE_KC_WORK='free kc' OUT=$T/out.d/kc-free.bin /bin/bash "$R/scripts/free-kc/build.sh" > "$T/out" 2>&1; s=$?
+mv 'free kc' free-kc; mv 'the dvm' dvm
+check "free-kc/build.sh with DVM='the dvm' FREE_KC_WORK='free kc': the collection is built" [ $s = 0 -a -s "$T/out.d/kc-free.bin" ]
+check "... and the directories 'free' and 'the' beside them are left as they were" \
+  eval '[ "$(ls -A free) $(ls -A the) $(cat free/sentinel the/sentinel)" = "sentinel sentinel keep
+keep" ]'
 check "... of its nine open-source kexts and xnulinux's five (XnuCPU, XnuDisk, XnuDrm, XnuChan, XnuEthernet): 14" grep -qx 'wrote .* with 14 kexts' "$T/out"
 check '... resolves $(PRODUCT_BUNDLE_IDENTIFIER) for IONetworkingFamily, triggers, nfs and strips XnuEthernet patch_personalities' \
   python3 -c '
