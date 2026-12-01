@@ -46,7 +46,13 @@ X
   # Mesa's entry point tables name every Vulkan function weakly, and the ones this driver lacks (1802 of them) stay
   # undefined: on macOS each is then looked up by name in every image of the process when the driver is loaded, and found
   # in none (0.6 s of an AppKit application's start). Defined as 0 at link time, they are not looked up at all.
-  nm -arch $ARCH -u -m "$W/out-$ARCH/lib/libvulkan_virtio.dylib" | sed -n 's/.* \(_[A-Za-z0-9_]*\) (dynamically looked up)$/\1/p' > nulls-$ARCH.txt
+  # Only the weak ones: a name that is not weak is a function the driver calls and no library gave it, and defined as 0
+  # it would load and crash at the call.
+  nm -arch $ARCH -u -m "$W/out-$ARCH/lib/libvulkan_virtio.dylib" | grep ' (dynamically looked up)$' > lookups-$ARCH.txt || true
+  if grep -v ' weak external ' lookups-$ARCH.txt > strong-$ARCH.txt; then
+    echo "$ARCH: the driver uses names that no library it is linked with defines:" >&2; cat strong-$ARCH.txt >&2; exit 1
+  fi
+  sed -n 's/.* weak external \(_[A-Za-z0-9_]*\) (dynamically looked up)$/\1/p' lookups-$ARCH.txt > nulls-$ARCH.txt
   if [ -s nulls-$ARCH.txt ]; then
     awk '{ print "\t.private_extern " $1 "\n\t.globl " $1 "\n" $1 " = 0" }' nulls-$ARCH.txt > nulls-$ARCH.S
     /usr/bin/clang -arch $ARCH -c nulls-$ARCH.S -o nulls-$ARCH.o
