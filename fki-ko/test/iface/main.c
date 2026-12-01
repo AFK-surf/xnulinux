@@ -95,6 +95,13 @@ static int is_cpu(int c)
 
 struct inside { int irqs_off, preempt, cpu, fki_cpu, own_stack; };
 
+/* Kernels without CONFIG_PREEMPT_COUNT (e.g. voluntary-preempt cloud builds)
+ * define preempt_count() as 0 even while preemption is disabled. */
+static int in_atomic_foreign(void)
+{
+	return irqs_disabled() && (!IS_ENABLED(CONFIG_PREEMPT_COUNT) || preempt_count());
+}
+
 static long inside_fn(void *p)
 {
 	struct inside *s = p;
@@ -128,7 +135,7 @@ static void t_enter(void)
 		k1[0] = read_sysreg_s(SYS_APIAKEYLO_EL1);
 		k1[1] = read_sysreg_s(SYS_APIAKEYHI_EL1);
 	}
-	CHECK(s.irqs_off && s.preempt != pre && s.own_stack, "inside fki_enter(): interrupts %s, preempt count %#x (%#x outside), on %s stack",
+	CHECK(s.irqs_off && (!IS_ENABLED(CONFIG_PREEMPT_COUNT) || s.preempt != pre) && s.own_stack, "inside fki_enter(): interrupts %s, preempt count %#x (%#x outside), on %s stack",
 	      s.irqs_off ? "off" : "ON", s.preempt, pre, s.own_stack ? "the test's own" : "the TASK's");
 	CHECK(s.fki_cpu == s.cpu, "fki_cpu_id() = %d on Linux's CPU %d", s.fki_cpu, s.cpu);
 	if (pac) {
@@ -184,7 +191,7 @@ static long idle_fn(void *p)
 
 	fki_idle_until(i->past ? fki_counter() - 1 : fki_counter() + div64_u64(i->ns * f, NSEC_PER_SEC), i->max_ns, i->wake);
 	i->us = ktime_us_delta(ktime_get(), t0);
-	i->atomic = irqs_disabled() && preempt_count();
+	i->atomic = in_atomic_foreign();
 	return 0;
 }
 
@@ -572,7 +579,7 @@ static long chan_fn(void *p)
 	c->state0 = fki_chan_state(1, &in, &out);
 	c->out0 = out;
 	c->wrote = fki_chan_write(1, chan_msg, sizeof(chan_msg));
-	c->atomic = irqs_disabled() && preempt_count();
+	c->atomic = in_atomic_foreign();
 	c->ev1 = chan_wait(&c->echo_us);
 	c->got = fki_chan_read(1, b, sizeof(b));
 	c->same = c->got == sizeof(chan_msg) && !memcmp(b, chan_msg, sizeof(chan_msg));
@@ -634,7 +641,7 @@ static long io_fn(void *p)
 
 	for (o = p; o->buf; o++) {
 		o->r = fki_file_rw(o->file, o->write, o->buf, o->len, o->off);
-		o->atomic = irqs_disabled() && preempt_count();
+		o->atomic = in_atomic_foreign();
 	}
 	return 0;
 }
