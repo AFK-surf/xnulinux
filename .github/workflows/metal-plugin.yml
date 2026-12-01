@@ -86,3 +86,5 @@ jobs:
       - name: Render test on the runner (informative)
         continue-on-error: true
         run: scripts/test-render-ci.sh arm64
+      - name: The device behind its Metal device (answers from the registry)
+        run: scripts/test-caps-open.sh arm64

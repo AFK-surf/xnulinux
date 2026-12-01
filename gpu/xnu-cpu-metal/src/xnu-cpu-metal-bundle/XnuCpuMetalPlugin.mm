@@ -2533,8 +2533,9 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
 
 // The bridge's device. A process that finds what the device can do in the registry (XcmCaps, below) gets its Metal device
 // at once and opens this one behind it, on another thread: whoever needs the handle first waits for it there. Metal
-// makes the device while the application's first window waits for it, and what the open takes (the driver loaded, a
-// Vulkan instance and a device made on the host: 0.6 to 0.8 s on an NVIDIA host) is time the main thread has work for.
+// makes the device while the application's first window waits for it, and what the open takes (a Vulkan instance and
+// a device made on the host: 0.6 s on an NVIDIA host) is time the main thread has work for. An open that fails there
+// ends the process (initWithAcceleratorPort).
 static Xm2vDevice *gXm2vDeviceOpened = nullptr;
 static std::atomic<bool> gDeviceOpening{false};
 static dispatch_group_t gDeviceOpenGroup;
@@ -3865,30 +3866,6 @@ static std::string xcmResolveIcdLibraryPath(const std::string &icdJsonPath) {
     return full.fileSystemRepresentation;
 }
 
-// Mesa lavapipe's environment, where the caller has not set it: its shader cache under cacheDir, its threads.
-static void xcmConfigureLavapipeEnv(const char *cacheDir) {
-    // Configure Mesa lavapipe LLVM JIT disk cache (bounded, overridable by caller).
-    if (cacheDir[0]) {
-        char mesaCache[544];
-        snprintf(mesaCache, sizeof(mesaCache), "%s/mesa", cacheDir);
-        mkdir(mesaCache, 0700);
-        setenv("MESA_SHADER_CACHE_DIR", mesaCache, 0);
-    }
-    setenv("MESA_SHADER_CACHE_MAX_SIZE", "256M", 0);
-
-    // Multi-VM safe lavapipe thread default: 0 (inline, no worker threads) on 1-CPU hosts,
-    // capped at 2 on multi-core hosts; always overridable via LP_NUM_THREADS.
-    if (!getenv("LP_NUM_THREADS")) {
-        int ncpu = 1;
-        size_t sz = sizeof(ncpu);
-        if (sysctlbyname("hw.ncpu", &ncpu, &sz, nullptr, 0) != 0 || ncpu < 1) ncpu = 1;
-        int lpThreads = (ncpu <= 1) ? 0 : (ncpu > 2 ? 2 : ncpu);
-        char buf[16];
-        snprintf(buf, sizeof(buf), "%d", lpThreads);
-        setenv("LP_NUM_THREADS", buf, 0);
-    }
-}
-
 static id xcmMakeDeviceObject(unsigned port);
 
 // What the registry has of the device, when it is of the driver this process would open (gCaps, gCapsKnown).
@@ -3988,6 +3965,11 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
     static dispatch_once_t once;
     dispatch_once(&once, ^{ kept = [NSMutableArray array]; });
     @synchronized(kept) { [kept addObject:self]; }
+
+    // One device a process, whichever thread asks first: a second one waits here and gets the first one's.
+    static std::mutex openLock;
+    std::lock_guard<std::mutex> opening(openLock);
+    if (gSingletonDevice) return gSingletonDevice;
 
     Dl_info info = {};
     std::string contentsDir;
@@ -4095,7 +4077,28 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
         }
     }
 
-    auto configureLavapipeEnv = [&]() { xcmConfigureLavapipeEnv(cacheDir); };
+    auto configureLavapipeEnv = [&]() {
+        // Configure Mesa lavapipe LLVM JIT disk cache (bounded, overridable by caller).
+        if (cacheDir[0]) {
+            char mesaCache[544];
+            snprintf(mesaCache, sizeof(mesaCache), "%s/mesa", cacheDir);
+            mkdir(mesaCache, 0700);
+            setenv("MESA_SHADER_CACHE_DIR", mesaCache, 0);
+        }
+        setenv("MESA_SHADER_CACHE_MAX_SIZE", "256M", 0);
+
+        // Multi-VM safe lavapipe thread default: 0 (inline, no worker threads) on 1-CPU hosts,
+        // capped at 2 on multi-core hosts; always overridable via LP_NUM_THREADS.
+        if (!getenv("LP_NUM_THREADS")) {
+            int ncpu = 1;
+            size_t sz = sizeof(ncpu);
+            if (sysctlbyname("hw.ncpu", &ncpu, &sz, nullptr, 0) != 0 || ncpu < 1) ncpu = 1;
+            int lpThreads = (ncpu <= 1) ? 0 : (ncpu > 2 ? 2 : ncpu);
+            char buf[16];
+            snprintf(buf, sizeof(buf), "%d", lpThreads);
+            setenv("LP_NUM_THREADS", buf, 0);
+        }
+    };
 
     // Diagnostics (XNU_CPU_METAL_TRACE, metal2vulkan's METAL2VULKAN_* logs, Mesa's) go to stderr, which launchd gives a
     // daemon as /dev/null: XNU_CPU_METAL_STDERR=<path> appends them to <path>.<pid> instead.
@@ -4116,30 +4119,30 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
 
     // The driver this process opens by itself (no override names another): what the registry's answers must be of
     const char *backend = (customDriver || forcedBackend || (envLoader && envLoader[0])) ? nullptr : useVenus ? "venus" : "lavapipe";
-    // (to compare: while this file exists every process opens its device before it has its Metal device, as before)
-    if (backend && !gSingletonDevice && !directDylib.empty() && access("/var/tmp/xnu-cpu-metal-sync-open", F_OK) != 0 &&
-        xcmCapsFromRegistry(port, backend)) {
+
+    void *directPfn = directDylib.empty() ? nullptr : xcmLoadDirectDriver(directDylib);
+
+    // Behind the Metal device nothing is loaded: the caller may be inside an image's initializer under a dlopen, where
+    // dyld lets no other thread load an image until the initializer returns, and a thread that loads one behind a
+    // caller waiting for the device would wait for the caller. The driver is loaded (above) and the Vulkan loader is
+    // loaded here, on the caller's thread; the bridge finds the loader loaded (patches/metal2vulkan/0005).
+    if (backend && directPfn && xcmCapsFromRegistry(port, backend) && dlopen(loader.c_str(), RTLD_NOW | RTLD_LOCAL)) {
         gCapsKnown = true;
         gDeviceOpenGroup = dispatch_group_create();
         dispatch_group_enter(gDeviceOpenGroup);
         gDeviceOpening.store(true, std::memory_order_release);
         std::string cache(cacheDir);
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-            void *pfn = xcmLoadDirectDriver(directDylib);
-            Xm2vDevice *d = pfn ? xm2v_device_open_direct(loader.c_str(), pfn, icdJson.c_str(), cache.c_str()) : nullptr;
-            if (!d && useVenus && !lvpDylib.empty()) {
-                // As a process that opens its device first does: lavapipe in the bridge's place. Metal has been told
-                // what the bridge's device can do, which lavapipe may not match in every answer; the process draws.
-                os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: Venus backend open failed behind the Metal device (%{public}s), falling back to lavapipe",
-                             xm2v_last_error() ?: "?");
-                xcmConfigureLavapipeEnv(cache.c_str());
-                void *lvpPfn = xcmLoadDirectDriver(lvpDylib);
-                d = lvpPfn ? xm2v_device_open_direct(loader.c_str(), lvpPfn, lvpIcd.c_str(), cache.c_str()) : nullptr;
-            }
+            Xm2vDevice *d = xm2v_device_open_direct(loader.c_str(), directPfn, icdJson.c_str(), cache.c_str());
             if (!d) {
-                os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: the device did not open behind its Metal device (prog=%{public}s): %{public}s",
-                             getprogname(), xm2v_last_error() ?: "?");
-                fprintf(stderr, "XnuCpuMetal: the device did not open: %s\n", xm2v_last_error() ?: "?");
+                // Metal has this process's device already, with the answers of the device WindowServer opened: no other
+                // driver can stand in for it now (lavapipe's limits are not the bridge's), and a device that makes
+                // nothing would fail later, somewhere else. The process stops here and says why.
+                const char *err = xm2v_last_error();
+                fprintf(stderr, "XnuCpuMetal: the %s device did not open behind its Metal device: %s\n", backend, err ?: "?");
+                os_log_fault(OS_LOG_DEFAULT, "XnuCpuMetal: the %{public}s device did not open behind its Metal device (prog=%{public}s uid=%u): %{public}s",
+                             backend, getprogname(), (unsigned)getuid(), err ?: "?");
+                abort();
             }
             gXm2vDeviceOpened = d;
             gDeviceOpening.store(false, std::memory_order_release);
@@ -4148,7 +4151,6 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
         return xcmMakeDeviceObject(port);
     }
 
-    void *directPfn = directDylib.empty() ? nullptr : xcmLoadDirectDriver(directDylib);
     id dev = nil;
     if (directPfn || !icdJson.empty()) {
         dev = xnu_cpu_metal_open_device_direct(loader.c_str(), directPfn, icdJson.c_str(), cacheDir, port);

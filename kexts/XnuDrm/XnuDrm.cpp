@@ -236,12 +236,14 @@ IOReturn AGXDeviceUserClient::doSetCaps(IOExternalMethodArguments *a)
 	if (uid != 0 && uid != 88) return kIOReturnNotPermitted;	// 88: _windowserver
 	IOService *sv = getProvider();
 	if (!sv) return kIOReturnNotAttached;
-	if (sv->getProperty("XnuMetalCaps")) return kIOReturnExclusiveAccess;
 	OSData *d = OSData::withBytes(a->structureInput, a->structureInputSize);
 	if (!d) return kIOReturnNoMemory;
-	bool ok = sv->setProperty("XnuMetalCaps", d);
+	IOLockLock(gCallLock);	// written once: of two callers at once, one finds it there
+	IOReturn ret = kIOReturnExclusiveAccess;
+	if (!sv->getProperty("XnuMetalCaps")) ret = sv->setProperty("XnuMetalCaps", d) ? kIOReturnSuccess : kIOReturnNoMemory;
+	IOLockUnlock(gCallLock);
 	d->release();
-	return ok ? kIOReturnSuccess : kIOReturnNoMemory;
+	return ret;
 }
 
 IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a, IOExternalMethodDispatch *,
