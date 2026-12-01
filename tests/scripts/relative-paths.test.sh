@@ -89,8 +89,8 @@ mkdir -p $E/amfi $E/pthread $E/IOStorageFamily $E/HFSEncodings $E/hfs/core \
   dvm/toolchains/linux/toolchain/bin "$T/out.d"
 sed -n 's/.* PD_REV=\([0-9a-f]*\).*/\1/p' "$R/scripts/free-kc/build.sh" > free-kc/src/pd/.rev
 sed -n 's/.* IONET_REV=\([0-9a-f]*\).*/\1/p' "$R/scripts/free-kc/build.sh" > free-kc/src/IONetworkingFamily/.rev
-sed -n 's/.* AUTOFS_REV=\([0-9a-f]*\).*/\1/p' "$R/scripts/free-kc/build.sh" > free-kc/src/autofs/.rev
-sed -n 's/.* NFS_REV=\([0-9a-f]*\).*/\1/p' "$R/scripts/free-kc/build.sh" > free-kc/src/nfs/.rev
+sed -n 's/.* AUTOFS_REV=\([0-9a-f]*\).*/\1/p' "$R/scripts/free-kc/lib.sh" > free-kc/src/autofs/.rev
+sed -n 's/.* NFS_REV=\([0-9a-f]*\).*/\1/p' "$R/scripts/free-kc/lib.sh" > free-kc/src/nfs/.rev
 sed -n 's/^MBEDTLS_REV=//p' "$R/kexts/free/corecrypto/mbedtls.rev" > free-kc/src/mbedtls/.rev
 for k in amfi/Info pthread/pthread-Info IOStorageFamily/Info HFSEncodings/Info hfs/Info; do
   printf '<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>org.test.%s</string></dict></plist>\n' "${k%%/*}" > "$E/$k.plist"

@@ -36,7 +36,9 @@ specs = []
 for path in natives:
     spec = json.loads(Path(path).read_text())
     name = spec['name']
-    objects = Path(dvm, spec['objects'])     # relative to macOS-DroidVM's root, where vm-xnu-rebuild.sh links
+    # relative to macOS-DroidVM's root, where vm-xnu-rebuild.sh links (xnulinux's kexts), or absolute (the open-source
+    # NFS kexts, scripts/free-kc/genspec.py); objects are copied by file name, which kcc.py makes unique within a kext
+    objects = Path(dvm, spec['objects'])
     d = kit / 'kexts' / name
     d.mkdir(parents=True)
     copied = []

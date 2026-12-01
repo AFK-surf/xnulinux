@@ -13,43 +13,19 @@
 # (layout.json) and XNU's own pseudo-extensions.
 set -euo pipefail
 POC=$(cd "$(dirname "$0")/../.." && pwd)
-DVM=${DVM:-$HOME/w/dvm}; W=${FREE_KC_WORK:-$HOME/w/free-kc}; OUT=${OUT:-/lib/firmware/xnu/kc-free.bin}
-mkdir -p $W; W=$(cd $W && pwd); DVM=$(cd $DVM && pwd)	# every step below runs in another directory: no relative names
+. $POC/scripts/free-kc/lib.sh	# DVM, W, S, O, K, KF, fetch, kernel_framework, nfs_kexts (triggers and nfs)
+OUT=${OUT:-/lib/firmware/xnu/kc-free.bin}
 PD_URL=https://github.com/AFK-surf/PureDarwin PD_REV=b3b4b2812fdd1c5c251dc3089b5a1a9e00d29970
 IONET_URL=https://github.com/apple-oss-distributions/IONetworkingFamily IONET_REV=bb910e2b458939f6b1f53c0fa6907f258b431ea4
-AUTOFS_URL=https://github.com/apple-oss-distributions/autofs AUTOFS_REV=0e7cc99bb7bf0550e3030881958d8e3ccd75d7b4
-NFS_URL=https://github.com/apple-oss-distributions/nfs NFS_REV=93733ffccece4daee73bf6306b291d1ae69130c0
 MBEDTLS_URL=https://github.com/Mbed-TLS/mbedtls MBEDTLS_REV=$(sed -n 's/^MBEDTLS_REV=//p' $POC/kexts/free/corecrypto/mbedtls.rev)
-export DVM NETINC=${NETINC:-$POC/build/netinc}
-K="python3 $POC/scripts/free-kc/kcc.py --macos"; O=$W/obj; S=$W/src; F=$POC/kexts/free
-mkdir -p $S $O
-
-fetch() {	# repo rev dir [paths...]: a shallow checkout of one revision, only the paths given
-	local url=$1 rev=$2 dir=$3; shift 3
-	[ "$(git -C $dir rev-parse HEAD 2>/dev/null)" = "$rev" ] && return
-	rm -rf $dir; git init -q $dir
-	[ $# -gt 0 ] && { git -C $dir sparse-checkout init --no-cone; printf '%s\n' "$@" | git -C $dir sparse-checkout set --stdin; }
-	git -C $dir fetch -q --depth 1 $url $rev && git -C $dir checkout -q FETCH_HEAD
-}
+F=$POC/kexts/free
 E=src/Kernel/Extensions
 fetch $PD_URL $PD_REV $S/pd /$E/IOStorageFamily/ /$E/HFSEncodings/ /$E/hfs/ /$E/pthread/ /$E/amfi/ /src/Kernel/xnu/EXTERNAL_HEADERS/ \
 	/src/Libraries/libSystem/pthread/include/ /src/Libraries/libSystem/pthread/private/
 fetch $IONET_URL $IONET_REV $S/IONetworkingFamily '/*.cpp' '/*.h' '/Info.plist'
-fetch $AUTOFS_URL $AUTOFS_REV $S/autofs /triggers/ /headers/ /mig/
-fetch $NFS_URL $NFS_REV $S/nfs /kext/
 fetch $MBEDTLS_URL $MBEDTLS_REV $S/mbedtls /include/ /library/
 E=$S/pd/src/Kernel/Extensions
-
-# this kernel's Kernel.framework (xnu installhdrs into objects of its own, k27h-*), what --kext-view builds against
-KF=${KERNEL_FRAMEWORK:-$DVM/out/x12377/build/xnu/k27h-dst/System/Library/Frameworks/Kernel.framework/Versions/A}
-if [ ! -d $KF/PrivateHeaders ]; then
-	HO=$DVM/out/x12377/build/xnu/k27h-obj; mkdir -p $HO
-	( cd $DVM/k27/iig && find DEVELOPMENT_ARM64_BCM2837 -type f ) | while read -r f; do	# DriverKit headers come from iig's output
-		mkdir -p $HO/$(dirname $f); [ -e $HO/$f ] || cp $DVM/k27/iig/$f $HO/$f; done
-	( cd $DVM/out/x12377 && . $DVM/k27/x12377/env.sh && XNU_ARCH=arm64e XNU_ARM_DT_PLATFORM=1 XNU_ARMCPU=1 XNU_TREE=../k27/xnu KDK=kdk \
-		XNU_OBJ=k27h XNU_BUILD_TARGET=installhdrs XNU_DEPLOYMENT_TARGET_FLAGS="-miphoneos-version-min=26.0 -DXNU_TARGET_OS_OSX" \
-		bash $DVM/k27/x12377/build-kernel.sh > $W/installhdrs.log 2>&1 ) || { tail -20 $W/installhdrs.log; exit 1; }
-fi
+kernel_framework
 
 # the kexts (each step stops the build when a source fails)
 # corecrypto: the kernel's own view of its headers (it registers with libkern's and osfmk's interfaces), not the macOS target
@@ -85,29 +61,11 @@ mkdir -p $W/ionet-inc/IOKit; ln -sfn $S/IONetworkingFamily $W/ionet-inc/IOKit/ne
 	IOEthernetController.cpp IOEthernetInterface.cpp IOKernelDebugger.cpp IOMbufMemoryCursor.cpp \
 	IONetworkController.cpp IONetworkData.cpp IONetworkInterface.cpp IONetworkMedium.cpp \
 	IONetworkStack.cpp IONetworkUserClient.cpp IOOutputQueue.cpp IOPacketQueue.cpp )
-# com.apple.kext.triggers (open-source autofs-322): dependency of com.apple.filesystems.nfs
-mkdir -p $W/autofs-mig
-CC_BIN=$(python3 -c 'import json, sys; print(json.JSONDecoder().raw_decode(open(sys.argv[1]).read())[0]["arguments"][0])' \
-	"$DVM/out/x12377/build/xnu/k27-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/bsd_init.o.json")
-"$CC_BIN" -E -x c -target arm64-apple-macos26.0 \
-	-I $S/autofs/headers -I $S/autofs/mig -I $KF/PrivateHeaders -I $KF/Headers \
-	-DKERNEL -DMACH_KERNEL_PRIVATE $S/autofs/mig/autofs_prot.defs \
-	| "$DVM/toolchains/linux/toolchain/bin/migcom" \
-		-user $W/autofs-mig/autofs_protUser.c -header $W/autofs-mig/autofs_protUser.h \
-		-server /dev/null -sheader /dev/null
-( cd $S/autofs/triggers && $K $O/triggers --kext-view -I $S/autofs/headers -I $S/autofs/mig -I $W/autofs-mig \
-	triggers.c $W/autofs-mig/autofs_protUser.c )
-# com.apple.filesystems.nfs (open-source NFS-343.100.5): NFSv2/v3/v4.0 client VFS
-mkdir -p $W/nfs-inc; ln -sfn $S/nfs/kext $W/nfs-inc/nfs
-( cd $S/nfs/kext && $K $O/nfs --kext-view -I $S/nfs/kext -I $W/nfs-inc -I $S/nfs/kext/gss -I $S/nfs/kext/iokit \
-	-I $S/autofs/headers -D 'CC_ARRAY_LEN(x)=(sizeof(x)/sizeof((x)[0]))' \
-	--after $DVM/out/k27/xnu/bsd \
-	kext.c nfs4_subs.c nfs4_vnops.c nfs_bio.c nfs_gss.c nfs_kdebug.c nfs_lock.c \
-	nfs_node.c nfs_socket.c nfs_subs.c nfs_syscalls.c nfs_vfsops.c nfs_vnops.c \
-	gss/gss_krb5_mech.c iokit/iokit.cpp )
+# com.apple.kext.triggers and com.apple.filesystems.nfs (scripts/free-kc/lib.sh, as vm-xnu-rebuild.sh links them with Apple's kexts)
+nfs_kexts
 for c in kmod-start osmalloc loadtag kalloc-type; do ( cd $F/compat && $K $O/compat/$c --kext-view $c.c ); done
 python3 $POC/scripts/free-kc/genspec.py $S $O $O/specs \
-	corecrypto amfi pthread IOStorageFamily HFSEncodings hfs IONetworkingFamily triggers nfs
+	corecrypto amfi pthread IOStorageFamily HFSEncodings hfs IONetworkingFamily
 # XnuEthernet's spec patches IOTimeSyncFamily (absent in kc-free.bin); keep its vtable check against native IONetworkingFamily
 python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); d.pop("patch_personalities", None); json.dump(d, open(sys.argv[2], "w"), indent=1)' \
 	"$POC/kexts/XnuEthernet/XnuEthernet.json" "$O/specs/XnuEthernet.json"

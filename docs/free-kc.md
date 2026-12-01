@@ -73,6 +73,12 @@ Apple's kexts from their own copy of macOS into a collection of their own, and c
    kernel's segment slots were laid out for that one.
 3. `IMAGE=xnu/kc-apple.bin scripts/xnulinux-boot.sh` boots macOS on it; `IMAGE=xnu/kc-free.bin` boots PureDarwin.
 
+The NFS client in that collection is not Apple's prelinked one but `com.apple.kext.triggers` and
+`com.apple.filesystems.nfs` from Apple's open sources, built as for `kc-free.bin` (`scripts/free-kc/lib.sh`, which both
+`vm-xnu-rebuild.sh` and `free-kc/build.sh` use) and in the kit with xnulinux's kexts. A kext kept from the kernelcache
+stays at its address there, and Apple's nfs sits inside the slot of the kernel's `__TEXT_EXEC` once the hosted kernel is
+larger than Apple's; a kext built from source goes wherever the linker places it.
+
 An auxiliary collection (Apple's kexts as a layer over `kc-free.bin`, chosen when `xnu.ko` loads) is not used: on arm64
 XNU takes one only from the booter, and adds its kexts only when macOS's `kernelmanagerd` asks, after the root (APFS)
 is mounted, so APFS could not be in it.
