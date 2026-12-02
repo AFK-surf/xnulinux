@@ -4,20 +4,22 @@ Patch-License: MIT (provided under the same license as upstream)
 Subject: venus: VK_EXT_external_memory_host on macOS
 
 Over the xnulinux DRM bridge an application imports page-aligned memory of its own as VkDeviceMemory, and the renderer's
-GPU uses those pages. libxnudrm makes a virtio-gpu resource of the pages (xnudrm_guest_blob: they stay pinned until its
-GEM handle is closed); vkAllocateMemory reaches the renderer with VkImportMemoryResourceInfoMESA for that resource, as
-a dma-buf import does, and waits for the reply. vkMapMemory returns the application's own pointer. vkFreeMemory closes
-the resource after the renderer has freed its memory.
+GPU uses those pages. libxnudrm makes a virtio-gpu resource of the pages (xnudrm_guest_blob); vkAllocateMemory reaches
+the renderer with VkImportMemoryResourceInfoMESA for that resource, as a dma-buf import does, and waits for the reply.
+vkMapMemory returns the application's own pointer. vkFreeMemory closes the resource after the renderer has freed its
+memory.
 
-The extension is the driver's own: it is not asked of the renderer's device, which enables its own
-VK_EXT_external_memory_host. The HOST_ALLOCATION handle type reaches the renderer as it is in external buffer and image
-queries and in vkCreateBuffer and vkCreateImage (never rewritten to the renderer's dma-buf type); a query answers what
-the renderer answers, without export. vkGetMemoryHostPointerPropertiesEXT names the HOST_VISIBLE memory types and
-minImportedHostPointerAlignment is the page size. Without VN_XNUDRM nothing changes.
+The extension is there where the renderer lists it (a renderer that imports such resources does, although the protocol
+encodes none of its commands); it is not enabled on the renderer's device by the driver. The HOST_ALLOCATION handle type
+reaches the renderer as it is in external buffer and image queries and in vkCreateBuffer and vkCreateImage (never
+rewritten to the renderer's dma-buf type); a query answers what the renderer answers, without export.
+vkGetMemoryHostPointerPropertiesEXT names the HOST_VISIBLE memory types (the renderer refuses an import into a type its
+driver does not name for the pointer) and minImportedHostPointerAlignment is the page size. Without VN_XNUDRM nothing
+changes.
 
 diff --color -ruN a/src/virtio/vulkan/vn_buffer.c b/src/virtio/vulkan/vn_buffer.c
---- a/src/virtio/vulkan/vn_buffer.c
-+++ b/src/virtio/vulkan/vn_buffer.c
+--- a/src/virtio/vulkan/vn_buffer.c	2026-12-02 16:31:35
++++ b/src/virtio/vulkan/vn_buffer.c	2026-12-02 16:36:37
 @@ -411,7 +411,9 @@
        vk_find_struct_const(pCreateInfo->pNext,
                             EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
@@ -30,8 +32,8 @@ diff --color -ruN a/src/virtio/vulkan/vn_buffer.c b/src/virtio/vulkan/vn_buffer.
           pCreateInfo, renderer_handle_type, &local_info);
     }
 diff --color -ruN a/src/virtio/vulkan/vn_device.c b/src/virtio/vulkan/vn_device.c
---- a/src/virtio/vulkan/vn_device.c
-+++ b/src/virtio/vulkan/vn_device.c
+--- a/src/virtio/vulkan/vn_device.c	2026-11-19 00:56:09
++++ b/src/virtio/vulkan/vn_device.c	2026-12-02 16:36:37
 @@ -351,6 +351,11 @@
        block_exts[block_count++] = VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME;
     }
@@ -45,8 +47,8 @@ diff --color -ruN a/src/virtio/vulkan/vn_device.c b/src/virtio/vulkan/vn_device.
        /* see vn_physical_device_get_native_extensions */
        block_exts[block_count++] = VK_EXT_DEVICE_MEMORY_REPORT_EXTENSION_NAME;
 diff --color -ruN a/src/virtio/vulkan/vn_device_memory.c b/src/virtio/vulkan/vn_device_memory.c
---- a/src/virtio/vulkan/vn_device_memory.c
-+++ b/src/virtio/vulkan/vn_device_memory.c
+--- a/src/virtio/vulkan/vn_device_memory.c	2026-12-02 16:31:35
++++ b/src/virtio/vulkan/vn_device_memory.c	2026-12-02 16:35:51
 @@ -169,7 +169,74 @@
     return VK_SUCCESS;
  }
@@ -200,8 +202,8 @@ diff --color -ruN a/src/virtio/vulkan/vn_device_memory.c b/src/virtio/vulkan/vn_
  VkResult
  vn_get_memory_dma_buf_properties(struct vn_device *dev,
 diff --color -ruN a/src/virtio/vulkan/vn_image.c b/src/virtio/vulkan/vn_image.c
---- a/src/virtio/vulkan/vn_image.c
-+++ b/src/virtio/vulkan/vn_image.c
+--- a/src/virtio/vulkan/vn_image.c	2026-11-19 00:56:09
++++ b/src/virtio/vulkan/vn_image.c	2026-12-02 16:36:37
 @@ -602,7 +602,9 @@
     } else {
        struct vn_image_create_info local_info;
@@ -214,8 +216,8 @@ diff --color -ruN a/src/virtio/vulkan/vn_image.c b/src/virtio/vulkan/vn_image.c
              pCreateInfo, renderer_handle_type, &local_info);
        }
 diff --color -ruN a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/vn_physical_device.c
---- a/src/virtio/vulkan/vn_physical_device.c
-+++ b/src/virtio/vulkan/vn_physical_device.c
+--- a/src/virtio/vulkan/vn_physical_device.c	2026-12-02 16:31:35
++++ b/src/virtio/vulkan/vn_physical_device.c	2026-12-02 21:13:03
 @@ -924,6 +924,11 @@
     os_get_page_size(&os_page_size);
     props->minPlacedMemoryMapAlignment = os_page_size;
@@ -228,30 +230,49 @@ diff --color -ruN a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/v
     /* VK_EXT_physical_device_drm */
     if (supported_exts->EXT_physical_device_drm)
        VN_SET_VK_PROPS(props, &renderer_info->drm.props);
-@@ -1124,6 +1129,11 @@
+@@ -1124,6 +1129,13 @@
           VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
  #endif
     }
 +
 +#ifdef VN_XNUDRM
-+   physical_dev->external_memory.host_pointer_handle_type =
-+      VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
++   if (physical_dev->renderer_extensions.EXT_external_memory_host) {
++      physical_dev->external_memory.host_pointer_handle_type =
++         VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
++   }
 +#endif
  }
  
  static void
-@@ -1248,6 +1258,10 @@
+@@ -1248,6 +1260,10 @@
     exts->EXT_map_memory_placed = true;
     exts->EXT_physical_device_drm = true;
  #endif
 +#ifdef VN_XNUDRM
-+   /* the pages reach the renderer as a resource (libxnudrm) */
-+   exts->EXT_external_memory_host = true;
++   /* the pages reach the renderer as a resource (libxnudrm), where it imports such resources */
++   exts->EXT_external_memory_host = renderer_exts->EXT_external_memory_host;
 +#endif
     /* use common implementation */
     exts->EXT_tooling_info = true;
     exts->EXT_device_memory_report = true;
-@@ -2698,6 +2712,8 @@
+@@ -1548,6 +1564,16 @@
+          if (strcmp(props->extensionName, exts[j].extensionName))
+             continue;
+ 
++#ifdef VN_XNUDRM
++         /* none of its commands is encoded: the renderer lists it where it
++          * imports a resource of the application's pages
++          */
++         if (!strcmp(props->extensionName, "VK_EXT_external_memory_host")) {
++            physical_dev->renderer_extensions.extensions[i] = true;
++            physical_dev->extension_spec_versions[i] = exts[j].specVersion;
++            break;
++         }
++#endif
+          /* check encoder support */
+          const uint32_t enc_ext_spec_version =
+             vn_extension_get_spec_version(props->extensionName);
+@@ -2698,6 +2724,8 @@
        physical_dev->external_memory.renderer_handle_type;
     const VkExternalMemoryHandleTypeFlags supported_handle_types =
        physical_dev->external_memory.supported_handle_types;
@@ -260,7 +281,7 @@ diff --color -ruN a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/v
  
     /* sanitize VkExternalMemoryProperties */
     VkExternalImageFormatProperties *external_props =
-@@ -2705,6 +2721,16 @@
+@@ -2705,6 +2733,16 @@
     if (external_props) {
        VkExternalMemoryProperties *mem_props =
           &external_props->externalMemoryProperties;
@@ -277,7 +298,7 @@ diff --color -ruN a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/v
        /* export support is via virtgpu but import relies on the renderer */
        if (!physical_dev->instance->renderer->info.has_dma_buf_import) {
           mem_props->externalMemoryFeatures &=
-@@ -2815,7 +2841,13 @@
+@@ -2815,7 +2853,13 @@
     if (external_info && !external_info->handleType)
        external_info = NULL;
  
@@ -292,7 +313,7 @@ diff --color -ruN a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/v
        if (!(external_info->handleType & supported_handle_types)) {
           return vn_error(physical_dev->instance,
                           VK_ERROR_FORMAT_NOT_SUPPORTED);
-@@ -2831,7 +2863,7 @@
+@@ -2831,7 +2875,7 @@
     }
  
     struct vn_physical_device_image_format_info local_info;
@@ -301,7 +322,7 @@ diff --color -ruN a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/v
        assert(
           external_info->handleType !=
           VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID);
-@@ -2942,6 +2974,19 @@
+@@ -2942,6 +2986,19 @@
  
     VkExternalMemoryProperties *props =
        &pExternalBufferProperties->externalMemoryProperties;
@@ -322,8 +343,8 @@ diff --color -ruN a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/v
        props->compatibleHandleTypes = pExternalBufferInfo->handleType;
        props->exportFromImportedHandleTypes = 0;
 diff --color -ruN a/src/virtio/vulkan/vn_physical_device.h b/src/virtio/vulkan/vn_physical_device.h
---- a/src/virtio/vulkan/vn_physical_device.h
-+++ b/src/virtio/vulkan/vn_physical_device.h
+--- a/src/virtio/vulkan/vn_physical_device.h	2026-11-19 00:56:09
++++ b/src/virtio/vulkan/vn_physical_device.h	2026-12-02 16:36:37
 @@ -118,6 +118,10 @@
     struct {
        VkExternalMemoryHandleTypeFlagBits renderer_handle_type;
@@ -336,8 +357,8 @@ diff --color -ruN a/src/virtio/vulkan/vn_physical_device.h b/src/virtio/vulkan/v
  
     VkExternalFenceHandleTypeFlags external_fence_handles;
 diff --color -ruN a/src/virtio/vulkan/vn_renderer.h b/src/virtio/vulkan/vn_renderer.h
---- a/src/virtio/vulkan/vn_renderer.h
-+++ b/src/virtio/vulkan/vn_renderer.h
+--- a/src/virtio/vulkan/vn_renderer.h	2026-12-02 16:31:35
++++ b/src/virtio/vulkan/vn_renderer.h	2026-12-02 16:35:22
 @@ -151,6 +151,14 @@
                                     VkMemoryPropertyFlags flags,
                                     struct vn_renderer_bo **out_bo);
@@ -382,8 +403,8 @@ diff --color -ruN a/src/virtio/vulkan/vn_renderer.h b/src/virtio/vulkan/vn_rende
  static inline struct vn_renderer_bo *
  vn_renderer_bo_ref(struct vn_renderer *renderer, struct vn_renderer_bo *bo)
 diff --color -ruN a/src/virtio/vulkan/vn_renderer_virtgpu.c b/src/virtio/vulkan/vn_renderer_virtgpu.c
---- a/src/virtio/vulkan/vn_renderer_virtgpu.c
-+++ b/src/virtio/vulkan/vn_renderer_virtgpu.c
+--- a/src/virtio/vulkan/vn_renderer_virtgpu.c	2026-12-02 16:31:35
++++ b/src/virtio/vulkan/vn_renderer_virtgpu.c	2026-12-02 16:35:22
 @@ -651,7 +651,45 @@
     return VK_ERROR_INVALID_EXTERNAL_HANDLE;
  }

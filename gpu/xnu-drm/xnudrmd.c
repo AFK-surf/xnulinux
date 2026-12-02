@@ -32,6 +32,7 @@ struct xnu_hostcall_range { uint64_t va, len; };
 #define XNU_HOSTCALL_UNPIN _IOW('X', 3, struct xnu_hostcall_range)
 struct xnu_hostcall_foreign { uint64_t ranges, count; };
 #define XNU_HOSTCALL_FOREIGN _IOW('X', 4, struct xnu_hostcall_foreign)
+#define XNU_HOSTCALL_FOREIGN_HELD _IOW('X', 5, struct xnu_hostcall_foreign)
 
 #define MAX_CLIENTS 256
 #define MAX_MAPS 65536
@@ -142,6 +143,13 @@ int xnudrmd_foreign(const struct xnudrm_range *rg, uint32_t nr)
 	struct xnu_hostcall_foreign a = { (uintptr_t)rg, nr };
 	int fd = ioctl(hc, XNU_HOSTCALL_FOREIGN, &a);
 	return fd < 0 ? -errno : fd;
+}
+
+int xnudrmd_foreign_held(const struct xnudrm_range *rg, uint32_t nr)
+{
+	struct xnu_hostcall_foreign a = { (uintptr_t)rg, nr };
+	int r = ioctl(hc, XNU_HOSTCALL_FOREIGN_HELD, &a);
+	return r < 0 ? -errno : r;
 }
 
 int xnudrmd_pin(void *va, size_t len)

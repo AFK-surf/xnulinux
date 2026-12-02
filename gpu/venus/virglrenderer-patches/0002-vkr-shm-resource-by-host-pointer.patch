@@ -2,15 +2,39 @@ From: xnulinux <xnulinux@local>
 Subject: [PATCH] vkr: a shm resource is imported by the pointer of its mapping
 
 vkAllocateMemory with VkImportMemoryResourceInfoMESA naming a shm resource imports the resource's mapping with
-VK_EXT_external_memory_host, which the device enables where the driver has it. xnudrmd makes such a resource of pages
-of the hosted system (gpu/xnu-drm), so the GPU uses those pages.
+VK_EXT_external_memory_host, which the device enables where the driver has it, into a memory type the driver names for
+that pointer. xnudrmd makes such a resource of pages of the hosted system (gpu/xnu-drm), so the GPU uses those pages.
+The extension is listed to the guest driver although the protocol has none of its commands: it says that such imports
+work. The context closes the descriptor of a shm resource it has mapped.
 
 ---
-diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
-index 9144180..f4e32d4 100644
+diff --color -ruN a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -269,6 +269,7 @@
+       return false;
+    }
+ 
++   close(fd); /* the mapping keeps the pages */
+    return true;
+ }
+ 
+diff --color -ruN a/src/venus/vkr_device.c b/src/venus/vkr_device.c
 --- a/src/venus/vkr_device.c
 +++ b/src/venus/vkr_device.c
-@@ -133,6 +133,7 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+@@ -75,6 +75,11 @@
+ 
+    vn_util_init_device_proc_table(dev->base.handle.device, vk->GetDeviceProcAddr,
+                                   api_version, &ext_table, &dev->proc_table);
++   if (dev->physical_device->EXT_external_memory_host) {
++      dev->get_memory_host_pointer_properties =
++         (PFN_vkGetMemoryHostPointerPropertiesEXT)vk->GetDeviceProcAddr(
++            dev->base.handle.device, "vkGetMemoryHostPointerPropertiesEXT");
++   }
+ }
+ 
+ static void
+@@ -133,6 +138,7 @@
     ext_count += physical_dev->KHR_external_memory_fd;
     ext_count += physical_dev->EXT_external_memory_dma_buf;
     ext_count += physical_dev->KHR_external_fence_fd;
@@ -18,7 +42,7 @@ index 9144180..f4e32d4 100644
     if (ext_count > args->pCreateInfo->enabledExtensionCount) {
        exts = malloc(sizeof(*exts) * ext_count);
        if (!exts) {
-@@ -149,6 +150,8 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+@@ -149,6 +155,8 @@
           exts[ext_count++] = "VK_EXT_external_memory_dma_buf";
        if (physical_dev->KHR_external_fence_fd)
           exts[ext_count++] = "VK_KHR_external_fence_fd";
@@ -27,11 +51,22 @@ index 9144180..f4e32d4 100644
  
        ((VkDeviceCreateInfo *)args->pCreateInfo)->ppEnabledExtensionNames = exts;
        ((VkDeviceCreateInfo *)args->pCreateInfo)->enabledExtensionCount = ext_count;
-diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
-index bd92ff4..29b8d23 100644
+diff --color -ruN a/src/venus/vkr_device.h b/src/venus/vkr_device.h
+--- a/src/venus/vkr_device.h
++++ b/src/venus/vkr_device.h
+@@ -18,6 +18,8 @@
+    struct vkr_physical_device *physical_device;
+ 
+    struct vn_device_proc_table proc_table;
++   /* with VK_EXT_external_memory_host, whose commands are not in the protocol's table */
++   PFN_vkGetMemoryHostPointerPropertiesEXT get_memory_host_pointer_properties;
+ 
+    struct list_head queues;
+ 
+diff --color -ruN a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
 --- a/src/venus/vkr_device_memory.c
 +++ b/src/venus/vkr_device_memory.c
-@@ -245,17 +245,35 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+@@ -245,17 +245,43 @@
  
     /* translate VkImportMemoryResourceInfoMESA into VkImportMemoryFdInfoKHR in place */
     VkImportMemoryFdInfoKHR local_import_info = { .fd = -1 };
@@ -48,8 +83,16 @@ index bd92ff4..29b8d23 100644
 +      struct vkr_resource *res = vkr_context_get_resource(ctx, res_info->resourceId);
 +      if (res && res->fd_type == VIRGL_RESOURCE_FD_SHM) {
 +         /* a shm resource is imported by the pointer of its mapping: the GPU uses its pages */
-+         if (!physical_dev->EXT_external_memory_host ||
-+             alloc_info->allocationSize > res->size) {
++         VkMemoryHostPointerPropertiesEXT host_props = {
++            .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
++         };
++         if (!dev->get_memory_host_pointer_properties ||
++             alloc_info->allocationSize > res->size ||
++             dev->get_memory_host_pointer_properties(
++                dev->base.handle.device,
++                VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, res->u.data,
++                &host_props) != VK_SUCCESS ||
++             !(host_props.memoryTypeBits & (1u << mem_type_index))) {
 +            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
 +            return;
 +         }
@@ -72,11 +115,10 @@ index bd92ff4..29b8d23 100644
     }
  
     VkExportMemoryAllocateInfo *export_info =
-diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
-index ea72d7b..5641797 100644
+diff --color -ruN a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
 --- a/src/venus/vkr_physical_device.c
 +++ b/src/venus/vkr_physical_device.c
-@@ -275,6 +275,8 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
+@@ -275,11 +275,16 @@
           physical_dev->EXT_external_memory_dma_buf = true;
        else if (!strcmp(props->extensionName, "VK_KHR_external_fence_fd"))
           physical_dev->KHR_external_fence_fd = true;
@@ -85,11 +127,18 @@ index ea72d7b..5641797 100644
  
        const uint32_t spec_ver = vkr_extension_get_spec_version(props->extensionName);
        if (spec_ver) {
-diff --git a/src/venus/vkr_physical_device.h b/src/venus/vkr_physical_device.h
-index b0b6691..c01b07d 100644
+          if (props->specVersion > spec_ver)
+             props->specVersion = spec_ver;
++         exts[advertised_count++] = exts[i];
++      } else if (!strcmp(props->extensionName, "VK_EXT_external_memory_host")) {
++         /* no command of it is in the protocol: the driver learns that shm resources are imported */
+          exts[advertised_count++] = exts[i];
+       }
+    }
+diff --color -ruN a/src/venus/vkr_physical_device.h b/src/venus/vkr_physical_device.h
 --- a/src/venus/vkr_physical_device.h
 +++ b/src/venus/vkr_physical_device.h
-@@ -23,6 +23,7 @@ struct vkr_physical_device {
+@@ -23,6 +23,7 @@
  
     bool KHR_external_memory_fd;
     bool EXT_external_memory_dma_buf;

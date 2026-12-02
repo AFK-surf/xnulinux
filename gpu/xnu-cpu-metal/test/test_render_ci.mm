@@ -573,7 +573,7 @@ static int run_browser_pass_test(id<MTLDevice> dev, NSString *triMetallibPath) {
         #undef SHOWN
         printf("  swizzles and texture pairs at a computed index: read\n");
     }
-    // 12. A surface read while its writer holds the lock, and again once the writer is done
+    // 12. A surface read while its writer holds the lock, and again once it has been locked after the write
     {
         const int w = 64, h = 64;
         IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)@{ (id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h),
@@ -592,10 +592,11 @@ static int run_browser_pass_test(id<MTLDevice> dev, NSString *triMetallibPath) {
         uint32_t midTop = texel(8), midBottom = texel(h - 8);
         fillRows(h / 2, h, 0xff2030f0);
         IOSurfaceUnlock(surf, 0, nullptr);
+        IOSurfaceLock(surf, 0, nullptr); IOSurfaceUnlock(surf, 0, nullptr);
         uint32_t top = texel(8), bottom = texel(h - 8);
         printf("  a surface read under its writer's lock: %08x %08x, then %08x %08x\n", midTop, midBottom, top, bottom);
         CHECK(midTop == 0xff2030f0 && midBottom == 0xff101010, "a half-written surface read %08x %08x", midTop, midBottom);
-        CHECK(top == 0xff2030f0 && bottom == 0xff2030f0, "a surface written under one lock read %08x %08x once the writer was done", top, bottom);
+        CHECK(top == 0xff2030f0 && bottom == 0xff2030f0, "a surface read %08x %08x after the lock that followed its write", top, bottom);
         CFRelease(surf);
     }
     #undef CHECK

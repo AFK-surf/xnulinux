@@ -14,7 +14,8 @@
  *
  * The other way round, the service maps pages of the foreign kernel that a request names by physical address
  * (XNU_HOSTCALL_FOREIGN): it gets a file whose mmap() is those pages, in order, as pages a driver can pin (a GPU that
- * imports the mapping). Only addresses inside the foreign kernel's contiguous memory are taken.
+ * imports the mapping). Only pages of the carve-out are taken: they stay where they are, and stay until fki goes.
+ * XNU_HOSTCALL_FOREIGN_HELD says whether the host still holds any of such pages; the foreign kernel reuses them after.
  */
 #include "fki.h"
 #include "fki_internal.h"
@@ -51,6 +52,7 @@ struct xnu_hostcall_foreign {
 	__u64 count;
 };
 #define XNU_HOSTCALL_FOREIGN _IOW('X', 4, struct xnu_hostcall_foreign)	/* -> a file descriptor */
+#define XNU_HOSTCALL_FOREIGN_HELD _IOW('X', 5, struct xnu_hostcall_foreign)	/* -> 1 while the host holds any of the pages */
 
 struct hc_pin { struct list_head link; unsigned long va, n; struct page **pages; };
 struct hc_file { struct mutex lock; struct list_head pins; };
@@ -455,8 +457,36 @@ static long hc_foreign(struct xnu_hostcall_foreign __user *ua)
 	return fd;
 }
 
+static long hc_foreign_held(struct xnu_hostcall_foreign __user *ua)
+{
+	struct xnu_hostcall_foreign a;
+	struct xnu_hostcall_range r;
+	unsigned long i, k, n = 0;
+
+	if (copy_from_user(&a, ua, sizeof(a)))
+		return -EFAULT;
+	if (!a.count || a.count > HC_PIN_MAX)
+		return -EINVAL;
+	for (i = 0; i < a.count; i++) {
+		if (copy_from_user(&r, (struct xnu_hostcall_range __user *)a.ranges + i, sizeof(r)))
+			return -EFAULT;
+		if (((r.va | r.len) & (PAGE_SIZE - 1)) || !r.len || (r.len >> PAGE_SHIFT) > HC_PIN_MAX - n)
+			return -EINVAL;
+		n += r.len >> PAGE_SHIFT;
+		for (k = 0; k < r.len >> PAGE_SHIFT; k++) {
+			int held = fki_foreign_held(r.va + (k << PAGE_SHIFT));
+
+			if (held)
+				return held;
+		}
+	}
+	return 0;
+}
+
 static long hc_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 {
+	if (cmd == XNU_HOSTCALL_FOREIGN_HELD)
+		return hc_foreign_held((struct xnu_hostcall_foreign __user *)arg);
 	if (cmd == XNU_HOSTCALL_FOREIGN)
 		return hc_foreign((struct xnu_hostcall_foreign __user *)arg);
 	if (cmd == XNU_HOSTCALL_XLATE)

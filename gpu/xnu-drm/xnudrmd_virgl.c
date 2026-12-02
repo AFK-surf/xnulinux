@@ -230,6 +230,7 @@ static int do_map(uint32_t c, struct xnudrm_hdr *h, uint8_t *out, uint32_t *outl
 	int r;
 
 	if (!rs || rs->client != c || !len) return -EINVAL;
+	if (rs->blob_mem == VIRTGPU_BLOB_MEM_GUEST) return -EPERM;	/* the client's own pages */
 	if (!rs->va) {
 		void *va = NULL;
 		uint64_t maplen = 0;
@@ -323,6 +324,14 @@ void vg_serve(const struct xnudrm_hdr *h, const uint8_t *payload, struct xnudrm_
 		res[id] = (struct res){ .client = c, .blob_mem = VIRTGPU_BLOB_MEM_GUEST, .size = size };
 		rh->arg0 = rh->arg1 = id;
 		if (verbose) fprintf(stderr, "guest blob: client %u resource %u, %llu bytes in %u ranges\n", c, id, (unsigned long long)size, nr);
+		break;
+	}
+	case XNUDRM_GUEST_BLOB_HELD: {
+		int r;
+		if (!h->payload_len || h->payload_len % sizeof(struct xnudrm_range)) { st = -EINVAL; break; }
+		r = xnudrmd_foreign_held((const void *)payload, h->payload_len / sizeof(struct xnudrm_range));
+		if (r < 0) st = r;
+		else rh->arg0 = r;
 		break;
 	}
 	case XNUDRM_UNMAP:	/* the mapping stays until its resource goes (GEM_CLOSE) */
