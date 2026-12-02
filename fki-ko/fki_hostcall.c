@@ -11,9 +11,14 @@
  * (XNU_HOSTCALL_XLATE), so the foreign kernel can map the same pages. Pages nothing else holds in place (shared memory,
  * not a driver's buffer) it pins first (XNU_HOSTCALL_PIN), until XNU_HOSTCALL_UNPIN or its close; a device mapping
  * (VM_IO, VM_PFNMAP) has no pages to pin and is refused with -EOPNOTSUPP.
+ *
+ * The other way round, the service maps pages of the foreign kernel that a request names by physical address
+ * (XNU_HOSTCALL_FOREIGN): it gets a file whose mmap() is those pages, in order, as pages a driver can pin (a GPU that
+ * imports the mapping). Only addresses inside the foreign kernel's contiguous memory are taken.
  */
 #include "fki.h"
 #include "fki_internal.h"
+#include <linux/anon_inodes.h>
 #include <linux/fs.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
@@ -41,6 +46,11 @@ struct xnu_hostcall_range {
 #define XNU_HOSTCALL_PIN _IOW('X', 2, struct xnu_hostcall_range)
 #define XNU_HOSTCALL_UNPIN _IOW('X', 3, struct xnu_hostcall_range)
 #define HC_PIN_MAX ((1UL << 30) >> PAGE_SHIFT)
+struct xnu_hostcall_foreign {
+	__u64 ranges;			/* user pointer: { __u64 pa, len; } each, 4 KiB aligned, in the mapping's order */
+	__u64 count;
+};
+#define XNU_HOSTCALL_FOREIGN _IOW('X', 4, struct xnu_hostcall_foreign)	/* -> a file descriptor */
 
 struct hc_pin { struct list_head link; unsigned long va, n; struct page **pages; };
 struct hc_file { struct mutex lock; struct list_head pins; };
@@ -355,8 +365,100 @@ static long hc_pin(struct hc_file *hf, unsigned int cmd, struct xnu_hostcall_ran
 	return 0;
 }
 
+struct hc_foreign { unsigned long n; struct page *pages[]; };
+
+static int hc_foreign_mmap(struct file *f, struct vm_area_struct *vma)
+{
+	struct hc_foreign *m = f->private_data;
+	unsigned long n = vma_pages(vma), i;
+	int err;
+
+	if (!(vma->vm_flags & VM_SHARED) || vma->vm_pgoff > m->n || n > m->n - vma->vm_pgoff)
+		return -EINVAL;
+	vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND | VM_DONTDUMP);
+	for (i = 0; i < n; i++) {
+		err = vm_insert_page(vma, vma->vm_start + (i << PAGE_SHIFT), m->pages[vma->vm_pgoff + i]);
+		if (err)
+			return err;
+	}
+	return 0;
+}
+
+static void hc_foreign_free(struct hc_foreign *m)
+{
+	unsigned long i;
+
+	for (i = 0; i < m->n; i++)
+		put_page(m->pages[i]);
+	kvfree(m);
+}
+
+static int hc_foreign_release(struct inode *i, struct file *f)
+{
+	hc_foreign_free(f->private_data);
+	return 0;
+}
+
+static const struct file_operations hc_foreign_fops = {
+	.owner = THIS_MODULE,
+	.mmap = hc_foreign_mmap,
+	.release = hc_foreign_release,
+	.llseek = noop_llseek,
+};
+
+static long hc_foreign(struct xnu_hostcall_foreign __user *ua)
+{
+	struct xnu_hostcall_foreign a;
+	struct xnu_hostcall_range r;
+	struct hc_foreign *m;
+	unsigned long i, k, n = 0;
+	long fd;
+
+	if (copy_from_user(&a, ua, sizeof(a)))
+		return -EFAULT;
+	if (!a.count || a.count > HC_PIN_MAX)
+		return -EINVAL;
+	for (i = 0; i < a.count; i++) {
+		if (copy_from_user(&r, (struct xnu_hostcall_range __user *)a.ranges + i, sizeof(r)))
+			return -EFAULT;
+		if (((r.va | r.len) & (PAGE_SIZE - 1)) || !r.len || (r.len >> PAGE_SHIFT) > HC_PIN_MAX - n)
+			return -EINVAL;
+		n += r.len >> PAGE_SHIFT;
+	}
+	m = kvzalloc(struct_size(m, pages, n), GFP_KERNEL);
+	if (!m)
+		return -ENOMEM;
+	for (i = 0; i < a.count; i++) {
+		if (copy_from_user(&r, (struct xnu_hostcall_range __user *)a.ranges + i, sizeof(r))) {
+			hc_foreign_free(m);
+			return -EFAULT;
+		}
+		for (k = 0; k < r.len >> PAGE_SHIFT; k++) {
+			struct page *pg = m->n < n ? fki_foreign_page(r.va + (k << PAGE_SHIFT)) : NULL;
+
+			if (!pg) {		/* not the foreign kernel's memory (or the ranges changed under the call) */
+				pr_warn_ratelimited("fki: a host service asked for the page at %#llx, which is not the foreign kernel's\n",
+						    r.va + (k << PAGE_SHIFT));
+				hc_foreign_free(m);
+				return -EFAULT;
+			}
+			m->pages[m->n++] = pg;
+		}
+	}
+	if (m->n != n) {
+		hc_foreign_free(m);
+		return -EFAULT;
+	}
+	fd = anon_inode_getfd("xnu-foreign", &hc_foreign_fops, m, O_RDWR | O_CLOEXEC);
+	if (fd < 0)
+		hc_foreign_free(m);
+	return fd;
+}
+
 static long hc_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 {
+	if (cmd == XNU_HOSTCALL_FOREIGN)
+		return hc_foreign((struct xnu_hostcall_foreign __user *)arg);
 	if (cmd == XNU_HOSTCALL_XLATE)
 		return hc_xlate((struct xnu_hostcall_xlate __user *)arg);
 	if (cmd == XNU_HOSTCALL_PIN || cmd == XNU_HOSTCALL_UNPIN)

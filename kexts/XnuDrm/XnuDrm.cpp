@@ -14,6 +14,9 @@
 //   0 call(in_ptr, in_len, out_ptr, out_max) -> reply_len   a message for xnudrmd (xnudrm_proto.h), client id filled in
 //   1 map(gem_handle, size) -> (user address, map id)        XNUDRM_MAP, then the pages mapped into the task
 //   2 unmap(map id)
+//   3 setCaps(blob)
+//   4 guestBlob(user address, size) -> (GEM handle, resource id)   the task's pages, wired (XNUDRM_GUEST_BLOB)
+//   5 guestBlobClosed(GEM handle)                                  the pages are let go
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -56,6 +59,11 @@ class AGXDeviceUserClient : public IOUserClient {
 	IOReturn doMap(IOExternalMethodArguments *a);
 	IOReturn doUnmap(IOExternalMethodArguments *a);
 	IOReturn doSetCaps(IOExternalMethodArguments *a);
+	struct Blob { uint64_t handle; IOMemoryDescriptor *md; };
+	Blob *fBlobs = nullptr;
+	unsigned fNBlobs = 0;
+	IOReturn doGuestBlob(IOExternalMethodArguments *a);
+	IOReturn doGuestBlobClosed(IOExternalMethodArguments *a);
 public:
 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) override;
 	IOReturn clientClose() override;
@@ -224,6 +232,73 @@ IOReturn AGXDeviceUserClient::doUnmap(IOExternalMethodArguments *a)
 	return kIOReturnBadArgument;
 }
 
+IOReturn AGXDeviceUserClient::doGuestBlob(IOExternalMethodArguments *a)
+{
+	uint64_t va = a->scalarInput[0], size = a->scalarInput[1];
+	const uint64_t maxr = XNUDRM_MAX_MSG / sizeof(xnudrm_range);
+	if (!size || ((va | size) & 0xfff) || size > (1ull << 30)) return kIOReturnBadArgument;
+	unsigned slot;
+	for (slot = 0; slot < fNBlobs && fBlobs[slot].md; slot++) ;
+	if (slot == fNBlobs) {
+		unsigned nn = fNBlobs ? fNBlobs * 2 : 64;
+		Blob *b = (Blob *)IOMallocZeroData(nn * sizeof(Blob));
+		if (!b) return kIOReturnNoMemory;
+		if (fBlobs) { memcpy(b, fBlobs, fNBlobs * sizeof(Blob)); IOFreeData(fBlobs, fNBlobs * sizeof(Blob)); }
+		fBlobs = b; fNBlobs = nn;
+	}
+	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(va, size, kIODirectionInOut, fTask);
+	if (!md) return kIOReturnNoMemory;
+	if (md->prepare() != kIOReturnSuccess) { md->release(); return kIOReturnVMError; }
+	IOLockLock(gCallLock);
+	xnudrm_hdr *h = (xnudrm_hdr *)gIn;
+	xnudrm_range *rg = (xnudrm_range *)(gIn + sizeof(*h));
+	uint64_t nr = 0, off = 0;
+	IOReturn ret = kIOReturnSuccess;
+	while (off < size) {
+		IOByteCount len = 0;
+		addr64_t pa = md->getPhysicalSegment(off, &len, kIOMemoryMapperNone);
+		if (!pa || !len || ((pa | len) & 0xfff)) { ret = kIOReturnVMError; break; }
+		if (len > size - off) len = size - off;
+		if (nr && rg[nr - 1].pa + rg[nr - 1].len == pa) rg[nr - 1].len += len;
+		else if (nr == maxr) { ret = kIOReturnNoSpace; break; }
+		else rg[nr++] = (xnudrm_range){ pa, len };
+		off += len;
+	}
+	long n = -1;
+	xnudrm_hdr r = {};
+	if (ret == kIOReturnSuccess) {
+		*h = (xnudrm_hdr){ .magic = XNUDRM_MAGIC, .op = XNUDRM_GUEST_BLOB, .client = fClient,
+		    .payload_len = (uint32_t)(nr * sizeof(xnudrm_range)) };
+		n = hostcall(sizeof(*h) + h->payload_len);
+		if (n >= 0) r = *(xnudrm_hdr *)gOut;
+		if (n < 0 || r.status) ret = kIOReturnNotResponding;
+	}
+	IOLockUnlock(gCallLock);
+	if (ret != kIOReturnSuccess) {
+		IOLog("XnuDrm: guest blob of %llu bytes failed (%#x, %ld, %d)\n", size, ret, n, n < 0 ? 0 : r.status);
+		md->complete();
+		md->release();
+		return ret;
+	}
+	fBlobs[slot] = (Blob){ r.arg0, md };
+	a->scalarOutput[0] = r.arg0;
+	a->scalarOutput[1] = r.arg1;
+	return kIOReturnSuccess;
+}
+
+IOReturn AGXDeviceUserClient::doGuestBlobClosed(IOExternalMethodArguments *a)
+{
+	for (unsigned i = 0; i < fNBlobs; i++) {
+		if (fBlobs[i].md && fBlobs[i].handle == a->scalarInput[0]) {
+			fBlobs[i].md->complete();
+			fBlobs[i].md->release();
+			fBlobs[i] = (Blob){};
+			return kIOReturnSuccess;
+		}
+	}
+	return kIOReturnSuccess;	// a handle that is no guest blob: every GEM_CLOSE comes here
+}
+
 // What the Metal device can do (a blob the Metal plugin makes and reads: gpu/xnu-cpu-metal, XcmCaps), kept on the service
 // the client was opened on as the property "XnuMetalCaps". The first process to open the GPU after a boot (WindowServer)
 // leaves it here once it has the device; a process that starts later takes it from the registry and does not wait for
@@ -254,6 +329,8 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethod
 	case 1: if (a->scalarInputCount != 2 || a->scalarOutputCount != 2) return kIOReturnBadArgument; return doMap(a);
 	case 2: if (a->scalarInputCount != 1) return kIOReturnBadArgument; return doUnmap(a);
 	case 3: return doSetCaps(a);
+	case 4: if (a->scalarInputCount != 2 || a->scalarOutputCount != 2) return kIOReturnBadArgument; return doGuestBlob(a);
+	case 5: if (a->scalarInputCount != 1) return kIOReturnBadArgument; return doGuestBlobClosed(a);
 	}
 	return kIOReturnUnsupported;
 }
@@ -268,6 +345,9 @@ IOReturn AGXDeviceUserClient::clientClose()
 		simple(XNUDRM_CLOSE, 0, 0, &r);	// xnudrmd drops the client's mappings, fences and DRM file
 		fClient = 0;
 	}
+	for (unsigned i = 0; i < fNBlobs; i++) {	// after the host let go of them
+		if (fBlobs[i].md) { fBlobs[i].md->complete(); fBlobs[i].md->release(); fBlobs[i] = (Blob){}; }
+	}
 	terminate();
 	return kIOReturnSuccess;
 }
@@ -275,6 +355,7 @@ IOReturn AGXDeviceUserClient::clientClose()
 void AGXDeviceUserClient::free()
 {
 	if (fSlots) IOFreeData(fSlots, fNSlots * sizeof(Slot));
+	if (fBlobs) IOFreeData(fBlobs, fNBlobs * sizeof(Blob));
 	IOUserClient::free();
 }
 

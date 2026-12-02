@@ -20,7 +20,7 @@ use metal2vulkan_runtime::{
     ArgumentEncoder, BlitCommandEncoder, BlitOption, Buffer, ClearColor, CommandBuffer,
     CommandBufferStatus, CommandQueue, ComputeCommandEncoder, ComputePipelineState, Deallocator,
     DepthStencilState, Device, DeviceOptions, Event, EventRef, Fence, Function,
-    FunctionDescriptor, HeapDescriptor, HeapType, HostMemory, IoSurfacePlane, IoSurfaceYCbCr,
+    FunctionDescriptor, HeapDescriptor, HeapType, HostBacking, HostMemory, IoSurfacePlane, IoSurfaceYCbCr,
     Library, LoadAction, MultisampleDepthResolveFilter, MultisampleStencilResolveFilter, Origin,
     PipelineOptions, Region, RenderCommandEncoder, RenderPassDescriptor, RenderPipelineState,
     ResourceOptions, ResourceRef, SamplerState, ScissorRect, ShaderCacheOptions, SharedEvent,
@@ -687,6 +687,33 @@ pub extern "C" fn xm2v_buffer_new_texture_with_iosurface_ycbcr(
             })?;
         Ok(boxed(tex))
     })
+}
+
+/// `newTextureWithDescriptor:iosurface:plane:` over the buffer that stands for the surface.
+#[no_mangle]
+pub extern "C" fn xm2v_buffer_new_texture_with_iosurface_plane(
+    buf: *mut Buffer,
+    desc: *const Xm2vTextureDesc,
+    offset: u64,
+    bytes_per_row: u64,
+    planar: bool,
+) -> *mut Texture {
+    guard(std::ptr::null_mut(), || {
+        let buf = get(buf)?;
+        let td = build_texture_descriptor(get(desc)?)?;
+        let tex = buf
+            .new_texture_with_iosurface_plane(&td, IoSurfacePlane::new(offset, bytes_per_row, planar))
+            .map_err(|e| {
+                format!("buffer.new_texture_with_iosurface_plane(fmt={:?} off={offset} bpr={bytes_per_row}): {e:?}", td.pixel_format)
+            })?;
+        Ok(boxed(tex))
+    })
+}
+
+/// Whether the GPU uses the no-copy buffer's own pages.
+#[no_mangle]
+pub extern "C" fn xm2v_buffer_imported(buf: *const Buffer) -> bool {
+    guard(false, || Ok(get(buf)?.host_backing() == Some(HostBacking::ImportedByPointer)))
 }
 
 #[no_mangle]

@@ -17,6 +17,7 @@
 #include <linux/sched.h>
 #include <linux/smp.h>
 #include <linux/uaccess.h>
+#include <linux/memremap.h>
 #include <linux/vmalloc.h>
 #include <asm/arch_timer.h>
 #include <asm/barrier.h>
@@ -379,6 +380,65 @@ static int fki_carve_check(unsigned long base, unsigned long len)
 	return 0;
 }
 
+/* The contiguous memory a foreign kernel has now. */
+static DEFINE_SPINLOCK(fki_dram_lock);
+static struct { unsigned long pa, size; } fki_dram[8];
+
+static void fki_dram_set(unsigned long pa, unsigned long size)
+{
+	int i;
+
+	spin_lock(&fki_dram_lock);
+	for (i = 0; i < ARRAY_SIZE(fki_dram); i++)
+		if (size ? !fki_dram[i].size : fki_dram[i].pa == pa) {
+			fki_dram[i].pa = pa;
+			fki_dram[i].size = size;
+			break;
+		}
+	spin_unlock(&fki_dram_lock);
+}
+
+struct page *fki_foreign_page(unsigned long pa)
+{
+	struct page *pg = NULL;
+	int i;
+
+	spin_lock(&fki_dram_lock);
+	for (i = 0; i < ARRAY_SIZE(fki_dram) && !pg; i++)
+		if (!(pa & ~PAGE_MASK) && pa >= fki_dram[i].pa && pa - fki_dram[i].pa < fki_dram[i].size &&
+		    pfn_valid(PHYS_PFN(pa))) {
+			pg = pfn_to_page(PHYS_PFN(pa));
+			get_page(pg);
+		}
+	spin_unlock(&fki_dram_lock);
+	return pg;
+}
+
+/* The carve-out with struct pages, kept until fki goes: a driver may still hold pages of an earlier run. */
+static struct dev_pagemap carve_pgmap;
+static void *carve_va;
+
+static void *fki_carve_map(void)
+{
+	void *va;
+
+	if (carve_va)
+		return carve_va;
+	if (fki_carve_check(carve_base, carve_mb << 20))
+		return NULL;
+	carve_pgmap.type = MEMORY_DEVICE_GENERIC;
+	carve_pgmap.range.start = carve_base;
+	carve_pgmap.range.end = carve_base + ALIGN_DOWN(carve_mb << 20, SZ_2M) - 1;
+	carve_pgmap.nr_range = 1;
+	va = memremap_pages(&carve_pgmap, numa_node_id());
+	if (IS_ERR(va)) {
+		pr_warn("fki: no pages for the carve-out at %#lx (%ld)\n", carve_base, PTR_ERR(va));
+		return NULL;
+	}
+	carve_va = va;
+	return va;
+}
+
 int fki_contig_alloc(unsigned long size, struct fki_region *r)
 {
 	unsigned long n = 1;
@@ -394,7 +454,7 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 		err = fki_carve_check(carve_base, clen);
 		if (err)
 			return err;
-		va = memremap(carve_base, clen, MEMREMAP_WB);
+		va = fki_carve_map();
 		if (va) {
 			carve_used = true;
 			r->va = va;
@@ -402,6 +462,7 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 			memset(r->va, 0, r->size);
 			r->pa = carve_base;
 			r->handle = (void *)4UL;	/* bit 2: the carve-out */
+			fki_dram_set(r->pa, r->size);
 			return 0;
 		}
 		pr_warn("fki: carve-out at %#lx not mappable\n", carve_base);
@@ -413,6 +474,7 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 		memset(r->va, 0, r->size);
 		r->pa = page_to_phys(resv_pg);
 		r->handle = (void *)((unsigned long)resv_pg | 2);	/* bit 1: the reservation, kept when freed */
+		fki_dram_set(r->pa, r->size);
 		return 0;
 	}
 	if (size >= (64UL << 20) && p_cma_area && *p_cma_area && p_cma_alloc && p_cma_release) {
@@ -424,6 +486,7 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 			r->pa = page_to_phys(pg);
 			r->size = cnt << PAGE_SHIFT;
 			r->handle = (void *)((unsigned long)pg | 1);
+			fki_dram_set(r->pa, r->size);
 			return 0;
 		}
 	}
@@ -439,14 +502,15 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 	r->pa = page_to_phys(pg);
 	r->size = n << PAGE_SHIFT;
 	r->handle = pg;
+	fki_dram_set(r->pa, r->size);
 	return 0;
 }
 EXPORT_SYMBOL(fki_contig_alloc);
 
 void fki_contig_free(struct fki_region *r)
 {
+	fki_dram_set(r->pa, 0);
 	if ((unsigned long)r->handle == 4) {
-		memunmap(r->va);
 		carve_used = false;
 		return;
 	}
@@ -669,5 +733,7 @@ void fki_arch_exit(void)
 {
 	if (resv_pg && !resv_used)
 		p_cma_release(*p_cma_area, resv_pg, resv_cnt);
+	if (carve_va)
+		memunmap_pages(&carve_pgmap);	/* waits for the last holder of a page */
 	fki_free_alt_stacks();
 }

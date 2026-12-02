@@ -2,6 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <CoreImage/CoreImage.h>
+#import <IOSurface/IOSurface.h>
 #import <objc/runtime.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -571,6 +572,31 @@ static int run_browser_pass_test(id<MTLDevice> dev, NSString *triMetallibPath) {
         CHECK(is(px, 64, 128, 0, 255), "a texture and sampler from an array at a computed index: the sum is (%u,%u,%u,%u)", SHOWN(px));
         #undef SHOWN
         printf("  swizzles and texture pairs at a computed index: read\n");
+    }
+    // 12. A surface read while its writer holds the lock, and again once the writer is done
+    {
+        const int w = 64, h = 64;
+        IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)@{ (id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h),
+            (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA') });
+        auto fillRows = [&](int y0, int y1, uint32_t c) {
+            uint8_t *p = (uint8_t *)IOSurfaceGetBaseAddress(surf); size_t bpr = IOSurfaceGetBytesPerRow(surf);
+            for (int y = y0; y < y1; y++) for (int x = 0; x < w; x++) memcpy(p + y * bpr + x * 4, &c, 4);
+        };
+        IOSurfaceLock(surf, 0, nullptr); fillRows(0, h, 0xff101010); IOSurfaceUnlock(surf, 0, nullptr);
+        MTLTextureDescriptor *sd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
+        id<MTLTexture> st = [dev newTextureWithDescriptor:sd iosurface:surf plane:0];
+        auto texel = [&](int y) { uint32_t v = 0;
+            [st getBytes:&v bytesPerRow:4 fromRegion:MTLRegionMake2D(w / 2, y, 1, 1) mipmapLevel:0]; return v; };
+        IOSurfaceLock(surf, 0, nullptr);
+        fillRows(0, h / 2, 0xff2030f0);
+        uint32_t midTop = texel(8), midBottom = texel(h - 8);
+        fillRows(h / 2, h, 0xff2030f0);
+        IOSurfaceUnlock(surf, 0, nullptr);
+        uint32_t top = texel(8), bottom = texel(h - 8);
+        printf("  a surface read under its writer's lock: %08x %08x, then %08x %08x\n", midTop, midBottom, top, bottom);
+        CHECK(midTop == 0xff2030f0 && midBottom == 0xff101010, "a half-written surface read %08x %08x", midTop, midBottom);
+        CHECK(top == 0xff2030f0 && bottom == 0xff2030f0, "a surface written under one lock read %08x %08x once the writer was done", top, bottom);
+        CFRelease(surf);
     }
     #undef CHECK
     printf("Browser passes verdict: %s\n", failed ? "FAIL" : "PASS");

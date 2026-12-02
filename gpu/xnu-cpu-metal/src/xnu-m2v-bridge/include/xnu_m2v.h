@@ -202,6 +202,10 @@ void xm2v_buffer_did_modify_range(const Xm2vBuffer *buf, uint64_t location, uint
 Xm2vTexture *xm2v_buffer_new_texture(Xm2vBuffer *buf, const Xm2vTextureDesc *desc, uint64_t offset, uint64_t bytes_per_row);
 Xm2vTexture *xm2v_buffer_new_linear_texture(Xm2vBuffer *buf, const Xm2vTextureDesc *desc, uint64_t offset, uint64_t bytes_per_row, uint64_t bytes_per_image);
 bool xm2v_pixel_format_is_ycbcr(uint64_t pixel_format);
+/* newTextureWithDescriptor:iosurface:plane: over the buffer that stands for the surface */
+Xm2vTexture *xm2v_buffer_new_texture_with_iosurface_plane(Xm2vBuffer *buf, const Xm2vTextureDesc *desc, uint64_t offset, uint64_t bytes_per_row, bool planar);
+/* whether the GPU uses the no-copy buffer's own pages */
+bool xm2v_buffer_imported(const Xm2vBuffer *buf);
 Xm2vTexture *xm2v_buffer_new_texture_with_iosurface_ycbcr(
     Xm2vBuffer *buf,
     const Xm2vTextureDesc *desc,

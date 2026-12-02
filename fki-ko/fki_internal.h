@@ -12,6 +12,9 @@ void fki_arch_exit(void);
 void fki_arch_linux_runs(void (*fn)(void *), void *arg);
 void fki_fpsimd_forget(void);
 
+/* The page of the foreign kernel's contiguous memory at pa, with a reference; NULL for any other address. */
+struct page *fki_foreign_page(unsigned long pa);
+
 int fki_cpu_map(int cpu);
 int fki_hostcall_init(void);
 void fki_hostcall_exit(void);

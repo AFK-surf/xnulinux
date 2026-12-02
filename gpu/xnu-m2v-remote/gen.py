@@ -28,7 +28,7 @@ xm2v_argument_encoder_set_render_pipeline'''.split())
 # creations answered (ok or not): rare, and their callers act on a failure
 SYNC_NEW = set('''xm2v_library_new_function xm2v_library_new_extern_function xm2v_compute_pipeline_new xm2v_function_new_argument_encoder
 xm2v_argument_encoder_new_nested xm2v_shared_event_new_with_handle xm2v_shared_event_new_handle'''.split())
-SYNC_BOOL = set('''xm2v_device_supports_family xm2v_device_supports_texture_sample_count'''.split())
+SYNC_BOOL = set('''xm2v_device_supports_family xm2v_device_supports_texture_sample_count xm2v_buffer_imported'''.split())
 # buffers the GPU may write: (function, parameter)
 WRITES = {('xm2v_blit_encoder_copy_buffer_to_buffer', 'dst'), ('xm2v_blit_encoder_copy_texture_to_buffer', 'dst'),
           ('xm2v_blit_encoder_fill_buffer', 'buf'), ('xm2v_blit_encoder_synchronize_buffer', 'buf'),
@@ -95,7 +95,7 @@ for ret, name, params in protos:
         desc = [n for k, base, n in kinds if k == 'b' and base == 'Xm2vTextureDesc']
         if desc: c.append(f'    nh->fmt = {desc[0]}->pixel_format;')
         elif any(n == 'pixel_format' for k, base, n in kinds): c.append(f'    nh->fmt = pixel_format ? pixel_format : ((struct xh *){first[2]})->fmt;')
-    if isnew and name.endswith('_new_texture') or name.endswith('_new_linear_texture') or name.endswith('_ycbcr') or name in ('xm2v_texture_new_view', 'xm2v_texture_new_view_with_swizzle'):
+    if isnew and name.endswith('_new_texture') or name.endswith('_new_linear_texture') or name.endswith('_ycbcr') or name.endswith('_iosurface_plane') or name in ('xm2v_texture_new_view', 'xm2v_texture_new_view_with_swizzle'):
         if first and first[1] == 'Xm2vBuffer': c.append(f'    nh->buf = (struct xh *){first[2]}; xr_retain(nh->buf);')
         if first and first[1] == 'Xm2vTexture': c.append(f'    nh->buf = ((struct xh *){first[2]})->buf; if (nh->buf) xr_retain(nh->buf);')
     if release or end: c.append(f'    xr_free((struct xh *){first[2]});')

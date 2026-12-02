@@ -43,6 +43,8 @@ static struct xnode { int fd; io_connect_t conn; } nodes[64];	/* open render nod
 static unsigned nnodes;
 static struct xmap { void *va; size_t len; uint64_t id; io_connect_t conn; } *maps;
 static unsigned nmaps;
+static struct xblob { uint32_t handle; io_connect_t conn; } *blobs;	/* guest blobs: their pages are wired until GEM_CLOSE */
+static unsigned nblobs;
 static struct xfence { dev_t dev; ino_t ino; int wfd; uint64_t id; io_connect_t conn; unsigned refs; } *fences;	/* refs: descriptors of the read end */
 static unsigned nfences;
 struct xsfence { uint64_t id; io_connect_t conn; unsigned refs; };
@@ -422,8 +424,41 @@ int drmIoctl(int fd, unsigned long request, void *arg)
 	pthread_mutex_lock(&lk);
 	conn = node_conn(fd);
 	int r = conn ? do_ioctl(request, arg) : -EBADF;
+	if (!r && (request & 0xff) == 0x09) {	/* DRM_IOCTL_GEM_CLOSE: a guest blob's pages are let go */
+		uint64_t handle = ((struct drm_gem_close *)arg)->handle;
+		for (unsigned i = 0; i < nblobs; i++) {
+			if (blobs[i].conn == conn && blobs[i].handle == handle) {
+				blobs[i] = blobs[--nblobs];
+				IOConnectCallScalarMethod(conn, 5, &handle, 1, NULL, NULL);
+				break;
+			}
+		}
+	}
 	pthread_mutex_unlock(&lk);
 	if (r) { errno = -r; return -1; }
+	return 0;
+}
+
+int xnudrm_guest_blob(int fd, void *ptr, uint64_t size, uint32_t *bo_handle, uint32_t *res_id)
+{
+	pthread_mutex_lock(&lk);
+	io_connect_t c = node_conn(fd);
+	uint64_t in[2] = { (uint64_t)(uintptr_t)ptr, size }, out[2] = { 0, 0 };
+	uint32_t nout = 2;
+	kern_return_t kr = c ? IOConnectCallScalarMethod(c, 4, in, 2, out, &nout) : KERN_INVALID_ARGUMENT;
+	if (kr == KERN_SUCCESS) {
+		struct xblob *nb = realloc(blobs, (nblobs + 1) * sizeof(*blobs));
+		if (nb) { blobs = nb; blobs[nblobs++] = (struct xblob){ (uint32_t)out[0], c }; }
+		else { IOConnectCallScalarMethod(c, 5, &out[0], 1, NULL, NULL); kr = KERN_RESOURCE_SHORTAGE; }
+	}
+	pthread_mutex_unlock(&lk);
+	if (kr != KERN_SUCCESS) {
+		if (debug()) fprintf(stderr, "xnudrm: guest blob of %llu bytes at %p: %#x\n", (unsigned long long)size, ptr, kr);
+		errno = EINVAL;
+		return -1;
+	}
+	*bo_handle = (uint32_t)out[0];
+	*res_id = (uint32_t)out[1];
 	return 0;
 }
 
