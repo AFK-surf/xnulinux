@@ -35,6 +35,16 @@ stub nproc <<'EOF'
 echo 4
 EOF
 stub lscpu < /dev/null
+stub dmidecode <<'EOF'
+printf 'Memory Device\n\tSize: No Module Installed\n\tType: Unknown\n\tManufacturer: Not Specified\n'
+printf 'Memory Device\n\tSize: 128 GB\n\tType: LPDDR5\n\tType Detail: Synchronous\n\tManufacturer: SK Hynix\n\tPart Number: To Be Filled by OEM\n'
+EOF
+stub findmnt <<'EOF'
+echo /dev/stand-in1
+EOF
+stub lsblk <<'EOF'
+[ "${*: -1}" = /dev/stand-in1 ] && echo 0
+EOF
 stub sync < /dev/null
 stub systemctl < /dev/null
 stub systemd-run < /dev/null
@@ -113,6 +123,10 @@ log() { ls "$R"/var/log/xnulinux/run-*.log 2>/dev/null | head -1; }
 
 # ---- a start, and a stop
 host; boot; s=$?
+check "a start names the hosted system's serial number after the disk's boot UUID: XN and ten hex digits" \
+  called '^insmod xnu-ko/xnu.ko .* serial=XN278EC6A360( |$)'
+check "... the memory's type and maker, of the first memory device that has them" called '^insmod xnu-ko/xnu.ko .* dram_type="LPDDR5" dram_vendor="SK Hynix"'
+check '... and a disk on a device that does not rotate as solid state' called '^insmod xnu-ko/xnu.ko .* disk_medium="Solid State"'
 check 'a start returns 0 once the hosted system runs, and says where its console is' [ $s = 0 -a "$(grep -c '^booting: ' "$T/out")" = 1 ]
 check '... the console level lets an alert (an XNU panic) through to the VM console: 2' is "$T/conlevel" 2
 check "... Linux's device interrupts are off XNU's CPU (CPUS=1 of 4: mask e)" is "$R/proc/irq/default_smp_affinity" e
