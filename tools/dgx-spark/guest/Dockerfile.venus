@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# QEMU 10.2 and virglrenderer 1.2 with Venus, for run-vm.sh VENUS=1 (Ubuntu 24.04's are too old for it)
+FROM ubuntu:26.04
+RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends qemu-system-arm qemu-system-modules-opengl qemu-efi-aarch64 qemu-utils ipxe-qemu libegl1 libgles2 libgbm1 libvulkan1 vulkan-tools virgl-server libxext6 libx11-6 libgl1 libopengl0 libglx0 >/dev/null && rm -rf /var/lib/apt/lists/*

@@ -51,6 +51,16 @@ NVIDIA's driver (580) on this machine, measured natively:
 GB10 gives the guest pointer authentication. `hcmd.sh` runs commands in the hosted system's console shell and returns
 their output over the `xnu0` link, for when the kernel log is flooded.
 
+`VENUS=1 bash run-vm.sh` gives the guest a virtual GPU (virtio-gpu with Venus) on the NVIDIA GPU. Once, on the host:
+
+    docker build -t xnuvm-qemu-venus - < Dockerfile.venus
+    docker run --rm -v ~/xnuvm:/vm xnuvm-qemu cp /usr/share/AAVMF/AAVMF_CODE.fd /vm/
+
+It needs the NVIDIA container toolkit's CDI file (`nvidia.com/gpu=all`). In the guest, before each `xnulinux-boot.sh`:
+`sudo modprobe virtio-gpu`, then write 0 to `/sys/class/vtconsole/vtcon*/bind` of the frame buffer console. Start it with
+`GPU=auto`. The same live YouTube video had about 42 screen updates a second with `GPU=remote` over vsock and 56 to 67
+with `VENUS=1` (driver 580.196.07, QEMU 10.2.1, virglrenderer 1.2.0).
+
 ## Open
 
 - Without the GPU bridge `iconservicesagent` crashes in lavapipe (a JIT-compiled fragment shader reads a missing
