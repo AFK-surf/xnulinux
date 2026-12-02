@@ -16,7 +16,8 @@
 #   DISK (/var/tmp/mac.img)  RAM_MB (7900)  BOOTARGS  INPUT_IN (/var/tmp/xnu-input)
 #   FB_DUMP (/var/tmp/xnu-fb.raw)  KEYSTORE (/var/tmp/xnu-keystore.bin)  TRUSTCACHE (xnu/trustcache-mac.bin; empty: none)
 #   IMAGE (xnu/kc.bin: the kernel collection under /lib/firmware)  GPU (auto|off|remote, with GPU_REMOTE=host:port: gpu/xnu-m2v-remote)  CPUS (1: the hosted system's CPUs, 32 at most)  XNU_ARGS (more xnu.ko parameters)
-#   SERIAL  SOC_NAME  GPU_MODEL  DRAM_TYPE  DRAM_VENDOR  DISK_MEDIUM (System Information's; unset: taken from the host)
+#   SERIAL  ECID  SOC_NAME  GPU_MODEL  DRAM_TYPE  DRAM_VENDOR  DISK_MEDIUM (System Information's and the device identifier's;
+#     unset or empty: made from the disk's boot UUID (SERIAL, ECID) or taken from the host)
 set -euo pipefail
 WAIT=0; DISK_ARG=	# the options of a start, wherever they stand ("stop" is said alone, as before)
 ARGS=("$@")
@@ -206,8 +207,10 @@ fi
 XCPU0=$( (tr -d '\n' 2>/dev/null < /sys/module/fki/parameters/cpu_list || true) | cut -d, -f1); XCPU0=${XCPU0:-0}
 SOC_NAME=${SOC_NAME:-$(lscpu -e=CPU,MODELNAME 2>/dev/null | awk -v c="$XCPU0" '$1 == c { $1 = ""; sub(/^ +/, ""); print }' || true)}
 [ "$SOC_NAME" = - ] && SOC_NAME=	# lscpu's "-": the CPU has no model name (a guest)
-# Serial number, from the disk's boot UUID
-SERIAL=${SERIAL:-XN$(printf %s "$BOOT_UUID" | sha256sum | cut -c1-10 | tr a-f A-F)}
+# Serial number and ECID, from the disk's boot UUID: each disk is a machine of its own (its UDID and hardware UUID come
+# from the ECID), the same at every start
+ID=$(printf %s "$BOOT_UUID" | sha256sum | tr a-f A-F)
+SERIAL=${SERIAL:-XN${ID:0:10}}; ECID=${ECID:-0x${ID:10:12}}
 # Memory type and maker, from the firmware's memory devices
 DMI=$(sudo dmidecode -t 17 2>/dev/null || true)
 dmi() { awk -F': ' -v k="$1" '$1 ~ "^[ \t]*" k "$" && $2 !~ /^(Unknown|Other|Not Specified|Not Provided|To Be Filled.*)?$/ { print $2; exit }' <<< "$DMI"; }
@@ -218,7 +221,7 @@ case $(lsblk -dno ROTA "$DISK_DEV" 2>/dev/null | tr -d ' ' || true) in
   0) DISK_MEDIUM=${DISK_MEDIUM:-Solid State};;
   1) DISK_MEDIUM=${DISK_MEDIUM:-Rotational};;
 esac
-NAMES=("serial=$SERIAL")
+NAMES=("serial=$SERIAL" "ecid=$ECID")
 [ -n "${SOC_NAME:-}" ] && NAMES+=("soc_name=\"$SOC_NAME\"")
 [ -n "${GPU_MODEL:-}" ] && NAMES+=("gpu_model=\"$GPU_MODEL\"")
 [ -n "${DRAM_TYPE:-}" ] && NAMES+=("dram_type=\"$DRAM_TYPE\"")

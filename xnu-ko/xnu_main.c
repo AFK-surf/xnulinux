@@ -295,6 +295,12 @@ module_param(serial, charp, 0444);
 module_param(dram_type, charp, 0444);
 module_param(dram_vendor, charp, 0444);
 module_param(disk_medium, charp, 0444);
+/*
+ * The hosted system's ECID (/chosen "unique-chip-id"): with /product "udid-version" 2, MobileGestalt's device identifier
+ * (UDID) is the chip id and this. 0: the platform's own, the same on every host.
+ */
+static unsigned long ecid;
+module_param(ecid, ulong, 0444);
 
 /* the compressor's limit is in VM pages: 6 GB either way */
 static const char *cmdline = "debug=0x8 -v -noprogress serial=0 startup_debug=1";
@@ -1402,7 +1408,7 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 	adt_prop_str(&a, "crypto-hash-method", "sha2-384");
 	adt_prop_u32(&a, "chip-id", 0xfe00);
 	adt_prop_u32(&a, "board-id", 0x20);
-	adt_prop_u64(&a, "unique-chip-id", 0x0000584e554c4e58ULL);
+	adt_prop_u64(&a, "unique-chip-id", ecid ? ecid : 0x0000584e554c4e58ULL);
 	adt_prop_u32(&a, "chip-epoch", 0);
 	adt_prop_u32(&a, "security-domain", 1);
 	adt_prop_u32(&a, "certificate-production-status", 0);

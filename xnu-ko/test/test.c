@@ -384,6 +384,7 @@ static struct {
 	const char *model, *soc, *gpu, *root_uuid, *boot_uuid, *preboot_uuid, *args;
 	int fb_w, fb_h, vm16k, md0;	/* md0: the root is a RAM disk or a host disk (rd=md0) */
 	const char *serial, *dram_type, *dram_vendor, *disk_medium;
+	unsigned long ecid;
 } want = { 1, 0, "VirtualMac2,1", 0, 0, 0, 0, 0, 0, 1280, 800, 1, 0 };
 
 static const struct xr_node *dt_root;
@@ -563,7 +564,7 @@ static int boot_data(uint64_t image_end)
 	u32(n, "/chosen", "nvram-current-bank", 0);
 	str(n, "/chosen", "crypto-hash-method", "sha2-384");
 	prop(n, "/chosen", "chip-id", 4);		/* IOPlatformExpertDevice::generatePlatformUUID: 4 and 8 bytes */
-	prop(n, "/chosen", "unique-chip-id", 8);
+	u64(n, "/chosen", "unique-chip-id", want.ecid ? want.ecid : 0x584e554c4e58);	/* ecid=0: the platform's own */
 	prop(n, "/chosen", "board-id", 4);
 	prop(n, "/chosen", "chip-epoch", 4);
 	prop(n, "/chosen", "security-domain", 4);
@@ -914,6 +915,7 @@ static int c_hardware(void)
 {
 	small(); serial = (char *)(want.serial = "XN0123456789"); dram_type = (char *)(want.dram_type = "LPDDR5");
 	dram_vendor = (char *)(want.dram_vendor = "SK Hynix"); disk_medium = (char *)(want.disk_medium = "Solid State");
+	ecid = want.ecid = 0x2f1e3d4c5b6aUL;
 	return insmod(0, handed);
 }
 static int c_hardware_empty(void) { small(); serial = ""; dram_type = ""; dram_vendor = ""; disk_medium = ""; return insmod(0, handed); }
@@ -1585,7 +1587,7 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "a host CPU whose MPIDR has another's slot: the CPUs below it", c_cpus_slot },
 	{ "model, soc_name and gpu_model: in the root, /product and /sgx", c_names },
 	{ "soc_name and gpu_model given empty: no property", c_names_empty },
-	{ "serial, dram_type, dram_vendor and disk_medium: in the root and /chosen", c_hardware },
+	{ "serial, ecid, dram_type, dram_vendor and disk_medium: in the root and /chosen", c_hardware },
 	{ "serial, dram_type, dram_vendor and disk_medium given empty: no property", c_hardware_empty },
 	{ "model=xnulinux: listed once in the root's compatible", c_model_own },
 	{ "a model of 78 characters: the last that fits the root's compatible", c_model_78 },
