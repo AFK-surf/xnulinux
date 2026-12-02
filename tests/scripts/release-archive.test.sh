@@ -89,6 +89,8 @@ with tempfile.TemporaryDirectory() as tmp:
     bundle = {name: b'built' for name in policy['METAL_FILES']}
     archive(metal, bundle)
     check(metal)
+    archive(metal, {**bundle, 'Contents/_CodeSignature/CodeResources': b'<plist/>'})
+    check(metal)
     archive(metal, {**bundle, 'Contents/Resources/kc27.bin': b'vendor binary'})
     check(metal, "unexpected ['XnuCpuMetal.bundle/Contents/Resources/kc27.bin']")
 PY

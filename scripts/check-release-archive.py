@@ -28,6 +28,7 @@ METAL_FILES = {
     *(f'Contents/Resources/{path}{name}_icd.aarch64.json'
       for path in ('', 'vulkan/icd.d/') for name in ('lvp', 'virtio')),
 }
+METAL_OPTIONAL_FILES = {'Contents/_CodeSignature/CodeResources'}
 NFS = {'nfs': 'com.apple.filesystems.nfs', 'triggers': 'com.apple.kext.triggers'}
 FREE_KC_ENTRIES = {
     'com.apple.kernel',
@@ -127,13 +128,16 @@ def check_archive(path):
             return tar.extractfile(member)
 
         expected = check_kit(read) if root == 'apple-kc-kit' else METAL_FILES
+        optional = set() if root == 'apple-kc-kit' else METAL_OPTIONAL_FILES
         files = {f'{root}/{name}' for name in expected}
-        dirs = {str(parent) for name in files for parent in PurePosixPath(name).parents} - {'.'}
+        allowed_files = files | {f'{root}/{name}' for name in optional}
+        dirs = {str(parent) for name in allowed_files for parent in PurePosixPath(name).parents} - {'.'}
         actual_files = {name for name, member in members.items() if member.isfile()}
         actual_dirs = members.keys() - actual_files
-        if actual_files != files or actual_dirs - dirs:
-            raise ValueError(f'archive contents: unexpected {sorted((actual_files - files) | (actual_dirs - dirs))}, '
-                             f'missing {sorted(files - actual_files)}')
+        if actual_files - allowed_files or files - actual_files or actual_dirs - dirs:
+            raise ValueError(
+                f'archive contents: unexpected {sorted((actual_files - allowed_files) | (actual_dirs - dirs))}, '
+                f'missing {sorted(files - actual_files)}')
 
 
 if __name__ == '__main__':
