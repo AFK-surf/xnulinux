@@ -91,7 +91,8 @@ jobs:
             done
           done
           lipo -info dist/XnuCpuMetal.bundle/Contents/Frameworks/libvulkan_virtio.dylib
-          COPYFILE_DISABLE=1 tar -C dist -czf "$RUNNER_TEMP/XnuCpuMetal.bundle.tar.gz" XnuCpuMetal.bundle
+          COPYFILE_DISABLE=1 tar -C dist -cf "$RUNNER_TEMP/XnuCpuMetal.bundle.tar" XnuCpuMetal.bundle
+          gzip -n "$RUNNER_TEMP/XnuCpuMetal.bundle.tar"
           shasum -a 256 "$RUNNER_TEMP/XnuCpuMetal.bundle.tar.gz"
       - uses: actions/upload-artifact@v4
         with:

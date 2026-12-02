@@ -15,11 +15,9 @@ permissions:
 
 jobs:
   metal-bundle:
-    if: github.event_name == 'workflow_dispatch' || !github.event.deleted
     uses: ./.github/workflows/metal-plugin.yml
 
   apple-kc-kit:
-    if: github.event_name == 'workflow_dispatch' || !github.event.deleted
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 120
     steps:
@@ -33,6 +31,7 @@ jobs:
           dvm="$HOME/w/dvm"
           mkdir -p "$(dirname "$dvm")"
           git clone -q https://github.com/Droid-VM/macOS-DroidVM "$dvm"
+          git -C "$dvm" checkout -q 524d27bf57ae92375aa39e3a81e11727c08973ff
           ipsw=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["ipsw"]["url"])' \
             "$dvm/configs/macos-27.2-26B123.json")
           reference=$(mktemp -d)
@@ -53,9 +52,10 @@ jobs:
           install -Dm644 scripts/kclink/kextld.py "$kit/scripts/kclink/kextld.py"
           install -Dm644 scripts/kclink/macho.py "$kit/scripts/kclink/macho.py"
           install -Dm755 scripts/kc-amfi-platform.py "$kit/scripts/kc-amfi-platform.py"
-          tar -cf "$RUNNER_TEMP/apple-kc-kit.tar" -C "$RUNNER_TEMP" apple-kc-kit
+          tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner \
+            -cf "$RUNNER_TEMP/apple-kc-kit.tar" -C "$RUNNER_TEMP" apple-kc-kit
           python3 scripts/check-release-archive.py "$RUNNER_TEMP/apple-kc-kit.tar"
-          gzip "$RUNNER_TEMP/apple-kc-kit.tar"
+          gzip -n "$RUNNER_TEMP/apple-kc-kit.tar"
       - uses: actions/upload-artifact@v4
         with:
           name: apple-kc-kit
@@ -107,7 +107,22 @@ jobs:
           esac
           assets=(XnuCpuMetal.bundle.tar.gz apple-kc-kit.tar.gz SHA256SUMS)
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+            existing=$(mktemp -d)
+            trap 'rm -rf "$existing"' EXIT
+            missing=()
+            for f in "${assets[@]}"; do
+              if gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern "$f" --dir "$existing" >/dev/null 2>&1; then
+                if ! cmp -s "$f" "$existing/$f"; then
+                  echo "release $GITHUB_REF_NAME already has a different $f; cut a new tag instead of overwriting pinned assets" >&2
+                  exit 1
+                fi
+              else
+                missing+=("$f")
+              fi
+            done
+            if [ "${#missing[@]}" -gt 0 ]; then
+              gh release upload "$GITHUB_REF_NAME" "${missing[@]}" --repo "$GITHUB_REPOSITORY"
+            fi
           else
             gh release create "$GITHUB_REF_NAME" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
           fi
