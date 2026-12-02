@@ -34,6 +34,10 @@ check "package.sh: no kernelcache, no kit" eval '! package "$T/kit2" && [ ! -e "
 : > "$T/w/dvm/out/kc/kc27.bin"
 check "package.sh: an empty kernelcache, no kit" eval '! package "$T/kit2" && [ ! -e "$T/kit2" ]'
 
+digest=$(printf '%064d' 1)
+check "package.sh: a supplied digest replaces the removed kernelcache" eval 'KERNELCACHE_SHA256=$digest package "$T/kit2" && [ "$(sha_in "$T/kit2")" = "$digest" ]'
+check "package.sh: a malformed supplied digest is refused" eval '! KERNELCACHE_SHA256=wrong package "$T/kit4" && [ ! -e "$T/kit4" ]'
+
 # a kext described as scripts/free-kc/genspec.py describes the open-source ones (triggers, nfs): its object list and
 # objects by absolute path, outside macOS-DroidVM's tree; the kit has them under its own name, relative to the kit
 dvm; mkdir -p "$T/w/free-kc/obj/nfs" "$T/w/free-kc/obj/specs"

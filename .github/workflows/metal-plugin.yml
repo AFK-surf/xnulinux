@@ -2,7 +2,8 @@
 # Build gpu/xnu-cpu-metal (XnuCpuMetal.bundle, arm64 + arm64e, with lavapipe and the Venus driver of gpu/venus) on a macOS
 # runner; the arm64e LLVM is cached.
 name: metal-plugin
-on:
+"on":
+  workflow_call:
   workflow_dispatch:
   push:
     branches: [ci/metal-plugin]
@@ -11,6 +12,8 @@ on:
       - gpu/xnu-cpu-metal/**
       - gpu/venus/**
       - gpu/xnu-drm/**
+permissions:
+  contents: read
 jobs:
   bundle:
     runs-on: macos-latest
@@ -20,6 +23,8 @@ jobs:
         working-directory: gpu/xnu-cpu-metal
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Host
         run: |
           sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
@@ -72,17 +77,28 @@ jobs:
             for a in arm64 arm64e; do
               # otool and nm print nothing for a slice that is not there, which would pass both checks
               case " $(lipo -archs "$f") " in *" $a "*) ;; *) echo "$f: no $a slice"; exit 1;; esac
-              if otool -arch $a -L "$f" | tail -n +2 | grep -v -E '^\s*(/usr/lib/|/System/Library/|@rpath/)' | grep -v "$(basename "$f")"; then echo "$f ($a): a dependency outside the system"; exit 1; fi
-              if nm -arch $a -u "$f" | grep -E '^_spv'; then echo "$f ($a): undefined SPIRV-Tools symbols"; exit 1; fi
+              dependencies=$(otool -arch "$a" -L "$f")
+              # For a dylib, line 2 is its own install name.
+              first_dependency=2
+              [[ "$f" == *.dylib ]] && first_dependency=3
+              if tail -n +"$first_dependency" <<< "$dependencies" | grep -v -E '^[[:space:]]*(/usr/lib/|/System/Library/|@rpath/)'; then
+                echo "$f ($a): a dependency outside the system"; exit 1
+              fi
+              undefined=$(nm -arch "$a" -u "$f")
+              if grep -E '^[[:space:]]*_spv' <<< "$undefined"; then
+                echo "$f ($a): undefined SPIRV-Tools symbols"; exit 1
+              fi
             done
           done
           lipo -info dist/XnuCpuMetal.bundle/Contents/Frameworks/libvulkan_virtio.dylib
-          tar -C dist -czf "$RUNNER_TEMP/XnuCpuMetal.bundle.tar.gz" XnuCpuMetal.bundle
+          COPYFILE_DISABLE=1 tar -C dist -czf "$RUNNER_TEMP/XnuCpuMetal.bundle.tar.gz" XnuCpuMetal.bundle
           shasum -a 256 "$RUNNER_TEMP/XnuCpuMetal.bundle.tar.gz"
       - uses: actions/upload-artifact@v4
         with:
           name: XnuCpuMetal.bundle
           path: ${{ runner.temp }}/XnuCpuMetal.bundle.tar.gz
+          if-no-files-found: error
       - name: Render test on the runner (informative)
+        if: github.workflow == 'metal-plugin'
         continue-on-error: true
         run: scripts/test-render-ci.sh arm64

@@ -133,6 +133,16 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower 
 6. GPU (optional, on the Mac): `gpu/venus/build-darwin.sh` builds the hosted Vulkan driver, `gpu/xnu-cpu-metal/` the
    Metal plugin (see its README).
 
+## Release downloads
+
+Version tags publish `apple-kc-kit.tar.gz`, `XnuCpuMetal.bundle.tar.gz` and `SHA256SUMS` on
+[GitHub Releases](https://github.com/AFK-surf/xnulinux/releases). Verify the two archives with
+`sha256sum -c SHA256SUMS` (or `shasum -a 256 -c SHA256SUMS` on macOS). See
+[the hosted service guide](docs/hosted-service.md#22-the-kernel-kit) for setup and the kit layout.
+
+The `release` workflow also supports manual builds. Download the three files from its `release-assets`
+workflow artifact. To publish from a manual run, select an existing `v*` tag and enable `publish`.
+
 ## Repository layout and licenses
 
 The Linux side and the XNU side are kept apart by license and meet only at FKI. Every source file carries an

@@ -6,6 +6,12 @@
 set -e -o pipefail	# a failed kernel build stops here: never repackage the previous kernel
 POC=${POC:-$(cd "$(dirname "$0")/.." && pwd)}	# this repository: its patches, kexts and linker
 cd ~/w/dvm
+# A release kit uses a temporary kernelcache for slot placement and leaves the combined link to the user.
+KC=${KERNELCACHE_FOR_KIT:-out/kc/kc27.bin}
+if [ -n "${KERNELCACHE_FOR_KIT:-}" ] && [ ! -s "$KC" ]; then
+  echo "$KC: missing kernelcache for kit slot placement" >&2
+  exit 1
+fi
 export PATH=$PATH:/usr/lib/llvm-21/bin
 T=out/k27/xnu
 # back to the tree's own sources: every file the patches touched last time (.linux64-patched) or touch now, then the
@@ -37,8 +43,8 @@ mirror "$P"/corecrypto/kernel $T/osfmk/xnulinux_crypto
 t=$SECONDS; JOBS=12 bash k27/build-kernel27.sh 2>&1 | tail -15; echo "kernel: $((SECONDS - t)) s"
 sudo mkdir -p /lib/firmware/xnu	# where xnu.ko takes the kernel and the collection from: a new host has none
 cp k27/segaddrs.sh /tmp/segaddrs.before
-if [ -e out/kc/kc27.bin ]; then
-  python3 k27/kc27-layout.py out/kc/kc27.bin out/k27/kernel-k27.macho --write k27/segaddrs.sh | tail -2
+if [ -e "$KC" ]; then
+  python3 k27/kc27-layout.py "$KC" out/k27/kernel-k27.macho --write k27/segaddrs.sh | tail -2
 elif [ -e "$POC"/scripts/free-kc/kernel-slots.py ]; then
   # no kernelcache to lay the kernel's slots out by: the same slots from layout numbers (scripts/free-kc/layout.json).
   # Without this the kernel kept macOS-DroidVM's committed slots, too small for it: __TEXT_EXEC was linked over __KLD
@@ -72,7 +78,7 @@ for j in "$POC"/kexts/*/*.json; do
   python3 scripts/build-native-kext.py $n "$(dirname "$j")/$n.cpp" -I "$NETINC" --obj ${KEXT_OBJ:-k27-obj} || { echo "kext $n failed to build: left out"; continue; }
   NATIVE+=("$j")
 done
-if [ -e out/kc/kc27.bin ]; then
+if [ -e "$KC" ]; then
   # the NFS client, com.apple.kext.triggers and com.apple.filesystems.nfs, from Apple's open sources as kc-free.bin has
   # them (scripts/free-kc/lib.sh), not from the kernelcache: Apple's prelinked nfs sits at a fixed address inside the
   # kernel's __TEXT_EXEC slot once the hosted kernel outgrows Apple's, and a kext kept from the kernelcache cannot move
@@ -80,10 +86,12 @@ if [ -e out/kc/kc27.bin ]; then
   nfs_kexts
   NATIVE+=("$O/specs/triggers.json" "$O/specs/nfs.json")
   printf '%s\n' "${NATIVE[@]}" > out/k27/natives.txt	# the kexts of ours in this collection, for scripts/apple-kc/package.sh
+fi
+if [ -e "$KC" ] && [ -z "${KERNELCACHE_FOR_KIT:-}" ]; then
   # the collection (scripts/kclink): the kernel, xnulinux's kexts, and the Apple kexts of scripts/apple-kc/keep.txt from
   # macOS 27.2's kernelcache
   t=$SECONDS
-  python3 "$POC"/scripts/kclink/kclink.py out/kc/kc27.bin out/k27/kernel-k27.macho out/k27/kc-k27.bin \
+  python3 "$POC"/scripts/kclink/kclink.py "$KC" out/k27/kernel-k27.macho out/k27/kc-k27.bin \
     --keep $(grep -v '^#' "$POC"/scripts/apple-kc/keep.txt) --native "${NATIVE[@]}" \
     --rebind $(grep -v '^#' "$POC"/scripts/apple-kc/rebind.txt) > out/k27/kclink.log 2>&1 ||
     { tail -5 out/k27/kclink.log; echo "kclink failed: out/k27/kclink.log"; exit 1; }

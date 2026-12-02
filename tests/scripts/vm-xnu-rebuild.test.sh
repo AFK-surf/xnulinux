@@ -89,4 +89,18 @@ check '... and the collection linked with them is installed as kc.bin' grep -qs 
 check "... which keeps Apple's kexts of scripts/apple-kc/keep.txt, but not Apple's prelinked NFS client" \
   eval 'grep -q "^keep: .*com.apple.filesystems.apfs" "$F/kc.bin" && ! grep -q "^keep: .*com.apple.filesystems.nfs" "$F/kc.bin"'
 [ $FAILED = 0 ] || sed 's/^/    | /' "$T/out"
+rm -f "$D/out/kc/kc27.bin" "$F/kc.bin" "$D/out/k27/kc-k27.bin" "$D/out/k27/natives.txt"
+echo kernelcache > "$T/temporary-kernelcache"
+cat > "$D/k27/kc27-layout.py" <<'EOF'
+import os, sys
+assert sys.argv[1] == os.environ['KERNELCACHE_FOR_KIT']
+print('slots read from temporary kernelcache')
+EOF
+KERNELCACHE_FOR_KIT="$T/temporary-kernelcache" /bin/bash "$P/scripts/vm-xnu-rebuild.sh" > "$T/out" 2>&1; s=$?
+check 'kit build: slots come from the supplied kernelcache' eval '[ "$s" = 0 ] && grep -q "slots read from temporary kernelcache" "$T/out"'
+check 'kit build: writes native descriptions without linking or installing a mixed collection' \
+  eval '[ -s "$D/out/k27/natives.txt" ] && [ ! -e "$F/kc.bin" ] && [ ! -e "$D/out/k27/kc-k27.bin" ]'
+KERNELCACHE_FOR_KIT="$T/absent" /bin/bash "$P/scripts/vm-xnu-rebuild.sh" > "$T/out" 2>&1; s=$?
+check 'kit build: a missing reference kernelcache is an error' eval '[ "$s" != 0 ] && grep -q "missing kernelcache" "$T/out"'
+[ $FAILED = 0 ] || sed 's/^/    | /' "$T/out"
 finish
