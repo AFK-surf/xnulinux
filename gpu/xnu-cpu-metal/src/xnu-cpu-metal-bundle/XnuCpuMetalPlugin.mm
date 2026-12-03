@@ -4346,6 +4346,11 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
         fprintf(stderr, "XnuCpuMetal: %s[%d]: no directory takes the shader cache: shaders are kept in memory alone\n",
                 getprogname(), (int)getpid());
 
+    // patches/metal2vulkan/0009: on a host GPU that orders an input attachment's read by itself and says so nowhere
+    // (Apple's, under Mesa), the file beside the bundle asks the Metal layer to take it for one that does
+    if (access("/Library/GPUBundles/XnuCpuMetal.tile-ordered-inputs", F_OK) == 0)
+        setenv("METAL2VULKAN_TILE_ORDERED_INPUTS", "1", 0);
+
     auto configureLavapipeEnv = [&]() {
         // Configure Mesa lavapipe LLVM JIT disk cache (bounded, overridable by caller).
         if (cacheDir[0]) {
