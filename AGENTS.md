@@ -24,8 +24,8 @@ it differs.
   parts from their own installation; the documentation does not interpret Apple's license for them.
 - The host is any arm64 Linux with 4K or 16K pages and hardware pointer authentication (`FEAT_PAuth`): `fki.ko`
   refuses another page size or a CPU without PAC. The hosted kernel is built for the host's page size
-  (`xnu-patches/16k` on top for 16K, which has run in a guest only: `tools/asahi/README.md`). Linux at EL1 is what
-  runs on hardware; at EL2 (bare metal, VHE) `fki.ko` loads, and that has run on an emulated CPU only. Nothing here
+  (`xnu-patches/16k` on top for 16K). Linux may be at EL1 or, on bare metal with VHE, at EL2; 16K pages and EL2 have
+  run on one machine, an Apple Silicon Mac under Fedora Asahi (`tools/asahi/README.md`). Nothing here
   depends on one particular hypervisor or virtual machine monitor; a host-specific integration lives in that host's
   own project and meets xnulinux at `fki.h`.
 

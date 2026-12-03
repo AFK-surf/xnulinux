@@ -97,7 +97,7 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower 
 ## Requirements
 
 - An arm64 Linux host with PAC (`FEAT_PAuth`), 4K pages, and at least 16 GB of RAM (8 GB reserved for the hosted
-  kernel). A kernel with 16K pages has run it in a guest only (`tools/asahi/README.md`). Tested on:
+  kernel). A kernel with 16K pages, at EL2, has run it on one Mac under Fedora Asahi (`tools/asahi/README.md`). Tested on:
   - **NVIDIA DGX Spark** (bare-metal Ubuntu 24.04.5 LTS aarch64, Linux `7.0.0-1025-nvidia`; CPU rendering for now).
   - **Apple Silicon Mac (M1 or later)** running an arm64 Linux VM (`krunkit` for GPU access via virtio-gpu Venus, or
     `tart`).

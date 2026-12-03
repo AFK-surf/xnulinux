@@ -6,9 +6,9 @@ machine's.
 
 ## Why a guest
 
-The host itself has not run the hosted system. Asahi's kernel has 16K pages, and it runs at EL2 (VHE). Both are
-accepted by `fki.ko` now and each has run by itself, the first in a guest and the second on an emulated CPU ("16K
-pages" and "Linux at EL2" below), not together and not on this hardware. A KVM guest is at EL1, its kernel is a stock
+Asahi's kernel has 16K pages and runs at EL2 (VHE), and `fki.ko` refused both when this began. The guest came
+first; the port to 16K pages and to EL2 was made in it and on an emulated CPU ("16K pages", "Linux at EL2"), and the
+hosted system then ran on the host itself ("On the host"). A KVM guest is at EL1, its kernel is a stock
 4K one or the host's own 16K one, and KVM gives it pointer authentication (`pauth` with `-cpu host`; the guest
 reports `Address authentication (IMP DEF algorithm)`).
 
@@ -147,9 +147,37 @@ where Linux reports `CPU: All CPU(s) started at EL2` and `VHE mode initialized s
   (`Unable to handle kernel write to read-only memory at virtual address fffffff007004000`, a level 2 permission fault
   in `macho_copy`).
 
-Not run: EL2 on hardware, and EL2 with 16K pages. On an Apple Silicon host one more thing is in the way, at EL1 as
-at EL2: Linux's timer and IPIs are FIQs there, and `linux64_el0_vectors` (`xnu-patches/0001`) takes a FIQ from user
-space down the synchronous path, with the ESR of an earlier exception.
+With the host's 16K kernel in place of Ubuntu's (`-kernel`, the same emulated CPU) the two are together: `launchd`
+runs its boot tasks, 267,000 exceptions from user space, no panic.
+
+## On the host
+
+macOS 15.6.1 on the Mac's own Fedora, no guest: XNU in the 16K kernel at EL2, two Firestorm cores (`cpu_list=6,7`),
+6816 MiB. The desktop comes up as in the guest (the menu bar, the Dock, TextEdit and Calculator), 11 million
+exceptions from user space in three and a half minutes, no panic, and Fedora goes on beside it.
+
+- Linux's timer and its IPIs are FIQs with Apple's interrupt controller. User code ran with FIQ masked and the hosted
+  vectors sent one down the synchronous path: `xnu-patches/0025` unmasks it and gives it the IRQ's vector.
+- The modules are built on the host against `kernel-16k-devel` (unpacked, not installed) and loaded from a directory;
+  the collection is read through the kernel's firmware path (`/sys/module/firmware_class/parameters/path`), set for
+  the run.
+- Memory. Linux asked for 2 GiB in one piece has none on a desktop that has run for a while
+  (`contiguous allocation failed`), so the hosted system's memory is left out at boot with `mem=` and given as fki's
+  carve-out. This Mac's RAM is two stretches, `0x10007b44000..0x1033dbfffff` and `0x1033ddc8000..0x103d6807fff`; the
+  boot loader puts Linux's kernel, initrd and device tree in the top 210 MiB of the first (the device tree 55 MiB
+  below the kernel image), and the kernel's own early allocations are at the top of the second. `mem=` counts from
+  the bottom, every region of the firmware's map included: `mem=6G nokaslr` ends Linux at `0x10181278000` and leaves
+  `0x10182000000` up to 128 MiB below the kernel image, 6816 MiB. The device tree is then no memory of Linux's, and
+  nothing but that margin keeps the carve-out off it.
+- With `mem=13228M` and the second stretch (2432 MiB, `RAM_MB=2300`) the Dock came up and the menu bar never did:
+  the hosted system has no swap (`Failed to open swap file 30`), and from the point where memory ran out its idle
+  thread went round some 600,000 times a second without a call to the host, user space at a standstill. The same on
+  the two Icestorm cores. Why idle spins there instead of sleeping is not found.
+
+Not looked at on the host: more than two CPUs, the network (`scripts/vm-net-up.sh` was not run), `fki-ko/test`, and
+`scripts/xnulinux-boot.sh`, which moves every interrupt's affinity and sets up NAT: the run was a few `insmod` lines.
+In the boots with `mem=` the Mac's own GPU driver (`asahi`) is loaded and has no render node, and Fedora's desktop is
+drawn by llvmpipe.
 
 ## Open
 
