@@ -452,7 +452,7 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 
 	if (err)
 		return err;
-	if (carve_mb && !carve_used && ALIGN(size, SZ_2M) <= carve_mb << 20 && !(carve_base & (SZ_2M - 1))) {
+	if (carve_mb && !carve_used && ALIGN(size, SZ_2M) <= carve_mb << 20 && !(carve_base & (PMD_SIZE - 1))) {
 		unsigned long clen = ALIGN(size, SZ_2M);
 		void *va;
 
@@ -533,16 +533,41 @@ void fki_contig_free(struct fki_region *r)
 }
 EXPORT_SYMBOL(fki_contig_free);
 
+unsigned int fki_page_shift(void)
+{
+	return PAGE_SHIFT;
+}
+EXPORT_SYMBOL(fki_page_shift);
+
+unsigned long fki_stack_align(void)
+{
+	return 2 * THREAD_SIZE;	/* the entry code's test is of bit THREAD_SHIFT of sp */
+}
+EXPORT_SYMBOL(fki_stack_align);
+
+/*
+ * Linux's kernel half as the hardware walks it: TTBR1's table is the L0 one when the half is wider than what an L1
+ * table spans (48 bits: 512 L0 entries with 4 KiB pages, 2 with 16 KiB ones), and the L1 table itself when it is not
+ * (47 bits with 16 KiB pages).
+ */
 int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa)
 {
-	u64 ttbr1 = read_sysreg(ttbr1_el1) & GENMASK_ULL(47, 1);
-	u64 *l0 = phys_to_virt(ttbr1 & ~0xfffULL);
-	u64 e = READ_ONCE(l0[(va >> 39) & 511]);
+	unsigned int l0_shift = PAGE_SHIFT + 3 * (PAGE_SHIFT - 3);	/* what an L1 table spans: 39 bits, or 47 */
+	unsigned int va_bits = 64 - ((read_sysreg(tcr_el1) >> 16) & 0x3f);	/* TCR.T1SZ */
+	u64 root = read_sysreg(ttbr1_el1) & GENMASK_ULL(47, PAGE_SHIFT);
 
-	if ((e & 3) != 3)
-		return -ENOENT;
-	*l1_pa = e & GENMASK_ULL(47, 12);
-	*l1_va = phys_to_virt(*l1_pa);
+	if (va_bits > l0_shift + PAGE_SHIFT - 3)
+		return -EOPNOTSUPP;	/* a level above L0 */
+	if (va_bits > l0_shift) {
+		u64 *l0 = phys_to_virt(root);
+		u64 e = READ_ONCE(l0[(va >> l0_shift) & ((1UL << (va_bits - l0_shift)) - 1)]);
+
+		if ((e & 3) != 3)
+			return -ENOENT;
+		root = e & GENMASK_ULL(47, PAGE_SHIFT);
+	}
+	*l1_pa = root;
+	*l1_va = phys_to_virt(root);
 	return 0;
 }
 EXPORT_SYMBOL(fki_window_l1);
@@ -708,16 +733,21 @@ int fki_arch_init(void)
 
 	/*
 	 * Two hosts are refused here, before a foreign kernel can be started on them (docs/hosted-service.md, 2.1):
-	 * - Linux at EL2, a bare-metal kernel with VHE. The foreign kernel is entered at Linux's own exception level and is
-	 *   built for EL1. kvm-arm.mode=nvhe on the command line keeps Linux at EL1; a guest is always there.
+	 * - 64 KB pages. The foreign kernel's own tables, which the hardware walks from Linux's (fki_window_l1), are
+	 *   built for the host's granule (fki_page_shift), and a foreign kernel is built for 4 KB or for 16 KB.
 	 * - no pointer authentication. fki_enter() switches the keys whatever fki_caps() said: without FEAT_PAuth (or with
 	 *   it hidden from this kernel) those registers are an undefined instruction, taken in the kernel with interrupts
 	 *   off on the first entry.
+	 * Linux at EL2 (a bare-metal kernel, which is there with VHE) is not refused. The foreign kernel is entered at
+	 * Linux's own exception level, and with VHE the EL1 registers it names are EL2's, as they are for Linux. That has
+	 * run on an emulated CPU, not on hardware (tools/asahi/README.md).
 	 */
-	if (is_kernel_in_hyp_mode()) {
-		pr_err("fki: Linux runs at EL2 (VHE) here and a foreign kernel needs it at EL1: boot with kvm-arm.mode=nvhe, or use a guest\n");
+	if (PAGE_SHIFT != 12 && PAGE_SHIFT != 14) {
+		pr_err("fki: this kernel has %lu KB pages: a foreign kernel's own tables, plugged into Linux's, are 4 KB or 16 KB ones\n", PAGE_SIZE >> 10);
 		return -ENODEV;
 	}
+	if (is_kernel_in_hyp_mode())
+		pr_info("fki: Linux runs at EL2 (VHE): the foreign kernel is entered there, its EL1 registers are EL2's\n");
 	if (!system_supports_address_auth()) {
 		pr_err("fki: no pointer authentication (FEAT_PAuth) on this CPU, or this kernel does not use it: the foreign kernel's entry switches its keys\n");
 		return -ENODEV;

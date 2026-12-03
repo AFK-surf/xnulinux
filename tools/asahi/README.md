@@ -6,9 +6,10 @@ machine's.
 
 ## Why a guest
 
-The host itself cannot run `fki.ko`: Asahi's kernel has 16K pages, where the hosted XNU's tables are 4K ones plugged
-into Linux's own (`docs/m2.md`), and it runs at EL2 (VHE), which `fki.ko` refuses. A KVM guest has neither problem: it
-is at EL1, its kernel is a stock 4K one, and KVM gives it pointer authentication (`pauth` with `-cpu host`; the guest
+The host itself has not run the hosted system. Asahi's kernel has 16K pages, and it runs at EL2 (VHE). Both are
+accepted by `fki.ko` now and each has run by itself, the first in a guest and the second on an emulated CPU ("16K
+pages" and "Linux at EL2" below), not together and not on this hardware. A KVM guest is at EL1, its kernel is a stock
+4K one or the host's own 16K one, and KVM gives it pointer authentication (`pauth` with `-cpu host`; the guest
 reports `Address authentication (IMP DEF algorithm)`).
 
 ## The guest
@@ -89,6 +90,66 @@ Boot-args beside the usual ones for this disk: `linux64_sandbox_lax=1 iomfb_set_
 
 A tart disk is 50000000000 bytes, which is not a whole number of this Mac's 4096-byte sectors: `guest/run-vm.sh`
 attaches `mac.img` through the host's page cache for that reason.
+
+## 16K pages
+
+The hosted kernel's tables hang under Linux's top table (`docs/m2.md`), so they have Linux's page size. For a Linux
+with 16K pages the kernel is built with XNU's own 16K tables, the ones it has on a Mac (`xnu-patches/16k`,
+`XNU_PAGE` in `scripts/vm-xnu-rebuild.sh`), `xnu.ko` takes the table geometry from `fki_page_shift()`, and
+`fki_window_l1()` finds Linux's L1 table for either size.
+
+Run in this machine's guest on the host's own kernel, `7.2.12-402.asahi.fc44.aarch64+16k`:
+`KERNEL=/boot/vmlinuz-$(uname -r) APPEND="root=PARTUUID=... ro mem=3G nokaslr log_buf_len=128M console=ttyAMA0"`
+for `guest/run-vm.sh`, with the host's `/lib/modules/$(uname -r)` copied into the guest and `nofail` on the guest's
+`/boot/efi` (its vfat mount fails under this kernel, and the boot stops in emergency mode without it). The modules are
+built on the host, with its compiler, against `kernel-16k-devel` of the same build unpacked in a directory
+(`make -C .../usr/src/kernels/$(uname -r) M=...`), and copied in: the guest's Ubuntu has neither that compiler nor
+those headers.
+
+- The collection links as before, 64 GiB lower (`base 0xffffffe007004000`), with Apple's kexts of macOS 27.2.
+- The macOS 15.6.1 disk above, `CPUS=2 RAM_MB=3072 GPU=off`: the desktop comes up as with 4K pages (the menu bar, the
+  Dock, TextEdit, the same `SafariWidgetExtension` dialog), 15.9 million exceptions from user space and 369,000
+  kernel faults in five minutes, no panic, and it stops cleanly.
+
+What it took beside the tables:
+
+- The kernel's link address is given to make by macOS-DroidVM's `k27/x12377/build-kernel.sh`, over
+  `makedefs/MakeInc.def`: with the old one left there, `arm_init` read the collection's header at the 4K address, the
+  first fault. `vm-xnu-rebuild.sh` sets it there, and drops the objects of the other page size, which make keeps.
+- This kernel's own stacks are 32K, not 16K. Linux's vectors take a stack pointer with bit `THREAD_SHIFT` set for an
+  overflow, and XNU's kernel stacks were on 32K boundaries: the first fault on one was
+  `Insufficient stack space to handle exception!` and a host panic. The boundary comes from the host now
+  (`fki_stack_align()`, `xnu-patches/0024`).
+- An XNU user pmap's hardware root is an L0 table of the hosted layer's whatever the page size, so the user half's
+  TCR stays Linux's. With XNU's own T0SZ of 17 for it every user address faulted again after `vm_fault`.
+- The user address space is 47 bits, as with 4K pages: with the 39 bits of XNU's 16K configuration by itself, nano
+  malloc could not reserve its zone (`nano zone abandoned due to inability to reserve vm space`).
+
+Not run with 16K pages: `fki-ko/test` and `xnu-ko/test` (the first needs its test modules built on the host as
+well), more than two CPUs, the GPU bridge, a macOS 27 disk, the collection without Apple's kexts (refused:
+`scripts/free-kc` is laid out for 4K pages), and an EL0 host.
+
+## Linux at EL2
+
+`fki.ko` used to refuse a kernel at EL2. With VHE the EL1 registers that XNU, `xnu.ko`'s world switch and the hosted
+entry to user space name are EL2's, as they are for Linux itself, and XNU makes its kernel threads at the level it
+reads from `CurrentEL`. Tried in this machine's guest on QEMU's own CPU instead of KVM
+(`-accel tcg,thread=multi -machine virt,gic-version=3,virtualization=on -cpu neoverse-v1,pauth-impdef=on,sve=off`),
+where Linux reports `CPU: All CPU(s) started at EL2` and `VHE mode initialized successfully`:
+
+- `fki-ko/test/iface`, `hostcall` and `chan` pass. The first had one check that took the PSTATE of a fault inside
+  `fki_enter()` to be EL1's; it now takes Linux's own level.
+- The macOS 15.6.1 disk above, with `CPUS=2 RAM_MB=3072 GPU=off`: `launchd` runs its boot tasks, 1.5 million
+  exceptions from user space are taken, and `WindowServer` presents frames (`XnuDisplay: 24 swaps submitted, 23 shown,
+  0 dropped`), without a panic. It was stopped there with the screen still black: the desktop was not waited for.
+- `-cpu max` does not get that far, at any level: it has FEAT_S1PIE, Linux 7.0 turns it on, and the bootstrap block
+  `xnu.ko` writes (as XNU's own tables) carries the direct permission bits, which then mean read-only
+  (`Unable to handle kernel write to read-only memory at virtual address fffffff007004000`, a level 2 permission fault
+  in `macho_copy`).
+
+Not run: EL2 on hardware, and EL2 with 16K pages. On an Apple Silicon host one more thing is in the way, at EL1 as
+at EL2: Linux's timer and IPIs are FIQs there, and `linux64_el0_vectors` (`xnu-patches/0001`) takes a FIQ from user
+space down the synchronous path, with the ESR of an earlier exception.
 
 ## Open
 

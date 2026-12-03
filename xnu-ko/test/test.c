@@ -220,6 +220,9 @@ unsigned int fki_chan_state(unsigned int n, unsigned long *in, unsigned long *ou
 unsigned int fki_events(void) { unsigned int e = host_events; host_events = 0; return e; }
 int fki_contig_alloc(unsigned long size, struct fki_region *r) { asked = size; return -12; }
 void fki_contig_free(struct fki_region *r) {}
+static unsigned int host_page_shift = 12;	/* the host's translation granule: 4 KiB pages */
+unsigned int fki_page_shift(void) { return host_page_shift; }
+unsigned long fki_stack_align(void) { return 0x8000; }
 int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa) { return -95; }
 void fki_window_set(unsigned long long *slot, fki_u64 desc) {}
 int fki_kmem_alloc(unsigned long size, unsigned long high_va, fki_u64 pa_base, struct fki_region *r) { asked = size; return -12; }
@@ -341,6 +344,7 @@ static void kernel(u64_t ts_addr, u32_t fixup)
 	sym("_linux64_hook", KV + 2 * PG);
 	sym("_linux64_slide", KV + 2 * PG + 8);
 	sym("_linux64_host_abi_version", KV + 2 * PG + 16);
+	sym("_linux64_stack_align", KV + 2 * PG + 20);
 	sym("_linux64_el0", KV + 2 * PG + 24);
 	sym("_linux64_el0_caps", KV + 2 * PG + 28);
 	sym("_linux64_host_events", KV + EVENTS);
@@ -843,7 +847,7 @@ static int entered_right(void)
 	struct lc *l = (void *)(hdr + sizeof(*h));
 	int r = boot_data(3 * PG);
 	const uint64_t *v64 = (const void *)(at + 2 * PG);	/* the kernel's linux64_hook and linux64_slide, */
-	const uint32_t *v32 = (const void *)(at + 2 * PG + 16);	/* its linux64_host_abi_version, linux64_el0 and linux64_el0_caps */
+	const uint32_t *v32 = (const void *)(at + 2 * PG + 16);	/* its linux64_host_abi_version, linux64_stack_align, linux64_el0 and linux64_el0_caps */
 
 	bad = 0;
 	CK(entered.calls == 1 && entered.fn == TARGET + slide, "XNU was entered %d times, at %#lx: _arm_init is at %#llx", entered.calls, entered.fn,
@@ -851,6 +855,7 @@ static int entered_right(void)
 	CK(v64[0] == (uint64_t)(el0 ? xnu_world_upcall_el0 : xnu_world_upcall), "linux64_hook is not the module's upcall for this host");
 	CK(v64[1] == slide, "linux64_slide is %#llx, the image slid by %#llx", X(v64[1]), X(slide));
 	CK(v32[0] == LINUX64_ABI_VERSION, "linux64_host_abi_version is %u", v32[0]);
+	CK(v32[1] == fki_stack_align(), "linux64_stack_align is %#x, the host's stacks need %#lx", v32[1], fki_stack_align());
 	CK(v32[2] == (uint32_t)el0, "linux64_el0 is %u on a host that %s", v32[2], el0 ? "runs XNU at EL0" : "does not");
 	CK(v32[3] == (el0 && host_caps & FKI_CAP_EXEC_ONLY ? LINUX64_EL0_CAP_EXEC_ONLY : 0), "linux64_el0_caps is %#x", v32[3]);
 	memcpy(hdr, file, sizeof(hdr));
@@ -1223,6 +1228,14 @@ static int c_no_events(void)
 	return insmod(-22, 0) || !strstr(last_log, "_linux64_host_events");
 }
 
+static int c_no_stack_align(void)
+{
+	small();
+	for (char *n = (char *)file + st->stroff; n < (char *)file + st->stroff + st->strsize; n += strlen(n) + 1)
+		if (!strcmp(n, "_linux64_stack_align")) n[1] = 'L';
+	return insmod(-22, 0) || !strstr(last_log, "_linux64_stack_align");
+}
+
 /* what a load is refused for, with nothing left held: no image; a kernel without the hook; one built for another linux64_abi.h */
 static int c_no_image(void) { small(); blobs(4096, 4096); firmware[0].name = "elsewhere"; return insmod(-2, 0); }
 static int c_no_hook(void)
@@ -1237,6 +1250,10 @@ static int c_abi(void)
 	small(); *(u32_t *)(file + PG + 0x100) = LINUX64_ABI_VERSION + 1;
 	return insmod(-22, 0) || strncmp(last_log, "xnu: LINUX64_ABI_VERSION expected by host", 41) != 0;
 }
+
+/* the host's page size: no kernel for 64 KiB pages, and no 4 KB VM pages over a host's 16 KiB ones */
+static int c_page_64k(void) { small(); host_page_shift = 16; return insmod(-22, 0) || !strstr(last_log, "page size"); }
+static int c_vm4k_16k(void) { small(); host_page_shift = 14; vm16k = 0; return insmod(-22, 0) || !strstr(last_log, "vm16k=0"); }
 
 /* the framebuffer; the VM page size; the counter's rate; the user's boot-args */
 static int c_fb_none(void) { small(); fb_height = want.fb_h = 0; return insmod(0, handed); }
@@ -1609,10 +1626,13 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "XNU's channel: bytes each way, a ring that takes part of a write or none, the device closing and opening again", c_chan },
 	{ "the host's events: XNU's channels' only, to XNU's memory at the return of any call on its CPU 0", c_events },
 	{ "a kernel without linux64_host_events is refused, and said", c_no_events },
+	{ "a kernel without linux64_stack_align is refused, and said", c_no_stack_align },
 	{ "fb_height=0: no framebuffer, no Video, no /arm-io/gpu", c_fb_none },
 	{ "fb_width=-1280: none either", c_fb_neg },
 	{ "a 1366 x 767 framebuffer", c_fb_odd },
 	{ "vm16k=0: 4 KB VM pages on the command line", c_vm4k },
+	{ "a host with 64 KiB pages is refused, and said", c_page_64k },
+	{ "vm16k=0 on a host with 16 KiB pages is refused, and said", c_vm4k_16k },
 	{ "a 1 GHz counter: timebase-frequency, and the 24 MHz timebase asked of XNU", c_hz },
 	{ "bootargs end the command line, and theirs replace the built-in debug= and serial=", c_args },
 	{ "the longest bootargs that fit fill the command line to its last character", c_args_edge },

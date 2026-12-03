@@ -18,14 +18,39 @@ T=out/k27/xnu
 # patches again. A file that comes out as it was keeps its old time, so the build recompiles only what changed (assert.h
 # and cpu_data.h are included everywhere: touching them rebuilds the whole kernel)
 P="$POC/xnu-patches"
-FILES=$(cat $T/.linux64-patched 2>/dev/null; grep -h '^+++ b/' "$P"/*.patch | sed 's|^+++ b/||')
+# the kernel is built for the page size of the Linux it runs on, this one's (XNU_PAGE: another's): with 16 KiB pages
+# the patches of xnu-patches/16k go on top, and the kernel is linked 64 GiB lower (xnu-patches/16k/0001)
+XNU_PAGE=${XNU_PAGE:-$(getconf PAGESIZE)}
+if [ "$XNU_PAGE" != 4096 ] && [ ! -e "$KC" ]; then
+  echo "no Apple kernelcache ($KC): the collection without Apple's kexts (scripts/free-kc) is laid out for 4 KiB pages, and these are of $XNU_PAGE bytes" >&2
+  exit 1
+fi
+case $XNU_PAGE in
+  4096) PATCHES=("$P"/*.patch); KB=0xfffffff007004000; PLK=0xfffffff004004000 ;;
+  16384) PATCHES=("$P"/*.patch "$P"/16k/*.patch); KB=0xffffffe007004000; PLK=0xffffffe004004000 ;;
+  *) echo "no hosted kernel for pages of $XNU_PAGE bytes" >&2; exit 1 ;;
+esac
+# the link address is in three files of the tree: the kernel's build (which hands it to make, over makedefs/MakeInc.def),
+# its segments' slots, and the layout of the collection
+sed -i -E "s/ARM64_LINK_ADDR=0x[0-9a-f]+ ARM64_PLKSEG_ADDR=0x[0-9a-f]+/ARM64_LINK_ADDR=$KB ARM64_PLKSEG_ADDR=$PLK/" k27/x12377/build-kernel.sh
+sed -i -E "s/^KB *= *0x[0-9a-f]+/KB = $KB/" k27/kc27-layout.py
+sed -i -E "s/^KB=0x[0-9a-f]+/KB=$KB/" k27/segaddrs.sh
+grep -q "ARM64_LINK_ADDR=$KB ARM64_PLKSEG_ADDR=$PLK" k27/x12377/build-kernel.sh && grep -q "^KB = $KB" k27/kc27-layout.py &&
+  grep -q "^KB=$KB" k27/segaddrs.sh || { echo "k27/x12377/build-kernel.sh, k27/kc27-layout.py, k27/segaddrs.sh: no link address to set" >&2; exit 1; }
+# objects compiled for another page size have its link address, which make was given on its command line and does not
+# see change: none of them is kept
+if [ "$(cat out/k27/.linux64-page 2>/dev/null || echo 4096)" != "$XNU_PAGE" ]; then
+  rm -rf out/k27/obj/DEVELOPMENT_ARM64_BCM2837
+fi
+echo "$XNU_PAGE" > out/k27/.linux64-page
+FILES=$(cat $T/.linux64-patched 2>/dev/null; grep -h '^+++ b/' "${PATCHES[@]}" | sed 's|^+++ b/||')
 SNAP=$(mktemp -d)
 for f in $FILES; do [ -e $T/$f ] && mkdir -p $SNAP/$(dirname $f) && cp -p $T/$f $SNAP/$f; done
 for f in $FILES; do git -C $T checkout -q -- $f 2>/dev/null || rm -f $T/$f; done
-for p in "$P"/*.patch; do git -C $T apply "$p"; echo "applied $(basename "$p")"; done
+for p in "${PATCHES[@]}"; do git -C $T apply "$p"; echo "applied ${p#$P/}"; done
 for f in $FILES; do [ -e $SNAP/$f ] && cmp -s $SNAP/$f $T/$f && touch -r $SNAP/$f $T/$f; done
 rm -rf $SNAP
-grep -h '^+++ b/' "$P"/*.patch | sed 's|^+++ b/||' > $T/.linux64-patched
+grep -h '^+++ b/' "${PATCHES[@]}" | sed 's|^+++ b/||' > $T/.linux64-patched
 # the machine layer's headers (shared with xnu.ko), where every component's sources find them
 mkdir -p $T/EXTERNAL_HEADERS/linux64
 for h in "$P"/include/*.h; do cmp -s "$h" $T/EXTERNAL_HEADERS/linux64/$(basename "$h") || cp "$h" $T/EXTERNAL_HEADERS/linux64/; done
@@ -40,7 +65,7 @@ mirror() {	# mirror SRC DST: DST holds exactly SRC's files
 rm -rf $T/osfmk/corecrypto $T/osfmk/arm64/corecrypto
 mirror "$P"/corecrypto/include/corecrypto $T/EXTERNAL_HEADERS/corecrypto
 mirror "$P"/corecrypto/kernel $T/osfmk/xnulinux_crypto
-t=$SECONDS; JOBS=12 bash k27/build-kernel27.sh 2>&1 | tail -15; echo "kernel: $((SECONDS - t)) s"
+t=$SECONDS; JOBS=${JOBS:-12} bash k27/build-kernel27.sh 2>&1 | tail -15; echo "kernel: $((SECONDS - t)) s"
 sudo mkdir -p /lib/firmware/xnu	# where xnu.ko takes the kernel and the collection from: a new host has none
 cp k27/segaddrs.sh /tmp/segaddrs.before
 if [ -e "$KC" ]; then
@@ -52,7 +77,7 @@ elif [ -e "$POC"/scripts/free-kc/kernel-slots.py ]; then
 fi
 if ! cmp -s /tmp/segaddrs.before k27/segaddrs.sh; then
   echo "kernel slots moved: linking the kernel again"
-  JOBS=12 bash k27/build-kernel27.sh 2>&1 | tail -3
+  JOBS=${JOBS:-12} bash k27/build-kernel27.sh 2>&1 | tail -3
 fi
 # xnulinux's own kexts (kexts/*/NAME.json + NAME.cpp), built against the k27 kernel's objects. With or without Apple's
 # kernelcache: the collection without Apple's kexts (scripts/free-kc/build.sh) links XnuCPU, XnuDisk, XnuDrm and XnuChan

@@ -122,10 +122,25 @@ static struct xnu_image img;
 static struct fki_pac_keys xnu_user_keys;	/* separate PAC key domain for EL0 user contexts */
 static struct fki_region l2page;
 static unsigned long long *window_slot, *window_l1;
-static unsigned char window_owned[512];
+static unsigned char window_owned[2048];
 static u64_t diag_va[6];
-#define XNU_L1_FIRST 384	/* VM_MIN_KERNEL_ADDRESS 0xffffffe000000000 */
-#define XNU_L1_LAST 495	/* VM_MAX_KERNEL_ADDRESS 0xfffffffbffffffff */
+/*
+ * XNU's kernel tables are of the host's translation granule (fki_page_shift): the collection is built for it
+ * (xnu-patches/16k), and its kernel addresses with it. With 4 KiB pages an L1 entry spans 1 GiB, and XNU's kernel range
+ * is L1[384..495] of Linux's top L0 slot. With 16 KiB pages it spans 64 GiB and Linux has the last one (its fixmap),
+ * where XNU by itself has its kernel: the range is 64 GiB lower, L1[2045..2046].
+ */
+static unsigned pg_shift = 12;
+static unsigned long stack_align = 0x8000;	/* fki_stack_align(): XNU's kernel stacks start on its boundaries */
+#define TBL_BITS (pg_shift - 3)				/* index bits of a table: 9, or 11 */
+#define TBL_ENTRIES (1U << TBL_BITS)
+#define L2_SHIFT (pg_shift + TBL_BITS)			/* a block: 2 MiB, or 32 MiB */
+#define L2_SIZE (1ULL << L2_SHIFT)
+#define L1_SHIFT (pg_shift + 2 * TBL_BITS)		/* an L1 entry: 1 GiB, or 64 GiB */
+#define XNU_VA_LO (pg_shift == 12 ? 0xffffffe000000000ULL : 0xffffffd000000000ULL)	/* VM_MIN_KERNEL_ADDRESS */
+#define XNU_VA_HI (pg_shift == 12 ? 0xfffffffc00000000ULL : 0xffffffec00000000ULL)	/* VM_MAX_KERNEL_ADDRESS + 1 */
+#define XNU_L1_FIRST ((int)((XNU_VA_LO >> L1_SHIFT) & (TBL_ENTRIES - 1)))
+#define XNU_L1_LAST ((int)(((XNU_VA_HI - 1) >> L1_SHIFT) & (TBL_ENTRIES - 1)))
 static void *blob;
 /* A root RAM disk (firmware blob): placed in XNU's DRAM after the ADT, /chosen/memory-map RAMDisk, boot-arg rd=md0. */
 static char *ramdisk;
@@ -307,7 +322,8 @@ static const char *cmdline = "debug=0x8 -v -noprogress serial=0 startup_debug=1"
 static const char *cmdline_4k = " vm_compression_limit=1572864";
 static const char *cmdline_16k = " vm_compression_limit=393216 linux64_vm16k=1";
 /* vm16k=1 (the default): XNU's VM pages are 16 KB, as on a Mac, over the host's 4 KB translation granule (XNU's
- * PAGE_RATIO 4): a quarter of the page faults of 4 KB pages; vm16k=0 gives 4 KB VM pages */
+ * PAGE_RATIO 4): a quarter of the page faults of 4 KB pages; vm16k=0 gives 4 KB VM pages. On a host with 16 KB pages
+ * the granule is the VM page, and there is no vm16k=0 */
 static int vm16k = 1;
 module_param(vm16k, int, 0444);
 
@@ -315,26 +331,26 @@ module_param(vm16k, int, 0444);
 /* Walk XNU's kernel tables (inside its contiguous DRAM) for va and log the descriptors. */
 static unsigned long long *tbl_va(u64_t desc)
 {
-	u64_t pa = desc & 0x0000fffffffff000ULL;
+	u64_t pa = desc & 0x0000ffffffffffffULL & ~((1ULL << pg_shift) - 1);
 	if (pa < img.region.pa || pa >= img.region.pa + img.region.size) return 0;
 	return (unsigned long long *)((char *)img.region.va + (pa - img.region.pa));
 }
 
 static void walk_log(const char *what, u64_t va, const unsigned long long *l1)
 {
-	u64_t d1 = l1[(va >> 30) & 511], d2 = 0, d3 = 0;
+	u64_t d1 = l1[(va >> L1_SHIFT) & (TBL_ENTRIES - 1)], d2 = 0, d3 = 0;
 	logs(what);
 	logkv("xnu:   va", va);
 	logkv("xnu:   L1", d1);
 	if ((d1 & 3) == 3) {
 		unsigned long long *t2 = tbl_va(d1);
 		if (!t2) { logs("xnu:   L2 table outside XNU DRAM"); return; }
-		d2 = t2[(va >> 21) & 511];
+		d2 = t2[(va >> L2_SHIFT) & (TBL_ENTRIES - 1)];
 		logkv("xnu:   L2", d2);
 		if ((d2 & 3) == 3) {
 			unsigned long long *t3 = tbl_va(d2);
 			if (!t3) { logs("xnu:   L3 table outside XNU DRAM"); return; }
-			d3 = t3[(va >> 12) & 511];
+			d3 = t3[(va >> pg_shift) & (TBL_ENTRIES - 1)];
 			logkv("xnu:   L3", d3);
 		}
 	}
@@ -350,8 +366,6 @@ static unsigned long (*xnu_kfault_recover)(unsigned long pc, unsigned long far, 
 static unsigned long kfaults;
 static unsigned long kfault_moved;	/* kernel faults whose vm_fault came back on another CPU (the monitor's moved=) */
 
-#define XNU_VA_LO 0xffffffe000000000ULL
-#define XNU_VA_HI 0xfffffffc00000000ULL
 /*
  * XNU takes less memory than half of that window, the image and the boot data included (56 GiB): from there its
  * arm_vm_init panics ("Unsupported memory configuration").
@@ -737,13 +751,13 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 	u64_t t0 = 0;
 	int do_perf = unlikely(READ_ONCE(perf));
 	if (do_perf) {
-		/* debugging: an XNU stack Linux's overflow check would reject (bit 14 of sp set) */
+		/* debugging: an XNU stack Linux's overflow check would reject (sp in the upper half of a block of stack_align) */
 		static int told;
 		unsigned long sp;
 		__asm__ volatile("mov %0, sp" : "=r"(sp));
-		if ((sp & 0x4000) && told < 3) {
+		if ((sp & (stack_align / 2)) && told < 3) {
 			told++;
-			logkv("xnu: upcall on an XNU stack with sp bit 14 set, sp", sp);
+			logkv("xnu: upcall on an XNU stack the host would take for overflowed, sp", sp);
 			logkv("xnu:   call", call);
 		}
 		t0 = fki_counter();
@@ -1122,8 +1136,8 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		 * the table is read from a copy taken first, never through the slot being replaced (it faulted in Linux's
 		 * context, an oops, whenever the TLB no longer held the bootstrap entry).
 		 */
-		static unsigned long long tte[512];
-		x_memcpy(tte, (const void *)a1, sizeof(tte));
+		static unsigned long long tte[2048];
+		x_memcpy(tte, (const void *)a1, TBL_ENTRIES * sizeof(tte[0]));
 		walk_log("xnu: XNU table walk for arm_init (text)", diag_va[0], tte);
 		walk_log("xnu: XNU table walk for the Mach-O header", diag_va[1], tte);
 		walk_log("xnu: XNU table walk for boot args", diag_va[2], tte);
@@ -1195,7 +1209,7 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 			 * with their pointer-authentication bits replaced by the kernel's all-ones top */
 			unsigned long *fp = el0_mode ? (unsigned long *)xnu_worlds[this_slot()]->xnu_regs[10] : __builtin_frame_address(0);
 			unsigned long fp_lo = el0_mode ? (unsigned long)XNU_VA_LO : 0xffffff8000000000UL;	/* EL0: a stack can be in the aperture, below the image */
-			unsigned long fp_hi = 0xfffffffc00000000UL;
+			unsigned long fp_hi = (unsigned long)XNU_VA_HI;
 			for (i = 0; i < 24 && fp && !((unsigned long)fp & 15) &&
 			     (unsigned long)fp >= fp_lo && (unsigned long)fp + 16 <= fp_hi; i++) {
 				fki_u64 w0, w1;
@@ -2255,6 +2269,15 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 		return -22;
 	}
 	*(unsigned int *)a_host_abi = LINUX64_ABI_VERSION;
+	{	/* where XNU puts its kernel stacks, so that the host's exception entry takes them (xnu-patches/0024) */
+		u64_t a_sa = macho_sym(&img, "_linux64_stack_align");
+		if (!a_sa || (a_sa & 3) || !va_in_loaded_segs_prot(&img, a_sa, 4, 3)) {
+			logs("xnu: _linux64_stack_align missing or invalid (stale kernel incompatible with host ABI)");
+			return -22;
+		}
+		stack_align = fki_stack_align();
+		*(unsigned int *)a_sa = (unsigned int)stack_align;
+	}
 	if (!a_events || (a_events & 3) || !va_in_loaded_segs_prot(&img, a_events, 4, 3) ||
 	    !a_pending || (a_pending & 3) || !va_in_loaded_segs_prot(&img, a_pending, LINUX64_CPU_SLOTS * 4, 3)) {
 		logs("xnu: _linux64_host_events or _linux64_ipi_pending missing or invalid (stale kernel incompatible with host ABI)");
@@ -2336,7 +2359,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 		 * over (fki's probe on Linux's fault path did not register on this kernel) the first one is a Linux oops with
 		 * XNU's keys and stack live: XNU is not started there.
 		 */
-		int ferr = fki_fault_register(0xffffffe000000000ULL, 0xfffffffc00000000ULL, xnu_fault);
+		int ferr = fki_fault_register((unsigned long)XNU_VA_LO, (unsigned long)XNU_VA_HI, xnu_fault);
 		if (ferr) {
 			logkv("xnu: the host cannot forward XNU's kernel faults: not starting, err", (u64_t)ferr);
 			fki_thread_stop(monitor); monitor = 0;
@@ -2347,8 +2370,10 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 	}
 	if (!el0_mode) {
 		/*
-		 * XNU's user half starts as Linux's TTBR0. Its TCR stays Linux's (T0SZ 16, 4-level): a 4K XNU user pmap's
-		 * hardware root (hw_ttep) is an L0 table whose first entry points at its L1 (ttep), as the walk showed.
+		 * XNU's user half starts as Linux's TTBR0. Its TCR stays Linux's (T0SZ 16, 4-level): an XNU user pmap's
+		 * hardware root (hw_ttep) is an L0 table, by itself with 4 KiB pages and, with 16 KiB ones, a table whose
+		 * first entry points at the pmap's L1 (ttep). (With T0SZ 17 for the latter, XNU's own, the hardware took that
+		 * L0 table for the L1 one: every user address faulted again after vm_fault had resolved it.)
 		 */
 		unsigned long long tcr, ttbr0;
 		__asm__ volatile("mrs %0, tcr_el1" : "=r"(tcr));
@@ -2419,44 +2444,47 @@ static int run_m2a(void)
  * M2b: XNU at its own link address in the top foreign window, on physically contiguous memory with real
  * physical addresses, so that the page tables XNU builds can be walked by the hardware.
  */
-#define XNU_WINDOW_BASE (img.vmlow & ~0x1fffffULL)	/* 2 MiB aligned, at or below the image's vmlow */
+#define XNU_WINDOW_BASE (img.vmlow & ~(L2_SIZE - 1))	/* on a block's boundary (2 MiB, or 32 MiB), at or below the image's vmlow */
 
 static int run_m2b(void)
 {
 	u64_t image_size = img.vmhigh - img.vmlow;
-	if (img.vmlow < 0xffffffe000000000ULL) { logs("xnu: unexpected link address"); return -22; }
+	if (img.vmlow < XNU_VA_LO || img.vmhigh > XNU_VA_HI) {
+		logkv("xnu: the kernel is not linked in this host's window (a collection built for another page size?), at", img.vmlow);
+		return -22;
+	}
 	u64_t image_off = img.vmlow - XNU_WINDOW_BASE;
 	u64_t want = image_off + image_size + 0x60000 + BOOT_EXTRA + ((u64_t)ram_mb << 20);
 	int err = fki_contig_alloc(want, &img.region);
 	if (err) { logkv("xnu: contiguous allocation failed, err", (u64_t)err); return err; }
 	logkv("xnu: contiguous DRAM at phys", img.region.pa);
 	logkv("xnu: contiguous DRAM size", img.region.size);
-	if (img.region.pa & 0x1fffff) { logs("xnu: region not 2 MiB aligned"); return -22; }
+	if (img.region.pa & (L2_SIZE - 1)) { logkv("xnu: region not on a block's boundary, of (bytes)", L2_SIZE); return -22; }
 
-	err = fki_contig_alloc(4096, &l2page);
+	err = fki_contig_alloc(1UL << pg_shift, &l2page);
 	if (err) return err;
 	unsigned long long *l2 = l2page.va;
-	unsigned first = (XNU_WINDOW_BASE >> 21) & 511;
+	unsigned first = (XNU_WINDOW_BASE >> L2_SHIFT) & (TBL_ENTRIES - 1);
 	/*
-	 * One bootstrap L2 table: map what fits in the window's 1 GiB L1 slot. XNU only touches the image, the
+	 * One bootstrap L2 table: map what fits in the window's L1 slot, in whole blocks. XNU only touches the image, the
 	 * boot data and its first bootstrap allocations before it hands us its own kernel L1 entries (stage 210),
-	 * which map all of its DRAM, so DRAM beyond the slot needs no bootstrap mapping.
+	 * which map all of its DRAM, so DRAM beyond the slot, or its last part of a block, needs no bootstrap mapping.
 	 */
-	u64_t boot_map = img.region.size;
-	if (boot_map > ((u64_t)(512 - first) << 21)) boot_map = (u64_t)(512 - first) << 21;
+	u64_t boot_map = img.region.size & ~(L2_SIZE - 1);
+	if (boot_map > ((u64_t)(TBL_ENTRIES - first) << L2_SHIFT)) boot_map = (u64_t)(TBL_ENTRIES - first) << L2_SHIFT;
 	if (boot_map < image_off + image_size + 0x60000 + BOOT_EXTRA + (64ULL << 20)) {
 		logs("xnu: image and boot data do not fit in the bootstrap window"); return -22;
 	}
 	logkv("xnu: bootstrap window base", XNU_WINDOW_BASE);
 	logkv("xnu: bootstrap window bytes", boot_map);
-	for (u64_t o = 0; o < boot_map; o += 0x200000) {
-		/* 2 MiB block: normal WB (AttrIdx 0 in Linux's MAIR), inner shareable, AF, EL1 RWX, UXN */
-		l2[first + (o >> 21)] = (img.region.pa + o) | (1ULL << 54) | (1ULL << 10) | (3ULL << 8) | 1;
+	for (u64_t o = 0; o < boot_map; o += L2_SIZE) {
+		/* a block: normal WB (AttrIdx 0 in Linux's MAIR), inner shareable, AF, EL1 RWX, UXN */
+		l2[first + (o >> L2_SHIFT)] = (img.region.pa + o) | (1ULL << 54) | (1ULL << 10) | (3ULL << 8) | 1;
 	}
 	unsigned long long *l1; fki_u64 l1pa;
 	err = fki_window_l1(XNU_WINDOW_BASE, &l1, &l1pa);
 	if (err) { logs("xnu: no L1 table for the top window"); return err; }
-	unsigned idx = (XNU_WINDOW_BASE >> 30) & 511;
+	unsigned idx = (XNU_WINDOW_BASE >> L1_SHIFT) & (TBL_ENTRIES - 1);
 	logkv("xnu: top window L1 table at phys", l1pa);
 	logkv("xnu: L1 slot", idx);
 	if (l1[idx]) { logkv("xnu: L1 slot already used by Linux:", l1[idx]); return -16; }
@@ -2536,7 +2564,7 @@ static void xnu_cleanup(void)
 	}
 	if (window_l1) {
 		int last = -1;
-		for (int i = 0; i < 512; i++) if (window_owned[i]) { window_l1[i] = 0; window_owned[i] = 0; last = i; }
+		for (int i = 0; i < (int)TBL_ENTRIES; i++) if (window_owned[i]) { window_l1[i] = 0; window_owned[i] = 0; last = i; }
 		if (last >= 0) fki_window_set(&window_l1[last], 0);
 		window_l1 = 0;
 		window_slot = 0;
@@ -2576,6 +2604,9 @@ static int __init xnu_init(void)
 
 	if (fki_version() != FKI_VERSION)
 		return -22;
+	pg_shift = fki_page_shift();
+	if (pg_shift != 12 && pg_shift != 14) { logkv("xnu: no kernel for this host's page size (its shift)", pg_shift); return -22; }
+	if (pg_shift == 14 && !vm16k) { logs("xnu: vm16k=0 (4 KB VM pages) on a host with 16 KB pages: its kernel has none"); return -22; }
 	/* (up to 65536 was taken, and the hosted kernel panicked on the memory once the host had found it) */
 	if (ram_mb <= 0 || (u64_t)ram_mb << 20 >= XNU_MEM_MAX) {
 		logkv("xnu: ram_mb must be 1 or more, and less than (MiB)", XNU_MEM_MAX >> 20);

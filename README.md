@@ -50,14 +50,14 @@ alongside `sysctl machdep.cpu` (`ARM processor`, `hw.cpufamily: 0`, `hw.ncpu: 4`
  xnu.ko   (APSL side: loads and runs the kernel collection)
    ↕ FKI, the foreign kernel interface (fki_*)
  fki.ko   (GPL side: CPUs, memory, faults, IPIs, files, network, host calls)
- Linux kernel (stock distro kernel, 4K pages, PAC)
+ Linux kernel (stock distro kernel, 4K or 16K pages, PAC)
 ```
 
 - **CPUs**: each hosted CPU is a Linux kernel thread pinned to a Linux CPU. XNU runs on it until it calls the host
   (idle, I/O, a timer); Linux keeps its own exception vectors, and `fki.ko` forwards the faults and user exceptions of
   XNU code to XNU's handlers.
 - **Memory**: XNU gets one physically contiguous block from Linux (CMA) and manages it with its own pmap; XNU and Linux
-  share the user half of the address space layout (4K pages).
+  share the user half of the address space layout, and XNU's tables are of Linux's page size (4K, or 16K).
 - **Devices**: kexts in `kexts/` give macOS a disk (a file on the Linux side), a display (a framebuffer Linux reads), a
   keyboard and pointer, an Ethernet link (a Linux network interface), a keystore and a GPU bridge.
 - **Channels**: two streams of bytes between the hosted system and Linux processes, each a character device on the
@@ -97,7 +97,7 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower 
 ## Requirements
 
 - An arm64 Linux host with PAC (`FEAT_PAuth`), 4K pages, and at least 16 GB of RAM (8 GB reserved for the hosted
-  kernel). Tested on:
+  kernel). A kernel with 16K pages has run it in a guest only (`tools/asahi/README.md`). Tested on:
   - **NVIDIA DGX Spark** (bare-metal Ubuntu 24.04.5 LTS aarch64, Linux `7.0.0-1025-nvidia`; CPU rendering for now).
   - **Apple Silicon Mac (M1 or later)** running an arm64 Linux VM (`krunkit` for GPU access via virtio-gpu Venus, or
     `tart`).
