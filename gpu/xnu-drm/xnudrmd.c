@@ -167,19 +167,20 @@ void xnudrmd_unpin(void *va)
 int xnudrmd_ranges(void *va, size_t len, struct xnudrm_range *rg, uint32_t *nr)
 {
 	uint32_t maxr = (XNUDRM_MAX_MSG - sizeof(struct xnudrm_hdr)) / sizeof(*rg);
-	size_t i, n = len >> 12;
+	/* in the host's pages, as fki answers (one address a page): 4 KiB ones or, on a host with them, 16 KiB ones */
+	size_t page = (size_t)sysconf(_SC_PAGESIZE), i, n = len / page;
 	uint64_t *pa;
 
-	for (i = 0; i < n; i++) (void)*(volatile uint8_t *)((uint8_t *)va + (i << 12));	/* fault every page in */
+	for (i = 0; i < n; i++) (void)*(volatile uint8_t *)((uint8_t *)va + i * page);	/* fault every page in */
 	pa = malloc(n * 8);
 	if (!pa) return -ENOMEM;
 	struct xnu_hostcall_xlate x = { (uintptr_t)va, len, (uintptr_t)pa, n };
 	if (ioctl(hc, XNU_HOSTCALL_XLATE, &x)) { int e = -errno; free(pa); return e; }
 	*nr = 0;
 	for (i = 0; i < n; i++) {
-		if (*nr && rg[*nr - 1].pa + rg[*nr - 1].len == pa[i]) { rg[*nr - 1].len += 4096; continue; }
+		if (*nr && rg[*nr - 1].pa + rg[*nr - 1].len == pa[i]) { rg[*nr - 1].len += page; continue; }
 		if (*nr == maxr) { free(pa); return -E2BIG; }
-		rg[*nr].pa = pa[i]; rg[*nr].len = 4096; ++*nr;
+		rg[*nr].pa = pa[i]; rg[*nr].len = page; ++*nr;
 	}
 	free(pa);
 	return 0;
