@@ -176,8 +176,25 @@ exceptions from user space in three and a half minutes, no panic, and Fedora goe
 
 Not looked at on the host: more than two CPUs, the network (`scripts/vm-net-up.sh` was not run), `fki-ko/test`, and
 `scripts/xnulinux-boot.sh`, which moves every interrupt's affinity and sets up NAT: the run was a few `insmod` lines.
-In the boots with `mem=` the Mac's own GPU driver (`asahi`) is loaded and has no render node, and Fedora's desktop is
-drawn by llvmpipe.
+
+### Memory without `mem=`, and the GPU
+
+In the boots with `mem=` the Mac's own GPU driver has no render node (`asahi: UATPageTable::new_with_ttb: ttb at
+0x103fff78000 is not mapped`, then its probe fails): its page tables are reserved memory at the top of RAM, which
+`mem=` takes out of Linux's with everything else above the limit, and Fedora's desktop is drawn by llvmpipe.
+`cma=6G@0x10180000000 nokaslr` instead leaves Linux all of its memory and makes 6 GiB of it an area for movable pages
+only, which `fki.ko reserve_mb=5888` takes whole when it loads (after `drop_caches` and `compact_memory`, at the third
+try: Linux has pages of its own there by then). `fki_contig_alloc` hands the reservation out from its first 32 MiB
+boundary, which CMA does not align to. The GPU driver is up beside the hosted system, which has 5.7 GiB.
+
+With that, `xnudrmd` on virglrenderer (1.3.0 built with `gpu/venus/virglrenderer-patches/0002`; Fedora's package is
+without it) serves the Mac's GPU (Honeykrisp) to the hosted Venus driver, `GPU=auto`: WindowServer draws the login
+window with its picture on `Virtio-GPU Venus (Apple M1 Pro (G13S C0))`. `xnudrmd` took the host's pages for 4 KiB
+ones when it listed a mapping's physical ranges (fki answers one address a page of the host's): every client's first
+mapping came out as 36 ranges of which 27 were not addresses, and the hosted driver's `vkCreateInstance` failed
+(`Venus backend open failed (device open: OutOfMemory(Host))`, then lavapipe). Open there: the hosted system stops
+at the login window where it logged in by itself before, and WindowServer's pipelines that need framebuffer fetch
+are refused (`newRenderPSO failed ... Unsupported { feature: FramebufferFetch`).
 
 ## Open
 

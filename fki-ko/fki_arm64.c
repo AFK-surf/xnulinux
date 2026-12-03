@@ -474,12 +474,19 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 		}
 		pr_warn("fki: carve-out at %#lx not mappable\n", carve_base);
 	}
-	if (resv_pg && !resv_used && ALIGN(size, SZ_2M) >> PAGE_SHIFT <= resv_cnt) {
+	/*
+	 * The reservation from where a block of the host's granule begins in it (PMD_SIZE: 2 MiB with 4 KiB pages, as
+	 * CMA gave it; 32 MiB with 16 KiB ones, more than CMA aligns to): the foreign kernel maps its memory in blocks.
+	 */
+	if (resv_pg && !resv_used &&
+	    ALIGN(page_to_phys(resv_pg), PMD_SIZE) - page_to_phys(resv_pg) + ALIGN(size, SZ_2M) <= resv_cnt << PAGE_SHIFT) {
+		unsigned long skip = ALIGN(page_to_phys(resv_pg), PMD_SIZE) - page_to_phys(resv_pg);
+
 		resv_used = true;
-		r->va = page_address(resv_pg);
+		r->va = page_address(resv_pg) + skip;
 		r->size = ALIGN(size, SZ_2M);
 		memset(r->va, 0, r->size);
-		r->pa = page_to_phys(resv_pg);
+		r->pa = page_to_phys(resv_pg) + skip;
 		r->handle = (void *)((unsigned long)resv_pg | 2);	/* bit 1: the reservation, kept when freed */
 		return 0;
 	}
