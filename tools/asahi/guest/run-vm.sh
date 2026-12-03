@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
-# On an Asahi Linux host (an Apple Silicon Mac, on which the hosted system itself has not run: tools/asahi/README.md):
+# On an Asahi Linux host (an Apple Silicon Mac; the hosted system on the host itself: tools/asahi/README.md):
 # the xnulinux guest, arm64 Ubuntu with 4K pages under KVM, on the host's own QEMU and firmware (Fedora:
 # qemu-system-aarch64, edk2-aarch64). ssh: 127.0.0.1:2222, key ~/xnuvm/vmkey (tools/dgx-spark/guest/vm.sh).
 # CPUSET pins QEMU to host cores of one kind, so that every guest CPU is the same core (on an M1 Pro: 2-7, Firestorm).

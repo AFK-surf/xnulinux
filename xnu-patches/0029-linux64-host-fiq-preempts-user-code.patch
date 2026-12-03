@@ -1,0 +1,37 @@
+From: xnulinux
+Subject: [PATCH] linux64: the host's FIQ preempts user code as its IRQ does
+
+User code ran with FIQ masked, and the hosted vectors sent a FIQ from EL0 down the synchronous path, with the ESR of
+an earlier exception: on a host with a GIC no interrupt of Linux's is a FIQ, and neither was ever taken. With Apple's
+interrupt controller Linux's timer and its IPIs are FIQs: masked at EL0 they would wait for the next exception from
+user space, for as long as a program computes, and with them the host's tick and the hosted kernel's own timer.
+
+FIQ is unmasked at EL0 now, as IRQ is, and its vector is the IRQ one: an exception of the interrupt class, at which
+the host takes its interrupt (linux64_el0_exception). Written for a host this has not run on yet: on a host with a
+GIC nothing changes.
+---
+--- a/osfmk/arm64/cswitch.s
++++ b/osfmk/arm64/cswitch.s
+@@ -487,7 +487,7 @@
+ 	ldr		x10, [x0, SS64_PC]
+ 	msr		ELR_EL1, x10
+ 	ldr		w10, [x0, SS64_CPSR]
+-	orr		w10, w10, #0x40						// FIQ stays masked at EL0 while hosted; a (Linux) IRQ preempts user code
++	bic		w10, w10, #0x40						// FIQ is not masked at EL0 either: the host's interrupt, of either kind, preempts user code
+ 	msr		SPSR_EL1, x10
+ 	// the user's NEON/FP state (arm_context_t ns, right after ss): upcalls may let Linux schedule, which reuses the registers
+ 	add		x9, x0, NS64_Q0
+@@ -568,10 +568,10 @@
+ 	.align 7
+ 	b		Llinux64_el0_irq						// IRQ: the host's interrupt arrived while user code ran
+ 	.align 7
+-	.rept 2										// FIQ, SError
+-	b		Llinux64_el0_entry
++	b		Llinux64_el0_irq						// FIQ: the host's interrupt as well (its timer and IPIs, with Apple's interrupt controller)
++	.align 7
++	b		Llinux64_el0_entry						// SError
+ 	.align 7
+-	.endr
+ 	.rept 4										// lower EL, AArch32
+ 	b		.
+ 	.align 7
