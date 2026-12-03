@@ -2748,6 +2748,23 @@ static NSUInteger xcmDev_maxTex2D(id, SEL) { return 16384; }
 static NSUInteger xcmDev_maxTex3D(id, SEL) { return 2048; }
 static NSUInteger xcmDev_maxTexLayers(id, SEL) { return 2048; }
 static NSUInteger xcmDev_maxColorAtt(id, SEL) { return 8; }
+// Metal's MTLAddDevice sends -initLimits, and _MTLDevice's takes the device's limits from a table of its own, by
+// -featureProfile. macOS 15's has no entry for a profile of 0 and ends the process there ("failed assertion
+// _limits.maxColorAttachments > 0 at line 4218 in -[_MTLDevice initLimits]": WindowServer, at its first look for a
+// Metal device). It has entries for 6 to 11, the Apple GPU families' (an M4 Pro's own device answers 11), and for
+// 10000 to 10002, the Mac ones'. On macOS 15 the device answers 10002, and its own limits (fillBaseLimits) go over
+// the table's once Metal has put that there. Other versions get what they got before: 0, and Metal's -initLimits alone.
+static bool xcmLimitsFromProfile(void) {
+    static const bool yes = [NSProcessInfo processInfo].operatingSystemVersion.majorVersion == 15;
+    return yes;
+}
+static NSUInteger xcmDev_featureProfile(id, SEL) { return xcmLimitsFromProfile() ? 10002 : 0; }
+static void fillBaseLimits(id device);
+static void xcmDev_initLimits(id self, SEL sel) {
+    Method metals = class_getInstanceMethod(objc_getClass("_MTLDevice"), sel);
+    if (metals) ((void (*)(id, SEL))method_getImplementation(metals))(self, sel);
+    if (xcmLimitsFromProfile()) fillBaseLimits(self);
+}
 static NSUInteger xcmDev_maxTGMem(id, SEL) { return 32768; }
 static NSUInteger xcmDev_minLinearAlign(id, SEL, MTLPixelFormat) { return 16; }
 static NSUInteger xcmDev_minTileAlign(id, SEL, MTLPixelFormat) { return 16; }
@@ -3877,6 +3894,8 @@ static Class createBackendDeviceClass(void) {
             {"maxTextureDepth3D", (IMP)xcmDev_maxTex3D, "Q16@0:8"},
             {"maxTextureLayers", (IMP)xcmDev_maxTexLayers, "Q16@0:8"},
             {"maxColorAttachments", (IMP)xcmDev_maxColorAtt, "Q16@0:8"},
+            {"featureProfile", (IMP)xcmDev_featureProfile, "Q16@0:8"},
+            {"initLimits", (IMP)xcmDev_initLimits, "v16@0:8"},
             {"maxViewportCount", (IMP)xcmDev_maxViewportCount, "Q16@0:8"},
             {"maxArgumentBufferSamplerCount", (IMP)xcmDev_maxArgBufSamplers, "Q16@0:8"},
             {"maxThreadgroupMemoryLength", (IMP)xcmDev_maxTGMem, "Q16@0:8"},

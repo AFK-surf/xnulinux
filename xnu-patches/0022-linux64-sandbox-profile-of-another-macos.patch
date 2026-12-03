@@ -1,0 +1,55 @@
+From: xnulinux
+Subject: [PATCH] linux64: a program whose Sandbox profile is another macOS's can run without one
+
+The collection links Apple's kexts of one macOS build, Sandbox among them, and the system disk can be another build's.
+A Sandbox profile is compiled in user space, by the disk's libsandbox, into a form its own macOS's Sandbox reads: the
+Sandbox of macOS 27.2 refuses the profile a macOS 15.6.1 program hands it (__mac_syscall "Sandbox", call 0: EINVAL).
+The program takes that as fatal ("sandbox_init failed Invalid argument"); the first one is applekeystored, and the
+kernel panics on its exit.
+
+With boot-arg linux64_sandbox_lax=1 a refused profile is no error: the program goes on without one, as a program
+that never asked for a sandbox does. Without the boot-arg nothing changes. The first 64 refused Sandbox calls are
+logged in both cases, with the call and the program, since the profile is not the only thing two builds can disagree on.
+
+diff --git a/security/mac_base.c b/security/mac_base.c
+index 280712d..67e6c6e 100644
+--- a/security/mac_base.c
++++ b/security/mac_base.c
+@@ -72,6 +72,7 @@
+ #include <stdarg.h>
+ #include <string.h>
+ #include <security/mac_internal.h>
++#include <pexpert/pexpert.h>
+ #include <security/mac_mach_internal.h>
+ #include <sys/param.h>
+ #include <sys/vnode.h>
+@@ -1617,6 +1618,29 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+ 	}
+ 
+ done:
++	/*
++	 * LINUX64 (xnulinux): the collection's Sandbox is one macOS build's and the system disk can be another's. A profile
++	 * compiled by another macOS's libsandbox is refused here (EINVAL), and the program that asked takes that as fatal
++	 * (applekeystored ends, and the kernel panics on its exit). With boot-arg linux64_sandbox_lax=1 such a program runs
++	 * without a profile instead. The first refused calls are logged either way, with who made them.
++	 */
++	if (error != 0 && strcmp(target, "Sandbox") == 0) {
++		static int lax = -1;
++		static int logged;
++		if (lax < 0) {
++			int v = 0;
++			(void)PE_parse_boot_argn("linux64_sandbox_lax", &v, sizeof(v));
++			lax = v != 0;
++		}
++		if (logged < 64) {
++			logged++;
++			kprintf("linux64: Sandbox call %d from pid %d %s: error %d%s\n", uap->call, proc_pid(p), p->p_comm, error,
++			    (lax && uap->call == 0 && error == EINVAL) ? ", runs without a profile" : "");
++		}
++		if (lax && uap->call == 0 && error == EINVAL) {
++			error = 0;
++		}
++	}
+ 	return error;
+ }
+ 
