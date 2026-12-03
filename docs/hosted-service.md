@@ -121,9 +121,11 @@ Apple's installer (`tart` or another Virtualization.framework installer).
    ```
    It downloads only `kernelcache.release.vma2` from Apple's macOS 27.2 IPSW (HTTP range requests, about 81 MB, not the
    whole IPSW) and checks its sha256 against `kit.json`. It then links the Apple kexts the kit names (31, 72 with their dependencies) with our kernel
-   and kexts using `scripts/kclink`, and installs the result as `/lib/firmware/xnu/kc-apple.bin`. A local IPSW, its URL,
-   the IM4P or an unpacked kernelcache can be given as a second argument instead. The output is the same byte for byte
-   on every machine.
+   and kexts using `scripts/kclink`, and installs the result as `/lib/firmware/xnu/kc-apple.bin`. The adjacent
+   `kc-apple.bin.corecrypto.sha256` holds the SHA-256 of corecrypto's loaded segments before EL0 instruction patching.
+   On a pure EL0 host, the operator can pass that value explicitly as the `el0_fips_sha256` module parameter for
+   this collection. A local IPSW, its URL, the IM4P or an unpacked kernelcache can be given as a second argument
+   instead. The output is the same byte for byte on every machine.
 2. **System disk: Apple's installer, on a Mac.** Install macOS from Apple's IPSW into a Virtualization.framework
    disk (`tart create NAME --from-ipsw …`), then run `SRC=~/.tart/vms/NAME/disk.img scripts/mk-macvm-disk.sh` (it works on an APFS clone of it). It merges the
    OS cryptex into the system volume (`docs/production.md` §3), adds to the Data volume: the local user and automatic login, the Metal plugin (§2.4), the
