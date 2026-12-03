@@ -192,9 +192,18 @@ without it) serves the Mac's GPU (Honeykrisp) to the hosted Venus driver, `GPU=a
 window with its picture on `Virtio-GPU Venus (Apple M1 Pro (G13S C0))`. `xnudrmd` took the host's pages for 4 KiB
 ones when it listed a mapping's physical ranges (fki answers one address a page of the host's): every client's first
 mapping came out as 36 ranges of which 27 were not addresses, and the hosted driver's `vkCreateInstance` failed
-(`Venus backend open failed (device open: OutOfMemory(Host))`, then lavapipe). Open there: the hosted system stops
-at the login window where it logged in by itself before, and WindowServer's pipelines that need framebuffer fetch
-are refused (`newRenderPSO failed ... Unsupported { feature: FramebufferFetch`).
+(`Venus backend open failed (device open: OutOfMemory(Host))`, then lavapipe). 
+
+WindowServer then ended a second after the login (and the system waited at the login window): its first pipeline of
+a session blends into an extended-range attachment, which the Metal layer computes in the function over its own read
+of the attachment and builds only where that read is ordered, by the pixel interlock or rasterization-order color
+attachment access (`newRenderPSO failed ... Unsupported { feature: FramebufferFetch, needs: AnyOf(...)`, then Core
+Animation's `Metal failed to build render pipeline`). Honeykrisp has neither, and has
+`dynamicRenderingLocalRead`. `gpu/xnu-cpu-metal/patches/metal2vulkan/0009` takes such a device for one that orders
+the read when `METAL2VULKAN_TILE_ORDERED_INPUTS=1`, which the plugin sets where the file
+`/Library/GPUBundles/XnuCpuMetal.tile-ordered-inputs` exists. With it the login goes through and the desktop is drawn
+on the GPU (17 clients of `xnudrmd`, a render process each). Whether the GPU orders the overlapping fragments of one
+draw was not tested, nor how fast any of it is; the desktop picture is the plain yellow of the CPU renderer's runs.
 
 ## Open
 

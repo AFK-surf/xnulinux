@@ -1,0 +1,84 @@
+From: xnulinux
+Subject: [PATCH] input attachments of a tile-based renderer taken for ordered ones, on request
+
+A blend into an extended-range attachment is the function's own, over its read of the attachment, and that read has
+to come after every earlier fragment's write of the pixel: the pixel interlock or rasterization-order color attachment
+access. Mesa's driver for Apple's GPUs offers neither, and WindowServer's first pipeline of a login session is such a
+blend ("Unsupported { feature: FramebufferFetch ..."), at which Core Animation ends the process.
+
+With METAL2VULKAN_TILE_ORDERED_INPUTS=1 a device with dynamicRenderingLocalRead and neither of the two is taken for
+one that orders an input attachment's read: the blend over the input attachment is built, with the barrier between
+draws of a device without the access, and nothing asks Vulkan for the access. A tile-based renderer that reads the
+tile's own color orders the read by itself; on a device that does not, the overlapping fragments of one draw blend in
+no order. Without the variable nothing changes.
+---
+--- a/crates/metal2vulkan/src/device/derive.rs
++++ b/crates/metal2vulkan/src/device/derive.rs
+@@ -302,7 +302,11 @@
+         output_viewport_index: has(VkFeature::ShaderOutputViewportIndex),
+         clip_distance: has(VkFeature::ShaderClipDistance),
+         cull_distance: has(VkFeature::ShaderCullDistance),
+-        rasterization_order_color_access: has(VkFeature::RasterizationOrderColorAttachmentAccess),
++        // (or taken for it: `env_vars::tile_ordered_inputs`)
++        rasterization_order_color_access: has(VkFeature::RasterizationOrderColorAttachmentAccess)
++            || (crate::env_vars::tile_ordered_inputs()
++                && has(VkFeature::DynamicRenderingLocalRead)
++                && !has(VkFeature::FragmentShaderPixelInterlock)),
+         dynamic_rendering_local_read: has(VkFeature::DynamicRenderingLocalRead),
+         vertex_attribute_divisor: has(VkFeature::VertexAttributeInstanceRateDivisor),
+         vertex_attribute_zero_divisor: has(VkFeature::VertexAttributeInstanceRateZeroDivisor),
+--- a/crates/metal2vulkan/src/env_vars.rs
++++ b/crates/metal2vulkan/src/env_vars.rs
+@@ -6,6 +6,19 @@
+ 
+ use std::ffi::OsString;
+ 
++/// `METAL2VULKAN_TILE_ORDERED_INPUTS=1`: take a device that has `dynamicRenderingLocalRead` and neither
++/// rasterization-order color attachment access nor the pixel interlock for one whose input attachment reads are
++/// ordered after every earlier fragment of the pixel, as a tile-based renderer that reads the tile's own color does
++/// (Apple's GPUs under Mesa's driver, which offers neither feature). The blends and merges the function computes over
++/// its own read (`lower::fragment::fetch::unordered_extended_fetch`) are then built, over the input attachment, with
++/// the barrier between draws of a device without the access, and no pipeline or subpass asks for the access. Unlike
++/// the other variables this one changes what the library compiles: on a device that does not order such a read, the
++/// overlapping fragments of one draw blend in no order. Read once.
++pub fn tile_ordered_inputs() -> bool {
++    static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *SET.get_or_init(|| std::env::var_os("METAL2VULKAN_TILE_ORDERED_INPUTS").is_some_and(|v| v == "1"))
++}
++
+ /// One row in the documented registry. `default`/`effect` are for `--help` only.
+ pub struct EnvVar {
+     pub name: &'static str,
+--- a/crates/metal2vulkan/src/pipeline/link/graphics.rs
++++ b/crates/metal2vulkan/src/pipeline/link/graphics.rs
+@@ -747,7 +747,8 @@
+         dynamic_states,
+         // Ordered wherever the device can order the reads.
+         rasterization_order_attachment_access: !input_attachments.is_empty()
+-            && p.fields().fragment.rasterization_order_color_access,
++            && p.fields().fragment.rasterization_order_color_access
++            && !crate::env_vars::tile_ordered_inputs(),
+         input_attachments,
+         max_vertex_amplification_count,
+         declares_layer,
+--- a/crates/metal2vulkan-runtime/src/framebuffer_fetch.rs
++++ b/crates/metal2vulkan-runtime/src/framebuffer_fetch.rs
+@@ -139,7 +139,7 @@
+ /// Whether `profile`'s input attachment form reads in rasterization order: its subpasses and
+ /// pipelines take rasterization-order color attachment access.
+ pub(crate) fn inputs_in_raster_order(profile: &DeviceProfile) -> bool {
+-    profile.fragment().rasterization_order_color_access
++    profile.fragment().rasterization_order_color_access && !metal2vulkan::env_vars::tile_ordered_inputs()
+ }
+ 
+ /// Whether `profile`'s input attachment form is ordered between draws alone, by the barrier a draw
+@@ -148,7 +148,8 @@
+ /// `fragmentShaderPixelInterlock`.
+ pub(crate) fn inputs_between_draws(profile: &DeviceProfile) -> bool {
+     let fragment = profile.fragment();
+-    !fragment.rasterization_order_color_access && !fragment.pixel_interlock
++    (!fragment.rasterization_order_color_access || metal2vulkan::env_vars::tile_ordered_inputs())
++        && !fragment.pixel_interlock
+ }
+ 
+ /// Whether a render pass on `profile` of `samples` samples, fetching through input attachments
