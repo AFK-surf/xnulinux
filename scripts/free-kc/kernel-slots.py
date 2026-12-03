@@ -24,7 +24,6 @@ written, and the exit status is 1, for a kernel that does not fit.
 import json, struct, sys
 from pathlib import Path
 
-KB = 0xfffffff007004000   # the collection's first byte, where the kernel is linked (mk-template.py's BASE)
 PAGE, MARGIN = 0x4000, 0x10000
 GROWS = ('__TEXT', '__DATA_CONST', '__TEXT_EXEC', '__DATA', '__BOOTDATA')   # segments given MARGIN of room to grow
 MOVE = '-Wl,-rename_section,__TEXT,__cstring,__TEXT_EXEC,__cstring'   # the kernel's strings are linked into __TEXT_EXEC
@@ -42,13 +41,16 @@ class Once(argparse.Action):
         setattr(namespace, self.dest, Path(value))
 
 
-parser = argparse.ArgumentParser(usage='kernel-slots.py LAYOUT.json KERNEL.macho [--write k27/segaddrs.sh] [--kernelcache KERNELCACHE]')
+parser = argparse.ArgumentParser(usage='kernel-slots.py LAYOUT.json KERNEL.macho [--write k27/segaddrs.sh] [--kernelcache KERNELCACHE] [--link-address ADDRESS]')
 parser.add_argument('layout', type=Path)
 parser.add_argument('kernel', type=Path)
 parser.add_argument('--write', action=Once)
 parser.add_argument('--kernelcache', action=Once)
+# the collection's first byte, where the kernel is linked (mk-template.py's BASE): 64 GiB lower for a host with 16 KiB
+# pages (xnu-patches/16k/0001)
+parser.add_argument('--link-address', type=lambda s: int(s, 16), default=0xfffffff007004000)
 opts = parser.parse_args()
-write, kernelcache = opts.write, opts.kernelcache
+write, kernelcache, KB = opts.write, opts.kernelcache, opts.link_address
 layout, kernel = json.loads(opts.layout.read_text()), opts.kernel.read_bytes()
 num = lambda s: int(s, 16)   # noqa: E731
 up = lambda v: -(-v // PAGE) * PAGE   # noqa: E731

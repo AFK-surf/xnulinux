@@ -462,7 +462,7 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 
 	if (err)
 		return err;
-	if (carve_mb && !carve_used && ALIGN(size, SZ_2M) <= carve_mb << 20 && !(carve_base & (SZ_2M - 1))) {
+	if (carve_mb && !carve_used && ALIGN(size, SZ_2M) <= carve_mb << 20 && !(carve_base & (PMD_SIZE - 1))) {
 		unsigned long clen = ALIGN(size, SZ_2M);
 		void *va;
 
@@ -543,26 +543,60 @@ void fki_contig_free(struct fki_region *r)
 }
 EXPORT_SYMBOL(fki_contig_free);
 
+unsigned int fki_page_shift(void)
+{
+	return PAGE_SHIFT;
+}
+EXPORT_SYMBOL(fki_page_shift);
+
+unsigned long fki_stack_align(void)
+{
+	return 2 * THREAD_SIZE;	/* the entry code's test is of bit THREAD_SHIFT of sp */
+}
+EXPORT_SYMBOL(fki_stack_align);
+
 /* ---- top foreign window ---- */
 
-static bool fki_window_format_supported(void)
-{
-	u64 tcr;
+/*
+ * The TTBR1 formats the window supports, read from TCR_EL1 (the runtime truth: a 52-bit build booted with
+ * arm64.nolva has fewer levels than CONFIG_PGTABLE_LEVELS says). The window's descriptors go into a level-1 table:
+ * - 4K granule, 48-bit VA, 4 levels: L0 has 512 entries and the window's L1 hangs off the top one, L0[511]; an
+ *   L1 entry maps 1 GiB.
+ * - 16K granule, 48-bit VA, 4 levels: L0 has 2 entries and the window's L1 hangs off the top one, L0[1]; an L1
+ *   entry maps 64 GiB.
+ * - 16K granule, 47-bit VA, 3 levels: TTBR1 points at the L1 table itself, which always exists.
+ */
 
-	if (PAGE_SIZE != SZ_4K)
+static bool fki_window_format(unsigned int *va_bits)
+{
+	u64 tcr = read_sysreg(tcr_el1);
+	u64 tg1;
+
+	if (tcr & BIT_ULL(59))	/* TCR_EL1.DS: 52-bit output addresses (FEAT_LPA2) */
 		return false;
-	tcr = read_sysreg(tcr_el1);
-	if ((tcr & TCR_TG1_MASK) != TCR_TG1_4K)
+	if (PAGE_SIZE == SZ_4K)
+		tg1 = TCR_TG1_4K;
+	else if (PAGE_SIZE == SZ_16K)
+		tg1 = TCR_TG1_16K;
+	else
 		return false;
-	if ((tcr & TCR_T1SZ_MASK) != TCR_T1SZ(48))
+	if ((tcr & TCR_TG1_MASK) != tg1)
 		return false;
-	if (tcr & BIT_ULL(59))	/* TCR_EL1.DS: 52-bit output addresses with 4K pages (FEAT_LPA2) */
+	if ((tcr & TCR_T1SZ_MASK) == TCR_T1SZ(48))
+		*va_bits = 48;
+	else if (PAGE_SIZE == SZ_16K && (tcr & TCR_T1SZ_MASK) == TCR_T1SZ(47))
+		*va_bits = 47;
+	else
 		return false;
 	return true;
 }
 
 int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa)
 {
+	/* each table level resolves PAGE_SHIFT - 3 bits; the root is L1 when the VA leaves fewer than that above it */
+	const unsigned int bits = PAGE_SHIFT - 3, l0_shift = PAGE_SHIFT + 3 * bits;
+	const u64 oa_mask = GENMASK_ULL(47, PAGE_SHIFT);
+	unsigned int va_bits, top;
 	u64 ttbr1, l0_pa, e;
 	u64 *l0;
 	pgd_t *pgdp;
@@ -572,27 +606,33 @@ int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa)
 
 	if (!l1_va || !l1_pa)
 		return -EINVAL;
-	if (!fki_window_format_supported()) {
-		pr_err("fki: unsupported TTBR1 page-table format (need 4K pages, 4-level 48-bit VA, no LPA2)\n");
+	if (!fki_window_format(&va_bits)) {
+		pr_err("fki: unsupported TTBR1 page-table format (need 4K pages with a 48-bit VA, or 16K pages with a 47- or 48-bit VA; no LPA2)\n");
 		return -EOPNOTSUPP;
 	}
-	if ((va >> 48) != 0xffffUL)
+	if ((va >> va_bits) != (~0UL >> va_bits))
 		return -EINVAL;
 
 	ttbr1 = read_sysreg(ttbr1_el1) & GENMASK_ULL(47, 1);
-	l0_pa = ttbr1 & ~0xfffULL;
+	l0_pa = ttbr1 & oa_mask;
 	l0 = phys_to_virt(l0_pa);
-	idx = (va >> 39) & 511;
+	if (va_bits <= l0_shift) {	/* no L0: the root is the L1 table */
+		*l1_pa = l0_pa;
+		*l1_va = (unsigned long long *)l0;
+		return 0;
+	}
+	top = (1U << (va_bits - l0_shift)) - 1;
+	idx = (va >> l0_shift) & top;
 
 	e = READ_ONCE(l0[idx]);
 	if ((e & P4D_TYPE_MASK) == P4D_TYPE_TABLE) {
-		*l1_pa = e & GENMASK_ULL(47, 12);
+		*l1_pa = e & oa_mask;
 		*l1_va = phys_to_virt(*l1_pa);
 		return 0;
 	}
 	if (e != 0)
 		return -EBUSY;
-	if (idx != 511) {
+	if (idx != top) {
 		pr_err("fki: refusing to allocate TTBR1 L1 table outside top L0 slot (L0[%u])\n", idx);
 		return -EOPNOTSUPP;
 	}
@@ -623,9 +663,10 @@ int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa)
 	e = READ_ONCE(l0[idx]);
 	if ((e & P4D_TYPE_MASK) != P4D_TYPE_TABLE)
 		return e ? -EBUSY : -EIO;
-	*l1_pa = e & GENMASK_ULL(47, 12);
+	*l1_pa = e & oa_mask;
 	*l1_va = phys_to_virt(*l1_pa);
 	pr_info("fki: Linux allocated L1 table at phys %#llx for TTBR1 L0[%u]\n", *l1_pa, idx);
+
 	return 0;
 }
 EXPORT_SYMBOL(fki_window_l1);
@@ -794,18 +835,24 @@ int fki_arch_init(void)
 
 	/*
 	 * These hosts are refused here, before a foreign kernel can be started on them (docs/hosted-service.md, 2.1):
-	 * - Linux at EL2, a bare-metal kernel with VHE. The foreign kernel is entered at Linux's own exception level and is
-	 *   built for EL1. kvm-arm.mode=nvhe on the command line keeps Linux at EL1; a guest is always there.
+	 * - 64 KB pages. The foreign kernel's own tables, which the hardware walks from Linux's (fki_window_l1), are
+	 *   built for the host's granule (fki_page_shift), and a foreign kernel is built for 4 KB or for 16 KB.
 	 * - no pointer authentication. fki_enter() switches the keys whatever fki_caps() said: without FEAT_PAuth (or with
 	 *   it hidden from this kernel) those registers are an undefined instruction, taken in the kernel with interrupts
 	 *   off on the first entry.
-	 * - 52-bit addresses with 4K pages (FEAT_LPA2). Descriptor bits 9:8 are then output address bits 51:50, where the
-	 *   foreign kernel's descriptors keep their shareability, and with a 52-bit VA Linux's tables have five levels,
-	 *   where fki_window_l1() reads four. arm64.nolva on the command line keeps Linux at 48 bits.
+	 * - 52-bit addresses (FEAT_LPA2). Descriptor bits 9:8 are then output address bits 51:50, where the foreign
+	 *   kernel's descriptors keep their shareability, and with a 52-bit VA Linux's tables have a level more than
+	 *   fki_window_l1() reads. arm64.nolva on the command line keeps Linux at 48 bits.
 	 * - stage 1 permission indirection (FEAT_S1PIE), when Linux has turned it on (TCR2_EL1.PIE). PIR_EL1 then decides
 	 *   what the foreign kernel's descriptors allow, by Linux's encoding: the bootstrap window's blocks (UXN, no DBM)
 	 *   are Linux's read-only kernel text there, and the image copy into them faults.
+	 * Linux at EL2 (a bare-metal kernel, which is there with VHE) is not refused. The foreign kernel is entered at
+	 * Linux's own exception level, and with VHE the EL1 registers it names are EL2's, as they are for Linux.
 	 */
+	if (PAGE_SHIFT != 12 && PAGE_SHIFT != 14) {
+		pr_err("fki: this kernel has %lu KB pages: a foreign kernel's own tables, plugged into Linux's, are 4 KB or 16 KB ones\n", PAGE_SIZE >> 10);
+		return -ENODEV;
+	}
 	if (read_sysreg(tcr_el1) & FKI_TCR_DS) {
 		pr_err("fki: this kernel uses 52-bit addresses (FEAT_LPA2) and a foreign kernel's page tables have 48: boot with arm64.nolva\n");
 		return -ENODEV;
@@ -815,10 +862,8 @@ int fki_arch_init(void)
 		pr_err("fki: stage 1 permission indirection (FEAT_S1PIE) is on, and a foreign kernel's descriptors use the permission bits it reinterprets\n");
 		return -ENODEV;
 	}
-	if (is_kernel_in_hyp_mode()) {
-		pr_err("fki: Linux runs at EL2 (VHE) here and a foreign kernel needs it at EL1: boot with kvm-arm.mode=nvhe, or use a guest\n");
-		return -ENODEV;
-	}
+	if (is_kernel_in_hyp_mode())
+		pr_info("fki: Linux runs at EL2 (VHE): the foreign kernel is entered there, its EL1 registers are EL2's\n");
 	if (!system_supports_address_auth()) {
 		pr_err("fki: no pointer authentication (FEAT_PAuth) on this CPU, or this kernel does not use it: the foreign kernel's entry switches its keys\n");
 		return -ENODEV;

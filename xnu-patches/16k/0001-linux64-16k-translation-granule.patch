@@ -1,0 +1,98 @@
+From: xnulinux
+Subject: [PATCH] linux64: the kernel of a host with 16 KiB pages
+
+The hosted kernel's tables hang under the host's own top table (docs/m2.md), so they are of the host's translation
+granule. On a host with 16 KiB pages (an Apple Silicon Mac under Linux) that is the granule XNU has on a Mac: the
+board's header says so, and XNU's own 16 KiB tables, kernel and user, are what is built.
+
+An L1 entry then spans 64 GiB, and the host has the last one of its top table (its fixmap) where XNU by itself has
+its kernel. The kernel's range, its link address and its low globals are 64 GiB lower: the kernel in the entry before
+the last, what is below it in the one before that.
+
+This patch is applied only where the kernel is built for such a host (scripts/vm-xnu-rebuild.sh, which also gives the
+build that link address).
+---
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -547,7 +547,7 @@
+ _Static_assert((ARM64_MAX_OFFSET_DEVICE_SMALL > ARM64_MIN_MAX_ADDRESS) && (ARM64_MAX_OFFSET_DEVICE_SMALL <= MACH_VM_MAX_ADDRESS),
+     "Small device address space size outside allowable range");
+ 
+-#  if defined(XNU_TARGET_OS_OSX) || !__ARM_16K_PG__   /* LINUX64: macOS userland gets the whole 47-bit space by default */
++#  if defined(XNU_TARGET_OS_OSX) || __ARM_16K_PG__   /* LINUX64: macOS userland gets the whole 47-bit space by default */
+ SECURITY_READ_ONLY_LATE(vm_map_offset_t) arm64_pmap_max_offset_default = MACH_VM_MAX_ADDRESS;
+ #  else
+ SECURITY_READ_ONLY_LATE(vm_map_offset_t) arm64_pmap_max_offset_default = 0x0;
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -239,7 +239,7 @@
+ #if defined(ARM_LARGE_MEMORY)
+ #define LOW_GLOBAL_BASE_ADDRESS 0xfffffe0000000000ULL
+ #else /* defined(ARM_LARGE_MEMORY) */
+-#define LOW_GLOBAL_BASE_ADDRESS 0xfffffff000000000ULL
++#define LOW_GLOBAL_BASE_ADDRESS 0xffffffe000000000ULL    /* LINUX64, 16 KiB pages: 64 GiB lower, as the kernel (vm_param.h) */
+ #endif /* defined(ARM_LARGE_MEMORY) */
+ 
+ /*
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1963,8 +1963,8 @@
+ 		 * Pure EL0 host: the physmap is the host's permanent linear mapping of DRAM (2 MiB frames), which
+ 		 * xnu.ko puts at LINUX64_EL0_APERTURE_VA: no slide, the host chose the address.
+ 		 */
+-		_Static_assert(LINUX64_EL0_APERTURE_VA == VM_MIN_KERNEL_ADDRESS, "the EL0 host's aperture starts the kernel's window");
+-		physmap_base = LINUX64_EL0_APERTURE_VA;
++		/* (16 KiB pages: no EL0 host has them, and LINUX64_EL0_APERTURE_VA is the 4 KiB kernel's window) */
++		physmap_base = VM_MIN_KERNEL_ADDRESS;
+ 	}
+ 
+ #if XNU_MONITOR
+--- a/osfmk/mach/arm/vm_param.h
++++ b/osfmk/mach/arm/vm_param.h
+@@ -149,8 +149,11 @@
+ #undef MACH_VM_MAX_ADDRESS_RAW
+ #define MACH_VM_MAX_ADDRESS_RAW 0x00007FFFFE000000ULL
+ #endif /* defined(XNU_PLATFORM_iPhoneOS) && EXTENDED_USER_VA_SUPPORT */
+-#if !__ARM_16K_PG__ && !defined(XNU_PLATFORM_MacOSX)
+-/* LINUX64 (xnulinux): 4 KiB user pmaps span 47 bits (pmap_pt_attr_4k_user), the macOS layout its userland expects */
++#if !defined(XNU_PLATFORM_MacOSX)
++/*
++ * LINUX64 (xnulinux): user pmaps span 47 bits, the macOS layout its userland expects (with 16 KiB pages they are XNU's
++ * own, from an L1 root: with the 39 bits above, nano malloc could not reserve its zone and some fifty programs ended)
++ */
+ #undef MACH_VM_MAX_ADDRESS_RAW
+ #define MACH_VM_MAX_ADDRESS_RAW 0x00007FFFFE000000ULL
+ #endif
+@@ -260,10 +263,15 @@
+ #define VM_KERNEL_POINTER_SIGNIFICANT_BITS  38
+ #define VM_MIN_KERNEL_ADDRESS   ((vm_address_t) (0ULL - GiB(144)))
+ #else /* defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR) */
+-#define VM_KERNEL_POINTER_SIGNIFICANT_BITS  37
+-#define VM_MIN_KERNEL_ADDRESS   ((vm_address_t) 0xffffffe000000000ULL)
++/*
++ * LINUX64 (xnulinux), a host with 16 KiB pages: an L1 entry spans 64 GiB, and the host has the last one of its top
++ * table (its fixmap), where the range above has the kernel. The whole range is 64 GiB lower: the kernel (linked at
++ * 0xffffffe007004000 by scripts/vm-xnu-rebuild.sh) in the entry before the last, what is below it in the one before that.
++ */
++#define VM_KERNEL_POINTER_SIGNIFICANT_BITS  38
++#define VM_MIN_KERNEL_ADDRESS   ((vm_address_t) 0xffffffd000000000ULL)
+ #endif /* defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR) */
+-#define VM_MAX_KERNEL_ADDRESS   ((vm_address_t) 0xfffffffbffffffffULL)
++#define VM_MAX_KERNEL_ADDRESS   ((vm_address_t) 0xffffffebffffffffULL)
+ 
+ #endif // ARM_LARGE_MEMORY
+ 
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -22,6 +22,11 @@
+ #define __ARM_VFP__               4
+ #define __ARM_COHERENT_CACHE__    1
+ #define __ARM_DEBUG__             7
++/*
++ * LINUX64 (xnulinux), a host with 16 KiB pages: the kernel's tables hang under the host's own, so they are of its
++ * translation granule. That is the one XNU has on a Mac.
++ */
++#define __ARM_16K_PG__            1
+ #define __ARM64_PMAP_SUBPAGE_L1__ 1
+ 
+ /* Explicit native ARMv8.1+ bring-up; the original A53 target has no PAN. */

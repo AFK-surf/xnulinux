@@ -1,0 +1,60 @@
+From: xnulinux
+Subject: [PATCH] linux64: kernel stacks where the host's exception entry takes them, for the host's stack size
+
+An exception on an XNU kernel stack is taken by Linux's vectors, whose stack-overflow check is one bit of sp: the one
+that is clear all over a Linux stack, which is THREAD_SIZE bytes on a boundary of twice that. XNU's stacks were put
+on 32 KiB boundaries, for a host whose stacks are 16 KiB. A host with stacks of 32 KiB (Linux 7.2 on arm64 with
+16 KiB pages) took the first page fault on an XNU stack for an overflow ("Insufficient stack space to handle
+exception!", then its panic), with the kernel in OSKext::initWithPrelinkedInfoDict.
+
+The boundary is linux64_stack_align now, which the host writes before arm_init (fki_stack_align: twice its stacks'
+size), and a stack that is longer than half of it is a panic at its allocation, not a host panic at its first fault.
+LINUX64_ABI_VERSION 9.
+---
+--- a/osfmk/kern/stack.c
++++ b/osfmk/kern/stack.c
+@@ -188,20 +188,25 @@
+ 
+ /*
+  * LINUX64 (xnulinux): an exception taken on an XNU kernel stack enters Linux's vectors, whose overflow check wants
+- * bit THREAD_SHIFT (14) of sp clear, as on Linux's 2*THREAD_SIZE-aligned stacks. Hosted, each stack starts on a
+- * 32 KiB boundary. The allocation's mask aligns the address after its first guard page (kernel_memory_allocate with
+- * KMA_GUARD_FIRST: the start plus one page is 32 KiB aligned), so the stack sits one page plus 32 KiB above the start
+- * (the two guard pages, then unused wired pages, then the stack, then the upper guard page), for any page size.
++ * bit THREAD_SHIFT of sp clear, as on Linux's 2*THREAD_SIZE-aligned stacks. Hosted, each stack starts on a boundary
++ * of linux64_stack_align bytes: twice the size of the host's own stacks, which the host writes here before arm_init
++ * (32 KiB for its stacks of 16 KiB; a host with stacks of 32 KiB took the first fault on an XNU stack for an
++ * overflow, "Insufficient stack space to handle exception!"). The allocation's mask aligns the address after its first
++ * guard page (kernel_memory_allocate with KMA_GUARD_FIRST: the start plus one page is on that boundary), so the stack
++ * sits one page plus that many bytes above the start (the two guard pages, then unused wired pages, then the stack,
++ * then the upper guard page), for any page size.
+  */
++unsigned int linux64_stack_align = 0x8000;
++
+ static inline vm_offset_t
+ linux64_stack_lead(void)
+ {
+-	return linux64_hook ? ptoa(1) + 0x8000 : ptoa(2);
++	return linux64_hook ? ptoa(1) + linux64_stack_align : ptoa(2);
+ }
+ static inline vm_offset_t
+ linux64_stack_mask(void)
+ {
+-	return linux64_hook ? (stack_addr_mask | 0x7fff) : stack_addr_mask;
++	return linux64_hook ? (stack_addr_mask | (linux64_stack_align - 1)) : stack_addr_mask;
+ }
+ 
+ static vm_offset_t
+@@ -246,8 +251,10 @@
+ 		 */
+ 
+ 		stack += linux64_stack_lead();
+-		if (linux64_hook && (stack & 0x7fff)) {	/* Linux would take an exception on it for a stack overflow */
+-			panic("linux64: kernel stack %p is not on a 32 KiB boundary", (void *)stack);
++		if (linux64_hook && ((stack & (linux64_stack_align - 1)) || kernel_stack_size > linux64_stack_align / 2)) {
++			/* Linux would take an exception on it for a stack overflow */
++			panic("linux64: kernel stack %p of %lu bytes is not in the lower half of a block of %u",
++			    (void *)stack, (unsigned long)kernel_stack_size, linux64_stack_align);
+ 		}
+ 	}
+ 	return stack;
