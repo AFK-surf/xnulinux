@@ -8,7 +8,7 @@
       rclick [X Y]      right click
       drag X1 Y1 X2 Y2  left-button drag
       scroll N          wheel N notches (the event system scales them by their rate; with natural scrolling, positive: down)
-      scrollpx X Y      scroll by pixels, right and down positive (XnuInput's scroll service: exact, as a trackpad's)
+      scrollpx X Y      scroll by pixels (XnuInput's scroll service: pixel-precise, unaccelerated; with natural scrolling, positive: right/down)
       type TEXT         type TEXT (US layout)
       key NAME...       press and release keys together (e.g. key cmd space, key return, key cmd ,)
       sleep SECONDS
@@ -113,7 +113,7 @@ def main(argv):
                 step = max(-127, min(127, n))
                 d.ev(EV_REL, 8, step); d.syn(); n -= step
         elif cmd == 'scrollpx':
-            x, y = int(float(argv[i]) * 3), int(float(argv[i + 1]) * 3); i += 2   # 120 units a line of 40 pixels
+            x, y = int(round(float(argv[i]) * 3)), int(round(float(argv[i + 1]) * 3)); i += 2   # 3 units/px (120 = 40 px); positive = right/down with natural scrolling
             d.ev(EV_KEY, 0x14a, 1); d.syn()                                      # BTN_TOUCH: a gesture
             if x:
                 d.ev(EV_REL, 0x0c, x)                                            # REL_HWHEEL_HI_RES

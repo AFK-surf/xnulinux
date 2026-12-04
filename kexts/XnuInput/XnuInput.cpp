@@ -11,6 +11,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <IOKit/hid/IOHIDDevice.h>
+#include <IOKit/hid/IOHIDEventServiceKeys.h>
 #include <IOKit/hidevent/IOHIDEventService.h>
 #include <kern/thread.h>
 
@@ -72,6 +73,10 @@ static_assert(sizeof(Event) == 8, "evdev record");
 
 int8_t clamp8(int32_t v) { return static_cast<int8_t>(v < -127 ? -127 : v > 127 ? 127 : v); }
 uint16_t clamp15(int32_t v) { return static_cast<uint16_t>(v < 0 ? 0 : v > 0x7fff ? 0x7fff : v); }
+IOFixed clampFixed(int64_t v)
+{
+  return static_cast<IOFixed>(v < -0x7fffffffLL ? -0x7fffffffLL : v > 0x7fffffffLL ? 0x7fffffffLL : v);
+}
 
 }  // namespace
 
@@ -108,36 +113,64 @@ IOReturn XnuHIDDevice::newReportDescriptor(IOMemoryDescriptor **descriptor) cons
   return *descriptor ? kIOReturnSuccess : kIOReturnNoMemory;
 }
 
-// Scrolling as a trackpad gives it. A HID wheel is no use for a viewer's two fingers: the event system scales a wheel by
-// how fast its reports come, not by what they say (one report 4 pixels, twenty in a third of a second 2400, whatever the
-// value in them), and the settings that turn that off did nothing here. This service dispatches scroll events itself:
-// fixed-point amounts, no acceleration, and the phases of a gesture (began, changed, ended), which swipes on a
-// notification or between pages wait for. Linux REL_WHEEL_HI_RES and REL_HWHEEL_HI_RES carry the amounts (120 a line),
-// BTN_TOUCH the gesture: down before its first scroll, up after its last.
+// Pixel-precise scrolling as a trackpad gives it. A HID wheel is no use for a viewer's two fingers: the event system
+// scales a wheel by how fast its reports come, not by what they say (one report 4 pixels, twenty in a third of a second
+// 2400, whatever the value in them), and the settings that turn that off did nothing here. This service dispatches
+// unaccelerated fixed-point scroll events directly, publishing HIDScrollResolution = 20<<16 so
+// IOHIDPointerEventTranslator marks them continuous (hasPreciseScrollingDeltas == YES, pointDeltaAxis = ceil(|delta| * 10)
+// in every app) while staying below 50<<16 so its scroll-consume accumulator stays off (clearThreshold == 0). Linux
+// REL_WHEEL_HI_RES and REL_HWHEEL_HI_RES carry 3 units per pixel (120 units = 40 px); BTN_TOUCH brackets the gesture
+// phases (began, changed, ended). WindowServer applies the guest's natural-scrolling setting
+// (com.apple.swipescrolldirection, on by default) after HID translation, so positive deltas scroll down/right with
+// natural scrolling on and invert if the guest disables it.
 class XnuScroll : public IOHIDEventService {
   OSDeclareDefaultStructors(XnuScroll)
 
+  OSString *fTransport = nullptr, *fManufacturer = nullptr, *fProduct = nullptr;
+  OSArray *fElements = nullptr;
+
 public:
-  bool handleStart(IOService *) override { return true; }
-  OSString *getTransport() override { return OSString::withCString("Virtual"); }
-  OSString *getManufacturer() override { return OSString::withCString("xnulinux"); }
-  OSString *getProduct() override { return OSString::withCString("xnulinux Scroll"); }
+  bool handleStart(IOService *provider) override
+  {
+    if (!IOHIDEventService::handleStart(provider))
+      return false;
+    fTransport = OSString::withCString("Virtual");
+    fManufacturer = OSString::withCString("xnulinux");
+    fProduct = OSString::withCString("xnulinux Scroll");
+    fElements = OSArray::withCapacity(1);
+    if (!fTransport || !fManufacturer || !fProduct || !fElements)
+      return false;
+    // > 18<<16 sets isContinuousScroll (pixel-precise deltas in every app); < 50<<16 keeps scrollConsume threshold 0.
+    setProperty(kIOHIDScrollResolutionKey, 20 << 16, 32);
+    setProperty(kIOHIDScrollAccelerationSupportKey, kOSBooleanFalse);
+    return true;
+  }
+  void free() override
+  {
+    OSSafeReleaseNULL(fTransport);
+    OSSafeReleaseNULL(fManufacturer);
+    OSSafeReleaseNULL(fProduct);
+    OSSafeReleaseNULL(fElements);
+    IOHIDEventService::free();
+  }
+  OSString *getTransport() override { return fTransport; }
+  OSString *getManufacturer() override { return fManufacturer; }
+  OSString *getProduct() override { return fProduct; }
   UInt32 getVendorID() override { return 0x1209; }
   UInt32 getProductID() override { return 0x5803; }
   UInt32 getLocationID() override { return 0x58550003; }
   UInt32 getPrimaryUsagePage() override { return kHIDPage_GenericDesktop; }
   UInt32 getPrimaryUsage() override { return kHIDUsage_GD_Mouse; }
-  OSArray *getReportElements() override { return OSArray::withCapacity(1); }
+  OSArray *getReportElements() override { return fElements; }
 
-  void scroll(int32_t x, int32_t y, IOOptionBits options)   // 120ths of a line
+  void scroll(int32_t x, int32_t y, IOOptionBits options)   // 3 units per pixel (120 units = 40 px)
   {
     AbsoluteTime now;
     clock_get_uptime(&now);
-    IOFixed fy = static_cast<IOFixed>(static_cast<int64_t>(y) * 65536 / 120), fx = static_cast<IOFixed>(static_cast<int64_t>(x) * 65536 / 120);
-    // An event that moves nothing is not dispatched, and a gesture whose end never arrives holds every later scroll
-    // (after a swipe on a notification nothing scrolled any more): the end carries the smallest amount there is.
-    if (!fx && !fy)
-      fy = 1;
+    // IOHIDPointerEventTranslator computes pointDelta = copysign(ceil(|delta| * 10), delta); truncating
+    // (units * 65536 / 30) toward zero lands in (px - 10/65536, px] so ceil recovers exact integer pixels.
+    IOFixed fy = clampFixed(static_cast<int64_t>(y) * 65536 / 30);
+    IOFixed fx = clampFixed(static_cast<int64_t>(x) * 65536 / 30);
     dispatchScrollWheelEventWithFixed(now, fy, fx, 0, options | kHIDDispatchOptionScrollNoAcceleration);
   }
 };
@@ -158,6 +191,7 @@ class XnuInput : public IOService {
   Event fEvents[64];
 
   XnuHIDDevice *makeDevice(Kind kind);
+  XnuScroll *makeScroll();
   void event(const Event &e);
   void report();
   void scrollReport();
@@ -187,6 +221,23 @@ XnuHIDDevice *XnuInput::makeDevice(Kind kind)
   return device;
 }
 
+XnuScroll *XnuInput::makeScroll()
+{
+  XnuScroll *scroll = OSTypeAlloc(XnuScroll);
+  if (!scroll)
+    return nullptr;
+  if (!scroll->init(nullptr) || !scroll->attach(this)) {
+    scroll->release();
+    return nullptr;
+  }
+  if (!scroll->start(this)) {
+    scroll->detach(this);
+    scroll->release();
+    return nullptr;
+  }
+  return scroll;
+}
+
 bool XnuInput::start(IOService *provider)
 {
   if (!IOService::start(provider))
@@ -196,15 +247,10 @@ bool XnuInput::start(IOService *provider)
       linuxToHid[hidToLinux[usage]] = static_cast<uint8_t>(usage);
   fKeyboard = makeDevice(Kind::keyboard);
   fTablet = makeDevice(Kind::tablet);
-  if (!fKeyboard || !fTablet) {
-    IOLog("XnuInput: cannot start the HID devices (keyboard %p, tablet %p)\n", fKeyboard, fTablet);
+  fScroll = makeScroll();
+  if (!fKeyboard || !fTablet || !fScroll) {
+    IOLog("XnuInput: cannot start the HID devices (keyboard %p, tablet %p, scroll %p)\n", fKeyboard, fTablet, fScroll);
     return false;
-  }
-  fScroll = OSTypeAlloc(XnuScroll);   // without it the wheel still scrolls
-  if (fScroll && !(fScroll->init(nullptr) && fScroll->attach(this) && fScroll->start(this))) {
-    IOLog("XnuInput: no scroll service\n");
-    fScroll->release();
-    fScroll = nullptr;
   }
   registerService();
   thread_t thread;
@@ -291,11 +337,6 @@ void XnuInput::report()
 // The frame's scrolling, with its place in the gesture.
 void XnuInput::scrollReport()
 {
-  if (!fScroll) {
-    fScrollX = fScrollY = 0;
-    fTouchDown = fTouchUp = false;
-    return;
-  }
   if (fTouchDown) {
     fTouchDown = false;
     fGesture = true;
