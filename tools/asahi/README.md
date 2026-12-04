@@ -1,8 +1,174 @@
-# xnulinux on an Asahi Linux host (Apple Silicon), in a KVM guest
+# xnulinux on an Asahi Linux host (Apple Silicon)
 
 What was set on one machine: a MacBook Pro (14-inch, M1 Pro, 16 GB) with Fedora Asahi Remix 44, Linux
 `7.2.12-402.asahi.fc44.aarch64+16k`, QEMU 10.2.2 and edk2 20260812. The addresses, sizes and CPU numbers are that
 machine's.
+
+## Running it on the host: Fedora Asahi Remix 44
+
+How the pieces are put in place and used on that machine, with the hosted system on Fedora itself (no guest at run
+time). The sections after this one are the record of how it got there. Three things need root (`sudo`): the boot
+entry, the start and the stop. Nothing is installed into the system: no module in `/lib/modules`, no service, and
+the default boot entry stays as it is.
+
+### What it takes
+
+- The Mac's own Fedora with the 16K kernel, and `kernel-16k-devel` of the same version (unpacked from its RPM is
+  enough: `rpm2cpio kernel-16k-devel-*.rpm | cpio -idm`, which gives `usr/src/kernels/$(uname -r)`).
+- A macOS system disk, `mac.img`, with the UUIDs of its volumes in `mac.conf` (`ROOT_UUID`, `BOOT_UUID`): made on
+  macOS by `scripts/mk-macvm-disk.sh` and carried over. The Mac runs one of the two systems at a time, so the disk is
+  made before Fedora is booted.
+- The kernel collection for 16K pages, `kc.bin`, and the disk's trust cache. The collection is built where the XNU
+  toolchain is, which here is the Ubuntu guest of "The guest" below (`guest/run-vm.sh`):
+  `XNU_PAGE=16384 AMFI_PLATFORM=15 JOBS=3 bash scripts/vm-xnu-rebuild.sh` leaves `out/k27/kc-k27.bin`
+  (`AMFI_PLATFORM` is the disk's macOS: 15 for the 15.6.1 disk). The guest attaches `mac.img` and takes most of the
+  Mac's memory: it is not run while the hosted system is.
+
+### The run's directory
+
+Everything of a run is in one directory, `~/xnuvm/host`, beside the disk (`~/xnuvm/mac.img`, `~/xnuvm/mac.conf`).
+The scripts of `host/` are linked into it, and find the rest by where they are:
+
+    mkdir -p ~/xnuvm/host/fw/xnu
+    ln -s "$PWD"/tools/asahi/host/*.sh ~/xnuvm/host/
+    K=~/xnuvm/k16/usr/src/kernels/$(uname -r)                     # kernel-16k-devel, unpacked
+    make -C "$K" M="$PWD/fki-ko" modules
+    make -C "$K" M="$PWD/xnu-ko" KBUILD_EXTRA_SYMBOLS="$PWD/fki-ko/Module.symvers" modules
+    cp fki-ko/fki.ko xnu-ko/xnu.ko ~/xnuvm/host/
+    cp kc-k27.bin ~/xnuvm/host/fw/xnu/kc.bin                      # from the guest
+    cp trustcache.bin ~/xnuvm/host/fw/xnu/trustcache-mac.bin      # the disk's
+
+| in `~/xnuvm/host` | |
+|---|---|
+| `fki.ko`, `xnu.ko` | built for the running kernel (`run.sh` refuses another's) |
+| `fw/xnu/kc.bin`, `fw/xnu/trustcache-mac.bin` | read through the kernel's firmware path, which `run.sh` sets and `stop.sh` gives back |
+| `drm/xnudrmd` | for `GPU=auto` only ("The Mac's GPU" below) |
+| `run/` | the run's files: `input` (keys and pointer), `fb.raw` (a link to the screen in `/dev/shm`), the keystore, logs |
+
+### Memory: one boot entry
+
+The hosted system's memory is one piece of RAM that Linux gives up, and which piece decides whether the Mac's GPU is
+there. `sudo bash ~/xnuvm/host/boot-once.sh` adds a boot entry beside the default one and makes it the next boot,
+once; `boot-once.sh remove` takes it away. A reboot without it is the usual Fedora.
+
+| the boot's command line | the hosted system gets | the Mac's GPU in Fedora |
+|---|---|---|
+| `cma=6G@0x10180000000 nokaslr` (the entry `boot-once.sh` makes) | `RESERVE_MB`, 5888 MiB at most | works: Fedora's desktop on it, and `GPU=auto` |
+| `mem=6G nokaslr` (`sudo ARGS="mem=6G nokaslr" bash boot-once.sh`) | 6816 MiB, always there | no render node: Fedora's desktop on llvmpipe, no `GPU=auto` |
+| neither | 2 GiB if Linux has them in one piece | works, but a desktop that has run for a while has no such piece |
+
+With `cma=` the area holds Linux's movable pages until `fki.ko` takes it. `run.sh` empties the page cache, compacts
+and tries five times; a page that cannot be moved then leaves it short, and a smaller claim goes through
+(`RESERVE_MB=4096`, what a desktop session of some hours gave here). Right after the boot the whole 5888 are free.
+The addresses are this Mac's (16 GB): on another, `/proc/iomem` says where its RAM is.
+
+### Video: which of the three
+
+What draws the hosted system's windows is chosen by what is on its disk and by `GPU=`; what shows them on Fedora is
+the same in each case (`view.sh`, below).
+
+| | on the macOS disk | on the host | start |
+|---|---|---|---|
+| no Metal | nothing | nothing | `sudo bash ~/xnuvm/host/run.sh` |
+| CPU rendering | `/Library/GPUBundles/XnuCpuMetal.bundle` | nothing | the same |
+| the Mac's GPU | the bundle built with the Venus driver, and the file `/Library/GPUBundles/XnuCpuMetal.tile-ordered-inputs` | a `cma=` boot, virglrenderer 1.3.0 with the repository's patch, `drm/xnudrmd` | `sudo GPU=auto bash ~/xnuvm/host/run.sh` |
+
+- **No Metal.** A disk without the bundle has no Metal device at all. Not run here: every disk had the bundle.
+- **CPU rendering.** The bundle (`gpu/xnu-cpu-metal/README.md`, built on macOS; `scripts/mk-macvm-disk.sh` puts it
+  on the disk when it is there) renders in each process with lavapipe, on the hosted system's CPUs. It is what the
+  hosted system falls back to whenever the bridge is not there, with the GPU's bundle too.
+- **The Mac's GPU.** The hosted Venus driver talks to `xnudrmd` on the host, which hands the commands to
+  virglrenderer's render server on Honeykrisp ("Memory without `mem=`, and the GPU" below for what it needed).
+  - virglrenderer, into a prefix of its own (Fedora's package is built without Venus's render server):
+
+        sudo dnf install meson ninja-build libdrm-devel libepoxy-devel vulkan-headers vulkan-loader-devel
+        cd virglrenderer-1.3.0 && git apply /path/to/xnulinux/gpu/venus/virglrenderer-patches/0002-*.patch
+        meson setup build --prefix ~/xnuvm/host/virgl/prefix -Dvenus=true -Dtests=false && ninja -C build install
+
+  - `xnudrmd`, against that prefix and finding it at run time:
+
+        mkdir -p ~/xnuvm/host/drm
+        P=$HOME/xnuvm/host/virgl/prefix/lib64
+        make -C gpu/xnu-drm PKG_CONFIG_PATH=$P/pkgconfig \
+          LDLIBS="$(PKG_CONFIG_PATH=$P/pkgconfig pkg-config --libs virglrenderer) -Wl,-rpath,$P"
+        cp gpu/xnu-drm/xnudrmd ~/xnuvm/host/drm/
+
+  - On the disk: the bundle with `libvulkan_virtio.dylib` in it (`gpu/venus/build-darwin.sh`, then the bundle's own
+    build) and `gpu/xnu-cpu-metal/patches/metal2vulkan/0009`. In the running system, from its console:
+    `touch /Library/GPUBundles/XnuCpuMetal.tile-ordered-inputs` (Honeykrisp orders a tile's reads without saying so
+    in a way the Metal layer knows; without the file WindowServer ends a second after the login).
+  - `run.sh` starts `xnudrmd` before `xnu.ko`, on the cores the hosted system does not have, and says
+    `xnudrmd: serving virglrenderer (Venus)`; its log is `run/xnudrmd.log`. In the hosted system
+    `Virtio-GPU Venus (Apple M1 Pro (G13S C0))` is the device.
+
+  Measured on one scene (a Core Animation layer tree, the same in both): 92 frames a second at most on the CPUs, 85
+  on the GPU; WindowServer's share of a CPU 52% against under 0.4%. The GPU frees the two hosted CPUs more than it
+  speeds the picture up. What the host pays for it was not measured.
+
+To put a file on a running system's disk (a rebuilt bundle, say): `sudo bash ~/xnuvm/host/net.sh` gives the host
+`192.168.77.1` on the hosted link, `python3 -m http.server 8099 --bind 192.168.77.1` in a directory serves it, and
+in the hosted console `ifconfig en0 inet 192.168.77.2 netmask 255.255.255.0 up`, then `curl`.
+
+### Start, look, stop
+
+    sudo GPU=auto bash ~/xnuvm/host/run.sh       # or without GPU=auto; RESERVE_MB=4096 when the claim falls short
+    ~/xnuvm/host/view.sh                         # the screen, keyboard and pointer: as the user, no root
+    sudo bash ~/xnuvm/host/stop.sh               # sync in the hosted system, both modules out
+
+`run.sh` takes `CPUS` (2), `CPU_LIST` (`6,7`: Firestorm cores), `RAM_MB`, `BOOTARGS` and `FB_MS` (33: how often the
+screen is written). The desktop is there about a minute after `started`. The screen is 1280x800.
+
+- **The window.** `view.sh` is `tools/hosted/xnu-view.py`: the picture `xnu.ko` writes to `/dev/shm/xnu-fb.raw`,
+  scaled to the window, and the window's keys and pointer written to `run/input`. Full screen; F11 changes that, and
+  `view.sh --window` starts it as a window.
+- **Beside Fedora.** Put the window on a workspace of its own (GNOME: Super+Shift+Page Down moves it). While it has
+  the keyboard, GNOME's shortcuts go to the hosted system, and the Super key is its Command key; GNOME asks once
+  whether the window may. Super+Alt+Left and Super+Alt+Right are not passed on: they give the shortcuts back, and
+  are GNOME's own way to the next workspace, so the same keys go from Fedora to macOS and back.
+- **The pointer** shown is Fedora's: the hosted cursor is a layer of its own that is not in the picture.
+- **The console** is `/dev/xnu-chan0`, a root shell of the hosted system, the user's after `run.sh`:
+  `printf 'sw_vers\n' >> /dev/xnu-chan0`, the answer in the kernel log (`journalctl -k -f`, lines
+  `fki: darwin console:`). Never send it an end of file (Ctrl-D): the shell ends, and the console with it.
+- **Without the window:** `tools/hosted/fb2png.py /dev/shm/xnu-fb.raw 1280 800 out.png` for a picture,
+  `tools/hosted/xnu-input.py --file ~/xnuvm/host/run/input click 640 400 type hello` for input.
+- A disk older than the collection (macOS 15 on the 27.2 collection) needs the boot arguments of "A macOS 15 disk on
+  the 27.2 collection" below, which are `run.sh`'s defaults.
+
+Stop the hosted system before the Mac sleeps, reboots or the guest is started: nothing else ends it cleanly.
+
+### In a KVM guest instead
+
+The same disk in the Ubuntu guest ("The guest" below for what it is made of): slower to reach, CPU rendering only
+(the guest has no GPU device, `GPU=off`), and the way to run with 4K pages or without touching the host's boot. It
+is also where the collection is built. Not while the hosted system runs on the host: both have `mac.img`.
+
+    CPUSET=2-7 tools/asahi/guest/run-vm.sh           # as the user; MEM (10240 MiB), CPUS (6); console: ~/xnuvm/console.log
+    tools/dgx-spark/guest/vm.sh 'uname -r'           # a command in the guest (ssh, admin@127.0.0.1:2222)
+    tools/dgx-spark/guest/vm.sh -put FILE PATH       # a file into it; -get PATH FILE: out of it
+    tools/dgx-spark/guest/vm.sh 'sudo poweroff'
+
+In the guest, with this repository in `~/xnulinux`:
+
+- Once: `LINUX_MEM=3G CARVE_BASE=0x100000000 CARVE_MB=6108 scripts/vm-install-fki-service.sh` and a reboot (the
+  guest's Linux keeps 3 GiB, the rest is the hosted system's), then the kernel (`scripts/vm-xnu-build.sh`, 12
+  minutes) and the collection: `AMFI_PLATFORM=15 scripts/vm-xnu-rebuild.sh`, which builds for the guest's own page
+  size and installs `/lib/firmware/xnu/kc.bin`. The disk's `mac.conf` goes to `/var/tmp/mac.conf` and its trust
+  cache to `/lib/firmware/xnu/trustcache-mac.bin`.
+- Start and stop (the disk is the guest's `/dev/disk/by-id/virtio-macimg`):
+
+      sudo DISK=/dev/disk/by-id/virtio-macimg CPUS=4 RAM_MB=4096 GPU=off \
+        BOOTARGS="amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10 linux64_sandbox_lax=1 \
+        iomfb_set_block_debug=1 linux64_uc_pad=1 xnuinput_fixed_axes=1" scripts/xnulinux-boot.sh
+      sudo scripts/xnulinux-boot.sh stop
+
+  `BOOTARGS` as given is for the macOS 15 disk; a disk of the collection's own macOS needs none of the last four.
+- The screen is the guest's `/var/tmp/xnu-fb.raw` and input its `/var/tmp/xnu-input`, from the host:
+  `vm.sh -get /var/tmp/xnu-fb.raw fb.raw`, then `tools/hosted/fb2png.py fb.raw 1280 800 out.png`, and
+  `vm.sh 'python3 xnulinux/tools/hosted/xnu-input.py click 640 400'`. `xnu-view.py` reads local files: a window on
+  the guest's run was not set up.
+- With the host's 16K kernel instead of Ubuntu's ("16K pages" below): `KERNEL=/boot/vmlinuz-$(uname -r)` and
+  `APPEND="root=PARTUUID=<the guest's root partition> ro mem=3G nokaslr console=ttyAMA0"` before `run-vm.sh`, the
+  host's modules in the guest's `/lib/modules`, and the collection built with `XNU_PAGE=16384`.
 
 ## Why a guest
 
@@ -221,7 +387,8 @@ draw was not tested, nor how fast any of it is; the desktop picture is the plain
 
 - No macOS 27 system disk has been booted here: with the build the collection is made for, nothing past the wait for
   the root volume is tested.
-- The GPU bridge is untested: the guest has no virtio-gpu device (`GPU=off`).
+- The GPU bridge has run on the host only: the guest has no virtio-gpu device (`GPU=off`).
+- `host/run.sh` and its neighbours are as they ran on this one Mac: the memory addresses in them are its own.
 - `insmod xnu.ko mode=2` (a bare kernel image, not what `xnulinux-boot.sh` runs) panics in `arm_vm_init`
   (`phystokv: illegal PA`). Not looked into, and not compared with another host.
 - The system disk is made on macOS (`scripts/mk-macvm-disk.sh`, with `OUT_DIR=` for a directory to carry over), and
