@@ -23,7 +23,7 @@
 #ifndef _LINUX64_ABI_H_
 #define _LINUX64_ABI_H_
 
-#define LINUX64_ABI_VERSION 8
+#define LINUX64_ABI_VERSION 9
 
 enum linux64_call {
 	LINUX64_CALL_KERNEL_TABLES  = 210,	/* boot: a1 = XNU's kernel L1 table; the host installs its kernel-range entries */
@@ -59,6 +59,8 @@ enum linux64_call {
 					 * negative errno into *a1 */
 	LINUX64_CALL_CHAN           = 824,	/* a1 = struct linux64_chan_req: one of the byte channels to the host's processes */
 	LINUX64_CALL_HOSTCALL       = 830,	/* a1 = struct linux64_hostcall_req: a message to a Linux service and its reply */
+	LINUX64_CALL_DISK_SUBMIT    = 831,	/* a1 = struct linux64_disk_op: queue a non-blocking host disk op on a worker */
+	LINUX64_CALL_DISK_COMPLETE  = 832,	/* a1 = struct linux64_disk_op: reap a completed host disk op (or -EAGAIN) */
 	LINUX64_CALL_CPU_START      = 840,	/* a1 = a CPU's MPIDR, a2 = its cpu_data_t: the host enters linux64_cpu_entry(a2) there */
 	LINUX64_CALL_IPI            = 841,	/* a1 = the target CPU's MPIDR: its linux64_ipi_pending slot is set; make it look */
 	LINUX64_CALL_HALT           = 992,	/* a1 = 1 restart, 0 halt: the hosted system shut down (halt_all_cpus); the run ends */
@@ -175,6 +177,28 @@ struct linux64_rw_req {
 	__INT64_TYPE__ result;
 };
 
+/*
+ * Asynchronous host disk operations (LINUX64_CALL_DISK_SUBMIT / _COMPLETE): executed on non-XNU host worker threads so
+ * an XNU CPU never blocks in Linux disk I/O or vfs_fsync (which would starve cross-CPU IPIs such as SIGPdebug).
+ * On completion the host raises LINUX64_EVENT_DISK; XNU reaps the result (and read bytes) via _COMPLETE.
+ */
+#define LINUX64_DISK_ASYNC_MAX (128 * 1024)
+
+enum {
+	LINUX64_DISK_OP_READ  = 0,
+	LINUX64_DISK_OP_WRITE = 1,
+	LINUX64_DISK_OP_SYNC  = 2,
+};
+
+struct linux64_disk_op {
+	__UINT64_TYPE__ off;
+	__UINT64_TYPE__ len;
+	void *buf;
+	__INT64_TYPE__ result;	/* SUBMIT: 0 or -errno (-EAGAIN when full); COMPLETE: bytes/0 or -errno (-EAGAIN while pending) */
+	__UINT32_TYPE__ op;
+	__UINT32_TYPE__ slot;	/* SUBMIT sets slot on success; COMPLETE passes it back */
+};
+
 /* A host call: request and reply in XNU memory. result: the reply's length or -errno. */
 struct linux64_hostcall_req {
 	const void *req;
@@ -227,6 +251,7 @@ struct linux64_chan_req {
  * behind it.
  */
 #define LINUX64_EVENT_CHAN(n) (1U << (n))
+#define LINUX64_EVENT_DISK    (1U << 2)
 
 struct linux64_assert_info {
 	const char *file;
