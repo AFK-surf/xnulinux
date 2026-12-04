@@ -586,18 +586,7 @@ _Static_assert(__builtin_offsetof(struct linux64_utcb_req, tpidrro) - __builtin_
  */
 static inline int stop_cas(unsigned old, unsigned new)
 {
-	unsigned cur, fail;
-	__asm__ volatile(
-		"1:	ldaxr	%w[cur], [%[p]]\n"
-		"	cmp	%w[cur], %w[old]\n"
-		"	b.ne	2f\n"
-		"	stlxr	%w[fail], %w[new], [%[p]]\n"
-		"	cbnz	%w[fail], 1b\n"
-		"2:"
-		: [cur] "=&r"(cur), [fail] "=&r"(fail)
-		: [p] "r"(&stop_state), [old] "r"(old), [new] "r"(new)
-		: "cc", "memory");
-	return cur == old;
+	return __atomic_compare_exchange_n(&stop_state, &old, new, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
 }
 static void stop_commit(void)
 {
@@ -753,9 +742,14 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 	hot->in_call = 0;
 	if (do_perf)
 		acct_add(call, fki_counter() - t0);
-	if (r)
-		stop_commit();		/* this CPU ends the run by itself (a panic, a failed assert) */
-	else if (*(volatile int *)&stop_run && stop_park(linux_cpu_of_slot[in_s])) {	/* back from a long call when the stop was asked */
+	if (r) {
+		int me = linux_cpu_of_slot[in_s];
+		WRITE_ONCE(stop_run, 1);	/* this CPU ends the run by itself (a panic, a failed assert) */
+		stop_commit();
+		for (int c = 0; c < cpus; c++)
+			if (c != me && (c == 0 || cpu_running[c]))
+				fki_kick_cpu(c);
+	} else if (*(volatile int *)&stop_run && stop_park(linux_cpu_of_slot[in_s])) {	/* back from a long call when the stop was asked */
 		logs("xnu: run stopped by the host (stop_run)");
 		r = 1;
 	}

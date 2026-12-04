@@ -93,7 +93,8 @@ void fki_realtime(fki_u64 *sec, fki_u64 *nsec) { *sec = *nsec = 0; }
 int fki_bind_cpu(int cpu) { return 0; }
 int fki_num_cpus(void) { return host_cpus; }
 int fki_cpu_mpidr(int cpu, fki_u64 *mpidr) { *mpidr = host_mpidr ? host_mpidr(cpu) : (fki_u64)cpu; return 0; }
-void fki_kick_cpu(int cpu) {}
+static unsigned int host_kicked_mask;
+void fki_kick_cpu(int cpu) { if (cpu >= 0 && cpu < 32) host_kicked_mask |= 1u << cpu; }
 void fki_idle_until(fki_u64 deadline, fki_u64 max_ns, const volatile unsigned int *wake) {}
 void fki_yield(void) {}
 void fki_msleep(unsigned int ms) {}
@@ -1223,6 +1224,34 @@ static int c_no_events(void)
 	return insmod(-22, 0) || !strstr(last_log, "_linux64_host_events");
 }
 
+/*
+ * A CPU ending the run via LINUX64_CALL_PANIC sets stop_run, commits the stop, and kicks every other running CPU so
+ * another CPU's next upcall (such as linux64_spin_relax's LINUX64_CALL_PREEMPTED) returns 1 immediately.
+ */
+static void panic_stops_all_in_run(void)
+{
+	int bad = 0;
+
+	cpu_running[1] = 1;
+	cpu_running[2] = 1;
+	host_kicked_mask = 0;
+	CK(xnu_hook(LINUX64_CALL_PANIC, (unsigned long)"test panic", 0) == 1, "panic upcall did not return 1");
+	CK(stop_run == 1, "panic did not set stop_run");
+	CK((stop_state & STOP_COMMIT) != 0, "panic did not set STOP_COMMIT");
+	CK(host_kicked_mask == ((1u << 1) | (1u << 2)), "panic kicked mask %#x, expected 0x6", host_kicked_mask);
+	CK(xnu_hook(LINUX64_CALL_PREEMPTED, 1, 0) == 1, "subsequent preempted upcall after panic did not return 1");
+	cpu_running[1] = 0;
+	cpu_running[2] = 0;
+	run_bad = bad;
+}
+static int panic_stops_all_after(void) { return run_bad; }
+static int c_panic_stops_all(void)
+{
+	small(); sym("_linux64_cpu_entry", TARGET); firmware[0].size = st->stroff + st->strsize;
+	host_cpus = 4; cpus = 4; in_run = panic_stops_all_in_run;
+	return insmod(0, panic_stops_all_after);
+}
+
 /* what a load is refused for, with nothing left held: no image; a kernel without the hook; one built for another linux64_abi.h */
 static int c_no_image(void) { small(); blobs(4096, 4096); firmware[0].name = "elsewhere"; return insmod(-2, 0); }
 static int c_no_hook(void)
@@ -1609,6 +1638,7 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "XNU's channel: bytes each way, a ring that takes part of a write or none, the device closing and opening again", c_chan },
 	{ "the host's events: XNU's channels' only, to XNU's memory at the return of any call on its CPU 0", c_events },
 	{ "a kernel without linux64_host_events is refused, and said", c_no_events },
+	{ "panic sets stop_run, commits stop, kicks other CPUs, and ends subsequent upcalls", c_panic_stops_all },
 	{ "fb_height=0: no framebuffer, no Video, no /arm-io/gpu", c_fb_none },
 	{ "fb_width=-1280: none either", c_fb_neg },
 	{ "a 1366 x 767 framebuffer", c_fb_odd },
