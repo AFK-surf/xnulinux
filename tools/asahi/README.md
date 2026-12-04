@@ -86,7 +86,19 @@ refused, `SafariWidgetExtension` and some other programs end at once (a crash di
 without its sandbox, and IOSurfaceRootUserClient's selector 27 (144 bytes where 160 are taken) answers `0xe00002c2`
 padded or not. Rendering is on the CPU.
 
-Boot-args beside the usual ones for this disk: `linux64_sandbox_lax=1 iomfb_set_block_debug=1 linux64_uc_pad=1`.
+- The pointer: the 27.2 IOHIDFamily writes a pointer event's position as doubles, the macOS 15 WindowServer reads
+  16.16 fixed-point numbers there. It took the top half of Y for the button mask and kept the pointer in the lower left
+  corner whatever was sent (keys, which have no axis, worked). With `xnuinput_fixed_axes=1` XnuInput makes the tablet's
+  pointer events itself and writes their axes the old way (`kexts/XnuInput/XnuInput.cpp`); it checks each event's
+  layout first and stops the pointer, saying so, rather than send a guess. A scroll event is the same in both.
+
+Boot-args beside the usual ones for this disk: `linux64_sandbox_lax=1 iomfb_set_block_debug=1 linux64_uc_pad=1
+xnuinput_fixed_axes=1`.
+
+On the host's desktop the hosted system is a window: `tools/hosted/xnu-view.py` shows xnu.ko's `fb_dump` file (in
+`/dev/shm`, with `fb_dump_ms=33`) and sends the keyboard and pointer to `input_in`. On a workspace of its own, the
+desktop's shortcut for switching workspaces goes between the two systems. The hosted cursor is not in that picture
+(it is a layer of its own), so the window keeps the desktop's.
 
 A tart disk is 50000000000 bytes, which is not a whole number of this Mac's 4096-byte sectors: `guest/run-vm.sh`
 attaches `mac.img` through the host's page cache for that reason.
