@@ -385,7 +385,7 @@ static struct {
 	int fb_w, fb_h, vm16k, md0;	/* md0: the root is a RAM disk or a host disk (rd=md0) */
 	const char *serial, *dram_type, *dram_vendor, *disk_medium;
 	unsigned long ecid;
-} want = { 1, 0, "VirtualMac2,1", 0, 0, 0, 0, 0, 0, 1280, 800, 1, 0 };
+} want = { 1, 0, "VirtualMac2,1", "Apple Virtual", 0, 0, 0, 0, 0, 1280, 800, 1, 0 };
 
 static const struct xr_node *dt_root;
 static const struct xr_node *at(const char *path)
@@ -910,7 +910,7 @@ static int c_names(void)
 	small(); model = (char *)(want.model = "Mac16,10"); soc_name = (char *)(want.soc = "Cortex-X925"); gpu_model = (char *)(want.gpu = "NVIDIA GB10");
 	return insmod(0, handed);
 }
-static int c_names_empty(void) { small(); soc_name = ""; gpu_model = ""; return insmod(0, handed); }	/* a script's unset variables: none */
+static int c_names_empty(void) { small(); soc_name = ""; want.soc = 0; gpu_model = ""; return insmod(0, handed); }
 static int c_hardware(void)
 {
 	small(); serial = (char *)(want.serial = "XN0123456789"); dram_type = (char *)(want.dram_type = "LPDDR5");

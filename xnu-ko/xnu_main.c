@@ -280,8 +280,8 @@ struct boot_args_v2 {			/* pexpert/arm64/boot.h layout */
  */
 static char *model = "VirtualMac2,1";	/* Apple's own virtual Mac's model identifier */
 module_param(model, charp, 0444);
-/* Names for System Information: the chip (/product product-soc-name) and the GPU (the sgx node's "model"). */
-static char *soc_name;
+/* XNU reads /product/product-soc-name for machdep.cpu.brand_string. Playwright looks for "Apple" there via Node.js. */
+static char *soc_name = "Apple Virtual";
 module_param(soc_name, charp, 0444);
 /* XNU's CPUs (bit c: XNU CPU c) of cluster-type 'E' in the device tree: the host's efficiency cores (e.g. the N1X's
  * Cortex-A725s), so the AMP scheduler keeps foreground threads on the 'P' ones. 0: every CPU 'P'. */

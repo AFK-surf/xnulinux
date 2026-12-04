@@ -40,6 +40,10 @@ host into the hosted Darwin userspace.*
 *Inside the hosted macOS on DGX Spark: About This Mac (`Chip: Unknown`, `7.80 GB` memory, `macOS Golden Gate 27.2`)
 alongside `sysctl machdep.cpu` (`ARM processor`, `hw.cpufamily: 0`, `hw.ncpu: 4`) and `hw.optional.arm`.*
 
+When the boot script has no host CPU model to pass to `xnu.ko`, `machdep.cpu.brand_string` defaults to
+`Apple Virtual`. This lets tools such as Playwright recognize arm64 through Node.js's CPU model. Set `SOC_NAME`
+in the boot configuration to provide a custom brand string.
+
 ## How it works
 
 ```
