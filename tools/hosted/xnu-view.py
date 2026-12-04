@@ -11,8 +11,9 @@ input_in, the keys by the keyboard's own codes (GTK's hardware keycode is the ev
 absolute positions inside the picture.
 
 Full screen unless --window; F11 changes it. On a desktop with workspaces the window is one more window: move it to
-a workspace of its own and the desktop's shortcut for switching workspaces goes between the two systems. The
-desktop keeps its own shortcuts (a key combination it takes does not reach the hosted system).
+a workspace of its own and the desktop's shortcut for switching workspaces goes between the two systems. While the
+window has the keyboard the desktop's shortcuts are the hosted system's (the Super key is its Command key), except
+Super+Alt+Left and Super+Alt+Right, which give them back to the desktop: GNOME's shortcut to the next workspace.
 """
 import argparse
 import os
@@ -101,6 +102,13 @@ class View(Gtk.ApplicationWindow):
         code = keycode - 8
         if code <= 0:
             return False
+        both = Gdk.ModifierType.SUPER_MASK | Gdk.ModifierType.ALT_MASK
+        if value and keyval in (Gdk.KEY_Left, Gdk.KEY_Right) and state & both == both:
+            # the desktop's own way to another workspace: its shortcuts back (the next press, or this one's repeat,
+            # is the desktop's), and the two keys held go up in the hosted system
+            self.grab(False)
+            self.release()
+            return True
         (self.down.add if value else self.down.discard)(code)
         self.ev(EV_KEY, code, value)
         self.syn()
@@ -131,14 +139,27 @@ class View(Gtk.ApplicationWindow):
             self.syn()
         return True
 
-    def active(self, *_):
-        if self.is_active():
+    def grab(self, on):
+        """The desktop's shortcuts (the Super key's among them) to this window while it has the keyboard, or back."""
+        surface = self.get_surface()
+        if surface is None:
             return
-        for code in sorted(self.down):	# the desktop took the keyboard with keys held: the hosted system sees them go up
+        if on:
+            surface.inhibit_system_shortcuts(None)	# the desktop may ask once whether the window may
+        else:
+            surface.restore_system_shortcuts()
+
+    def release(self):
+        for code in sorted(self.down):	# keys held when the desktop takes the keyboard: the hosted system sees them go up
             self.ev(EV_KEY, code, 0)
         if self.down:
             self.syn()
         self.down.clear()
+
+    def active(self, *_):
+        self.grab(self.is_active())
+        if not self.is_active():
+            self.release()
 
 
 def main():
