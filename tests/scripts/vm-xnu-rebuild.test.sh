@@ -45,7 +45,15 @@ cat > "$P/xnu-patches/0001-a.patch" <<'EOF'
 +int a = 1;
 EOF
 echo 'mkdir -p out/k27; echo kernel > out/k27/kernel-k27.macho; echo built >> k27/builds; echo "kernel built"' > "$D/k27/build-kernel27.sh"
-: > "$D/k27/segaddrs.sh"; echo 'pass' > "$D/k27/kc27-layout.py"
+# where the tree has the kernel's link address: the kernel's build, its slots, the collection's layout
+KB4=0xfffffff007004000; KB16=0xffffffe007004000
+mkdir -p "$D/k27/x12377"; echo "  ARM64_LINK_ADDR=$KB4 ARM64_PLKSEG_ADDR=0xfffffff004004000 \\" > "$D/k27/x12377/build-kernel.sh"
+echo "KB=$KB4" > "$D/k27/segaddrs.sh"; printf 'KB = %s\npass\n' $KB4 > "$D/k27/kc27-layout.py"
+# the page size of the Linux the script runs on: the test's, not this machine's
+echo 4096 > "$T/pagesize"
+stub getconf <<'EOF'
+[ "$*" = PAGESIZE ] && cat "$T/pagesize"
+EOF
 cat > "$D/scripts/build-native-kext.py" <<'EOF'
 import os, sys
 d = 'out/x12377/native-kexts/' + sys.argv[1]; os.makedirs(d, exist_ok=True)
@@ -72,10 +80,10 @@ check '... and is linked again for them, once' [ "$(grep -c built "$D/k27/builds
 [ $FAILED = 0 ] || sed 's/^/    | /' "$T/out"
 
 # a tree that has no kernel-slots.py: the slots are left as they are and the script ends as well
-rm -rf "$D/out/x12377" "$VM/lib/firmware/xnu" "$SLOTS" "$D/k27/builds"; : > "$D/k27/segaddrs.sh"
+rm -rf "$D/out/x12377" "$VM/lib/firmware/xnu" "$SLOTS" "$D/k27/builds"; echo "KB=$KB4" > "$D/k27/segaddrs.sh"
 /bin/bash "$P/scripts/vm-xnu-rebuild.sh" > "$T/out" 2>&1; s=$?
 check 'without kernel-slots.py in the tree: the script ends well, the slots untouched, the kernel linked once' \
-  [ $s = 0 -a ! -s "$D/k27/segaddrs.sh" -a "$(grep -c built "$D/k27/builds")" = 1 ]
+  [ $s = 0 -a "$(cat "$D/k27/segaddrs.sh")" = "KB=$KB4" -a "$(grep -c built "$D/k27/builds")" = 1 ]
 [ $FAILED = 0 ] || sed 's/^/    | /' "$T/out"
 
 rm -rf "$D/out/x12377" "$VM/lib/firmware/xnu"; echo kernelcache > "$D/out/kc/kc27.bin"
@@ -92,6 +100,7 @@ check "... which keeps Apple's kexts of scripts/apple-kc/keep.txt, but not Apple
 rm -f "$D/out/kc/kc27.bin" "$F/kc.bin" "$D/out/k27/kc-k27.bin" "$D/out/k27/natives.txt"
 echo kernelcache > "$T/temporary-kernelcache"
 cat > "$D/k27/kc27-layout.py" <<'EOF'
+KB = 0xfffffff007004000
 import os, sys
 assert sys.argv[1] == os.environ['KERNELCACHE_FOR_KIT']
 print('slots read from temporary kernelcache')
@@ -103,4 +112,39 @@ check 'kit build: writes native descriptions without linking or installing a mix
 KERNELCACHE_FOR_KIT="$T/absent" /bin/bash "$P/scripts/vm-xnu-rebuild.sh" > "$T/out" 2>&1; s=$?
 check 'kit build: a missing reference kernelcache is an error' eval '[ "$s" != 0 ] && grep -q "missing kernelcache" "$T/out"'
 [ $FAILED = 0 ] || sed 's/^/    | /' "$T/out"
+
+# a Linux with 16 KiB pages: its kernel has the patches of xnu-patches/16k on top and another link address, and no
+# object of the 4 KiB kernel is kept (make does not see the address, a word of its command line, change)
+addrs() { grep -c "$1" "$D/k27/x12377/build-kernel.sh" "$D/k27/segaddrs.sh" "$D/k27/kc27-layout.py" | cut -d: -f2 | tr '\n' ' '; }
+mkdir -p "$P/xnu-patches/16k" "$D/out/k27/obj/DEVELOPMENT_ARM64_BCM2837"
+cat > "$P/xnu-patches/16k/0001-b.patch" <<'EOF'
+--- a/bsd/a.c
++++ b/bsd/a.c
+@@ -1 +1 @@
+-int a = 1;
++int a = 16;
+EOF
+printf 'KB = %s\npass\n' $KB4 > "$D/k27/kc27-layout.py"; echo kernelcache > "$D/out/kc/kc27.bin"
+: > "$D/out/k27/obj/DEVELOPMENT_ARM64_BCM2837/of-4k.o"; echo 16384 > "$T/pagesize"
+/bin/bash "$P/scripts/vm-xnu-rebuild.sh" > "$T/out" 2>&1; s=$?
+check 'pages of 16 KiB: the script ends well, with the patches of xnu-patches/16k after the others' \
+  eval '[ $s = 0 ] && grep -qx "int a = 16;" "$X/bsd/a.c" && grep -q "^applied 16k/0001-b.patch" "$T/out"'
+check '... the link address 64 GiB lower in the kernel build, its slots and the layout' [ "$(addrs $KB16)$(addrs $KB4)" = '1 1 1 0 0 0 ' ]
+check '... and the objects of the 4 KiB kernel gone' not test -e "$D/out/k27/obj/DEVELOPMENT_ARM64_BCM2837/of-4k.o"
+[ $FAILED = 0 ] || sed 's/^/    | /' "$T/out"
+mkdir -p "$D/out/k27/obj/DEVELOPMENT_ARM64_BCM2837"; : > "$D/out/k27/obj/DEVELOPMENT_ARM64_BCM2837/of-16k.o"
+/bin/bash "$P/scripts/vm-xnu-rebuild.sh" > "$T/out" 2>&1; s=$?
+check '... a second build of it keeps its objects' [ $s = 0 -a -e "$D/out/k27/obj/DEVELOPMENT_ARM64_BCM2837/of-16k.o" ]
+rm -f "$D/out/kc/kc27.bin"
+/bin/bash "$P/scripts/vm-xnu-rebuild.sh" > "$T/out" 2>&1; s=$?
+check "... without Apple's kernelcache it is refused: the collection without Apple's kexts is laid out for 4 KiB pages" \
+  eval '[ $s != 0 ] && grep -q "laid out for 4 KiB pages" "$T/out"'
+echo kernelcache > "$D/out/kc/kc27.bin"; echo 4096 > "$T/pagesize"
+/bin/bash "$P/scripts/vm-xnu-rebuild.sh" > "$T/out" 2>&1; s=$?
+check 'pages of 4 KiB again: the patches of xnu-patches/16k are off, the link address is back, the 16 KiB objects gone' \
+  eval '[ $s = 0 ] && grep -qx "int a = 1;" "$X/bsd/a.c" && [ "$(addrs $KB4)" = "1 1 1 " ] && [ ! -e "$D/out/k27/obj/DEVELOPMENT_ARM64_BCM2837/of-16k.o" ]'
+[ $FAILED = 0 ] || sed 's/^/    | /' "$T/out"
+echo 65536 > "$T/pagesize"
+/bin/bash "$P/scripts/vm-xnu-rebuild.sh" > "$T/out" 2>&1; s=$?
+check 'pages of 64 KiB: refused, with the size' eval '[ $s != 0 ] && grep -q "65536" "$T/out"'
 finish

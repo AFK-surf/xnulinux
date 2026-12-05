@@ -10,7 +10,7 @@
 #ifndef _LINUX_FKI_H
 #define _LINUX_FKI_H
 
-#define FKI_VERSION 5
+#define FKI_VERSION 6
 
 #ifndef __KERNEL__
 #include <stdint.h>
@@ -96,7 +96,15 @@ void fki_contig_free(struct fki_region *r);
 /*
  * The top foreign window: the L1 table that Linux's TTBR1 L0 entry for va points to. A foreign kernel may
  * own L1 entries Linux leaves empty in that table; fki_window_set installs one (then a full TLB flush).
+ * fki_page_shift is the host's translation granule (12: 4 KiB, 14: 16 KiB), which that table and every table and
+ * page the foreign kernel hangs under it have: 512 entries of 1 GiB with the first, 2048 of 64 GiB with the second.
  */
+unsigned int fki_page_shift(void);
+/*
+ * A foreign kernel's stacks: an exception taken on one enters Linux's vectors, which take a stack pointer outside the
+ * lower half of a block of fki_stack_align bytes (twice the size of Linux's own stacks) for a stack overflow.
+ */
+unsigned long fki_stack_align(void);
 int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa);
 void fki_window_set(unsigned long long *slot, fki_u64 desc);
 /*

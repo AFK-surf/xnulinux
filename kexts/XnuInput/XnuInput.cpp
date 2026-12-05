@@ -9,11 +9,28 @@
 // says so (-ENODEV) and the polling thread ends: the devices stay registered, idle. Another read error is retried.
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IORegistryEntry.h>
 #include <IOKit/IOService.h>
+#include <pexpert/pexpert.h>
 #include <IOKit/hid/IOHIDDevice.h>
 #include <kern/thread.h>
 
 extern "C" long linux64_input_read(void *buffer, unsigned long size);
+
+// IOHIDFamily's event calls, by their symbols in the collection (the SDK's Kernel.framework has no header for them): for
+// xnuinput_fixed_axes below. An IOHIDEvent is an OSObject; the service is the tablet's IOHIDEventDriver.
+extern "C" {
+OSObject *hidAbsolutePointerEvent(uint64_t time, int32_t x, int32_t y, int32_t z, uint32_t buttons, uint32_t oldButtons,
+                                  uint32_t options) __asm("__ZN10IOHIDEvent20absolutePointerEventEyiiijjj");
+OSObject *hidScrollEvent(uint64_t time, int32_t x, int32_t y, int32_t z, uint32_t options)
+    __asm("__ZN10IOHIDEvent11scrollEventEyiiij");
+size_t hidEventLength(OSObject *event) __asm("__ZN10IOHIDEvent9getLengthEv");
+unsigned long long hidEventRead(OSObject *event, void *bytes, unsigned long long size)
+    __asm("__ZN10IOHIDEvent9readBytesEPvy");
+OSObject *hidEventWithBytes(const void *bytes, unsigned long long size) __asm("__ZN10IOHIDEvent9withBytesEPKvy");
+void hidDispatchEvent(IOService *service, OSObject *event, uint32_t options)
+    __asm("__ZN17IOHIDEventService13dispatchEventEP10IOHIDEventj");
+}
 
 namespace {
 
@@ -68,6 +85,32 @@ struct Event { uint16_t type, code; int32_t value; };
 static_assert(sizeof(Event) == 8, "evdev record");
 
 int8_t clamp8(int32_t v) { return static_cast<int8_t>(v < -127 ? -127 : v > 127 ? 127 : v); }
+
+// xnuinput_fixed_axes=1 (a boot argument): the system on the disk is older than the collection's IOHIDFamily and reads
+// an event's axes as 16.16 fixed-point numbers where this family writes doubles (a macOS 15 WindowServer on the macOS 27
+// family took the top half of Y for the buttons and kept the pointer in a corner). The tablet then sends no reports:
+// its pointer and scroll events are made here, by the family's own calls, and the pointer's axes written again the
+// old way before the tablet's event driver dispatches them. Keyboard events have no axis and are the same either way.
+constexpr uint32_t hidEventPointer = 17;                       // IOHIDEventType
+constexpr uint32_t hidEventIsAbsolute = 1;                     // kIOHIDEventOptionIsAbsolute
+constexpr size_t hidEventBase = 16;                            // size, type, options, depth: then the axes
+
+// A double's bits as a 16.16 number (no floating point in here); false when it has no such value.
+bool fixedOfDouble(uint64_t bits, int32_t *fixed)
+{
+  int exponent = static_cast<int>((bits >> 52) & 0x7ff) - 1023;
+  uint64_t mantissa = (bits & ((1ULL << 52) - 1)) | (1ULL << 52);
+  if (!(bits << 1)) {
+    *fixed = 0;
+    return true;
+  }
+  if (exponent > 14 || exponent == -1023)
+    return false;
+  int shift = exponent - 36;   // the value is mantissa * 2^(exponent - 52), and a 16.16 number 2^16 times that
+  uint64_t v = shift >= 0 ? mantissa << shift : -shift < 64 ? mantissa >> -shift : 0;
+  *fixed = bits >> 63 ? -static_cast<int32_t>(v) : static_cast<int32_t>(v);
+  return true;
+}
 uint16_t clamp15(int32_t v) { return static_cast<uint16_t>(v < 0 ? 0 : v > 0x7fff ? 0x7fff : v); }
 
 }  // namespace
@@ -113,7 +156,13 @@ class XnuInput : public IOService {
   int32_t fX = 0, fY = 0, fWheel = 0;
   uint8_t fButtons = 0, fLastTablet[6] = {};
   bool fFirstTablet = true;
+  bool fFixedAxes = false, fFixedFailed = false;   // xnuinput_fixed_axes; and an event that was not laid out as expected
+  uint8_t fSentButtons = 0;
+  IOService *fPointerService = nullptr;            // the tablet's IOHIDEventDriver
   Event fEvents[64];
+
+  IOService *pointerService();
+  void sendFixed(OSObject *event, uint32_t type, const int32_t axes[3], bool buttons);
 
   XnuHIDDevice *makeDevice(Kind kind);
   void event(const Event &e);
@@ -157,6 +206,10 @@ bool XnuInput::start(IOService *provider)
     IOLog("XnuInput: cannot start the HID devices (keyboard %p, tablet %p)\n", fKeyboard, fTablet);
     return false;
   }
+  uint32_t fixedAxes = 0;
+  fFixedAxes = PE_parse_boot_argn("xnuinput_fixed_axes", &fixedAxes, sizeof(fixedAxes)) && fixedAxes;
+  if (fFixedAxes)
+    IOLog("XnuInput: xnuinput_fixed_axes: pointer and scroll events with their axes as 16.16 numbers\n");
   registerService();
   thread_t thread;
   if (kernel_thread_start(pollThread, this, &thread) != KERN_SUCCESS)
@@ -220,6 +273,25 @@ void XnuInput::report()
   fWheel = 0;
   uint8_t tablet[6] = {fButtons, static_cast<uint8_t>(x), static_cast<uint8_t>(x >> 8), static_cast<uint8_t>(y),
                        static_cast<uint8_t>(y >> 8), static_cast<uint8_t>(wheel)};
+  if (fFixedAxes) {
+    IOService *service = (wheel || memcmp(tablet, fLastTablet, sizeof(tablet))) && !fFixedFailed ? pointerService() : nullptr;
+    if (!service)   // before the event driver is on the tablet: the position goes with the next change
+      return;
+    if (memcmp(tablet, fLastTablet, 5)) {
+      const int32_t axes[3] = {static_cast<int32_t>(x * 65536LL / 0x7fff), static_cast<int32_t>(y * 65536LL / 0x7fff), 0};
+      sendFixed(hidAbsolutePointerEvent(mach_absolute_time(), axes[0], axes[1], 0, fButtons, fSentButtons, hidEventIsAbsolute),
+                hidEventPointer, axes, true);
+      fSentButtons = fButtons;
+    }
+    if (wheel) {   // a scroll event's axes are 16.16 numbers in this family too (28 bytes): as it is
+      if (OSObject *scroll = hidScrollEvent(mach_absolute_time(), 0, wheel, 0, 0)) {
+        hidDispatchEvent(service, scroll, 0);
+        scroll->release();
+      }
+    }
+    memcpy(fLastTablet, tablet, sizeof(tablet));
+    return;
+  }
   if (fFirstTablet || wheel || memcmp(tablet, fLastTablet, sizeof(tablet))) {
     fFirstTablet = false;
     memcpy(fLastTablet, tablet, sizeof(tablet));
@@ -228,6 +300,76 @@ void XnuInput::report()
       r->release();
     }
   }
+}
+
+IOService *XnuInput::pointerService()
+{
+  if (fPointerService)
+    return fPointerService;
+  OSIterator *below = IORegistryIterator::iterateOver(fTablet, gIOServicePlane, kIORegistryIterateRecursively);
+  if (!below)
+    return nullptr;
+  while (OSObject *entry = below->getNextObject())
+    if (entry->metaCast("IOHIDEventService")) {
+      entry->retain();
+      fPointerService = static_cast<IOService *>(entry);
+      break;
+    }
+  below->release();
+  return fPointerService;
+}
+
+// One event of the family's (axes: what it was made with, as 16.16 numbers; buttons: a button mask follows the axes):
+// its bytes with the axes written as the older system reads them, dispatched by the tablet's event driver. An event
+// whose bytes are not where this expects them is said once and ends the pointer: nothing is sent on a guess.
+void XnuInput::sendFixed(OSObject *event, uint32_t type, const int32_t axes[3], bool buttons)
+{
+  uint8_t bytes[512];
+  if (!event) {
+    IOLog("XnuInput: no event of type %u from IOHIDFamily: the pointer stops\n", type);
+    fFixedFailed = true;
+    return;
+  }
+  size_t length = hidEventLength(event);
+  bool read = length <= sizeof(bytes) && hidEventRead(event, bytes, length) == length;
+  event->release();
+  size_t at = 0, size = 0;
+  for (size_t i = 0; read && i + hidEventBase + 28 <= length && !size; i += 4) {
+    uint32_t head[2];
+    memcpy(head, bytes + i, sizeof(head));
+    if (head[1] == type && head[0] >= hidEventBase + 28 && i + head[0] <= length)
+      at = i, size = head[0];
+  }
+  int32_t fixed[3] = {};
+  uint32_t mask = 0;
+  bool known = size != 0;
+  for (int a = 0; a < 3 && known; a++) {
+    uint64_t bits;
+    memcpy(&bits, bytes + at + hidEventBase + 8 * a, sizeof(bits));
+    known = fixedOfDouble(bits, &fixed[a]) && fixed[a] - axes[a] >= -1 && fixed[a] - axes[a] <= 1;
+  }
+  if (known && buttons) {
+    memcpy(&mask, bytes + at + hidEventBase + 24, sizeof(mask));
+    known = mask == fButtons;
+  }
+  if (!known) {
+    IOLog("XnuInput: an event of type %u (%lu bytes, read %d, found at %lu, %lu bytes) is not laid out as "
+          "xnuinput_fixed_axes expects: the pointer stops\n", type, length, read, at, size);
+    fFixedFailed = true;
+    return;
+  }
+  memset(bytes + at + hidEventBase, 0, size - hidEventBase);
+  memcpy(bytes + at + hidEventBase, fixed, sizeof(fixed));
+  if (buttons)
+    memcpy(bytes + at + hidEventBase + 12, &mask, sizeof(mask));
+  OSObject *rewritten = hidEventWithBytes(bytes, length);
+  if (!rewritten) {
+    IOLog("XnuInput: IOHIDFamily does not take the rewritten event of type %u: the pointer stops\n", type);
+    fFixedFailed = true;
+    return;
+  }
+  hidDispatchEvent(fPointerService, rewritten, 0);
+  rewritten->release();
 }
 
 void XnuInput::pollThread(void *self, wait_result_t)

@@ -54,14 +54,14 @@ in the boot configuration to provide a custom brand string.
  xnu.ko   (APSL side: loads and runs the kernel collection)
    ↕ FKI, the foreign kernel interface (fki_*)
  fki.ko   (GPL side: CPUs, memory, faults, IPIs, files, network, host calls)
- Linux kernel (stock distro kernel, 4K pages, PAC)
+ Linux kernel (stock distro kernel, 4K or 16K pages, PAC)
 ```
 
 - **CPUs**: each hosted CPU is a Linux kernel thread pinned to a Linux CPU. XNU runs on it until it calls the host
   (idle, I/O, a timer); Linux keeps its own exception vectors, and `fki.ko` forwards the faults and user exceptions of
   XNU code to XNU's handlers.
 - **Memory**: XNU gets one physically contiguous block from Linux (CMA) and manages it with its own pmap; XNU and Linux
-  share the user half of the address space layout (4K pages).
+  share the user half of the address space layout, and XNU's tables are of Linux's page size (4K, or 16K).
 - **Devices**: kexts in `kexts/` give macOS a disk (a file on the Linux side), a display (a framebuffer Linux reads), a
   keyboard and pointer, an Ethernet link (a Linux network interface), a keystore and a GPU bridge.
 - **Channels**: two streams of bytes between the hosted system and Linux processes, each a character device on the
@@ -101,7 +101,8 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower 
 ## Requirements
 
 - An arm64 Linux host with PAC (`FEAT_PAuth`), 4K pages, and at least 16 GB of RAM (8 GB reserved for the hosted
-  kernel). Tested on:
+  kernel). A kernel with 16K pages, at EL2, has run it on one Mac under Fedora Asahi, with the Mac's GPU and in a
+  window on Fedora's desktop (`tools/asahi/README.md`: how to set it up and use it, there or in a KVM guest). Tested on:
   - **NVIDIA DGX Spark** (bare-metal Ubuntu 24.04.5 LTS aarch64, Linux `7.0.0-1025-nvidia`; CPU rendering for now).
   - **Apple Silicon Mac (M1 or later)** running an arm64 Linux VM (`krunkit` for GPU access via virtio-gpu Venus, or
     `tart`).
@@ -127,7 +128,7 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower 
    IORESOURCE_SYSTEM_RAM`). Then
    `scripts/xnulinux-boot.sh` (on the arm64 Linux host): builds `fki.ko` and `xnu.ko` against the running kernel, brings
    up the network (and the GPU bridge when there is a render node) and boots the hosted system. Its console is
-   `scripts/xnu-console.sh`, its screen `tools/hosted/fb2png.py`, input `tools/hosted/xnu-input.py`. On a bare-metal
+   `scripts/xnu-console.sh`, its screen `tools/hosted/fb2png.py`, input `tools/hosted/xnu-input.py` (both in a window: `tools/hosted/xnu-view.py`). On a bare-metal
    host (such as a DGX Spark), set the carve-out (`mem=`, `carve_base=`, `carve_mb=`) to fit the machine's physical
    memory layout; its GPU needs virglrenderer installed before `xnudrmd` is built (`tools/dgx-spark/README.md`), or
    `GPU=off`.

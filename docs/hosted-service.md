@@ -32,9 +32,12 @@ None of it is Apple's, and every artifact comes with its source.
 | kernel command line | `vm-install-fki-service.sh` | | `mem=`, `nokaslr`, `log_buf_len=`; the carve-out (`carve_base`, `carve_mb`) sized for each host model |
 | on Mac hosts | `scripts/krun-vm.sh`, `install-krun-agent.sh`, krunkit (Apache-2.0) | | the Linux VM with virtio-gpu Venus; a launchd agent keeps it running |
 
-The host Linux is a stock arm64 distribution kernel (Ubuntu 24.04 is tested) with 4K pages. The CPU needs PAC
-(`FEAT_PAuth`), and Linux must run at EL1, not as a bare-metal VHE kernel at EL2 (`kvm-arm.mode=nvhe` on a DGX Spark).
-`fki.ko` refuses to load otherwise.
+The host Linux is a stock arm64 distribution kernel (Ubuntu 24.04 is tested) with 4K pages, and the CPU needs PAC
+(`FEAT_PAuth`): `fki.ko` refuses to load otherwise. Linux at EL1 is what has run on hardware: a guest, or bare metal
+with `kvm-arm.mode=nvhe` (a DGX Spark). A bare-metal VHE kernel at EL2 is accepted, and a kernel with 16K pages too:
+`scripts/vm-xnu-rebuild.sh` builds the hosted kernel for the page size of the Linux it runs on. Both have run on one
+machine, a Mac under Fedora Asahi (`tools/asahi/README.md`), with
+Apple's kernelcache (the collection without Apple's kexts, `scripts/free-kc`, is laid out for 4K pages).
 
 ### 2.2 The kernel kit
 
@@ -105,7 +108,7 @@ arm64e slices and both Vulkan drivers. The user's disk script installs the bundl
    ```
    Run it as the user the service is to run as. The service has no terminal, so that user needs sudo without a
    password (a `NOPASSWD` rule), or run the installer as root.
-5. **Isolation.** The hosted kernel runs at EL1 inside the Linux kernel, so a hosted system that is compromised owns
+5. **Isolation.** The hosted kernel runs inside the Linux kernel, at its exception level, so a hosted system that is compromised owns
    that Linux. **The tenant boundary is the VM (or the machine), never the Linux.** Run one Linux VM per tenant, with one
    hosted system in it. Never run two users' hosted systems in one Linux.
 
