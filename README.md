@@ -124,7 +124,9 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower 
    and copies it into the Linux VM.
 4. `scripts/vm-install-fki-service.sh` (on the arm64 Linux host, once, then reboot): Linux's `mem=`, and `fki.ko` loaded
    at boot with the carve-out that is the hosted kernel's DRAM (without it the boot stops: `fki: carve-out ... overlaps
-   IORESOURCE_SYSTEM_RAM`). Then
+   IORESOURCE_SYSTEM_RAM`). For a **new installation**, initialize its keystore once with
+   `python3 scripts/xnulinux-keystore.py init /var/tmp/xnu-keystore.bin`
+   ([lifecycle, reset and migration limits](docs/keystore.md)); subsequent starts preserve it. Then
    `scripts/xnulinux-boot.sh` (on the arm64 Linux host): builds `fki.ko` and `xnu.ko` against the running kernel, brings
    up the network (and the GPU bridge when there is a render node) and boots the hosted system. Its console is
    `scripts/xnu-console.sh`, its screen `tools/hosted/fb2png.py`, input `tools/hosted/xnu-input.py`. On a bare-metal

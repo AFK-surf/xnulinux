@@ -47,12 +47,14 @@ stub make <<'EOF'
 echo "$PWD" > "$T/make.cwd"; echo "${DISK:-}" > "$T/make.disk"; echo "make (stand-in): stops the boot here" >&2; exit 2
 EOF
 printf 'ROOT_UUID=1111\nBOOT_UUID=2222\n' > pd.conf; : > pd.img
+sed "s|/sys/module/xnu|$T/modules/xnu|g" "$REPO/scripts/xnulinux-keystore.py" > "$R/scripts/xnulinux-keystore.py"
+python3 "$R/scripts/xnulinux-keystore.py" init pd.keystore > "$T/out" 2>&1
 sed "s|/lib/modules|$T/lib/modules|g" "$REPO/scripts/xnulinux-boot.sh" > "$R/scripts/xnulinux-boot.sh"
 mkdir -p "$T/lib/modules/$(uname -r)/build"; : > "$T/lib/modules/$(uname -r)/build/Module.symvers"
 if [ -e /etc/xnulinux.conf ] || [ -d /sys/module/xnu ]; then
   echo 'skip  xnulinux-boot.sh: this host has a hosted system of its own (/etc/xnulinux.conf would be read)'
 else
-  MAC_CONF=pd.conf DISK=pd.img /bin/bash "$R/scripts/xnulinux-boot.sh" > "$T/out" 2>&1
+  MAC_CONF=pd.conf DISK=pd.img KEYSTORE=pd.keystore /bin/bash "$R/scripts/xnulinux-boot.sh" > "$T/out" 2>&1
   check 'xnulinux-boot.sh with MAC_CONF=pd.conf (docs/free-kc.md): the UUIDs are read from the file where the caller is' called '^make '
   check '... and DISK=pd.img is that directory'"'"'s pd.img, from where xnu.ko is loaded' \
     eval '[ -s "$T/make.cwd" ] && cd "$(cat "$T/make.cwd")" && [ "$(cat "$T/make.disk")" -ef "$T/there/pd.img" ]'

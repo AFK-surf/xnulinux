@@ -54,6 +54,7 @@ that is either takes its name, the bundle is signed again):
     ./into-bundle.sh path/to/XnuCpuMetal.bundle
 
 On the Linux host: `GPU=remote GPU_REMOTE=GPU_HOST:7001 scripts/xnulinux-boot.sh` (it builds and starts `xm2v-relay`).
+This resumes an already provisioned disk and keystore; see [keystore lifecycle](../../docs/keystore.md) before the first start.
 
 ## Only between machines that trust each other
 

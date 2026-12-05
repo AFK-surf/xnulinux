@@ -12,7 +12,7 @@ sandbox_repo
 P=$T/repo; R=$T/root; export R
 mkdir -p "$P/fki-ko" "$P/xnu-ko" "$P/gpu/xnu-drm"
 echo 'echo "vm-net-up: stand-in"' > "$P/scripts/vm-net-up.sh"
-for s in xnulinux-boot.sh install-service.sh; do	# the system paths, under $R
+for s in xnulinux-boot.sh install-service.sh xnulinux-keystore.py; do	# the system paths, under $R
   sed -e "s|/sys/module|$R/sys/module|g" -e "s|/sys/devices/system/cpu|$R/sys/devices/system/cpu|g" -e "s|/proc/irq|$R/proc/irq|g" \
     -e "s|/proc/sys/vm|$R/proc/sys/vm|g" -e "s|/run/xnu-irq-affinity|$R/run/xnu-irq-affinity|g" -e "s|/etc/|$R/etc/|g" \
     -e "s|/var/tmp|$R/var/tmp|g" -e "s|/var/log/xnulinux|$R/var/log/xnulinux|g" -e "s|/dev/dri|$R/dev/dri|g" -e "s|/dev/xnu-chan0|$R/dev/xnu-chan0|g" -e "s|/lib/modules|$R/lib/modules|g" \
@@ -114,6 +114,9 @@ host() {	# a host after its boot: fki.ko loaded by its unit (unless FKI=no), not
   for c in 0 1 2 3; do mkdir -p "$R/sys/devices/system/cpu/cpu$c/cpuidle/state1"; echo 0 > "$R/sys/devices/system/cpu/cpu$c/cpuidle/state1/disable"; done
   echo f > "$R/proc/irq/default_smp_affinity"; echo f > "$R/proc/irq/1/smp_affinity"; echo 3 > "$R/proc/irq/2/smp_affinity"
   printf 'ROOT_UUID=11111111-2222-3333-4444-555555555555\nBOOT_UUID=66666666-7777-8888-9999-000000000000\n' > "$R/var/tmp/mac.conf"
+  # Existing XnuEAN store: little-endian 'XEAN', one entry, key 1, six opaque bytes.
+  printf '\116\101\105\130\001\000\000\000\001\000\000\000\006\000\000\000sample' > "$R/var/tmp/xnu-keystore.bin"
+  truncate -s 1M "$R/var/tmp/xnu-keystore.bin"
   mkdir -p "$R/lib/modules/$(uname -r)/build"; : > "$R/lib/modules/$(uname -r)/build/Module.symvers"	# no fki in vmlinux
   : > "$T/ring"; : > "$T/klog"; : > "$T/calls"; rm -f "$T/conlevel" "$T/no-srcversion" "$T/no-device" "$T/rotates"; echo "${1:-run}" > "$T/scenario"
   [ "${FKI:-}" = no ] || insmod fki-ko/fki.ko carve_base=0x200000000 carve_mb=8156
@@ -123,7 +126,7 @@ is() { [ "$(cat "$1" 2>/dev/null)" = "$2" ]; }	# is FILE TEXT
 log() { ls "$R"/var/log/xnulinux/run-*.log 2>/dev/null | head -1; }
 
 # ---- a start, and a stop
-host; boot; s=$?
+host; saved=$(sha256sum "$R/var/tmp/xnu-keystore.bin"); boot; s=$?
 check "a start names the hosted system's serial number after the disk's boot UUID: XN and ten hex digits" \
   called '^insmod xnu-ko/xnu.ko .* serial=XN278EC6A360( |$)'
 check "... and its ECID: the twelve hex digits after them" called '^insmod xnu-ko/xnu.ko .* ecid=0x68C0901295E6( |$)'
@@ -141,6 +144,41 @@ check '... and gives the interrupts their CPUs back, each its own (f, f, 3)' \
   [ "$(cat "$R/proc/irq/default_smp_affinity" "$R/proc/irq/1/smp_affinity" "$R/proc/irq/2/smp_affinity" | tr '\n' ' ')" = "f f 3 " ]
 check '... and the idle states' is "$R/sys/devices/system/cpu/cpu0/cpuidle/state1/disable" 0
 check '... with nothing left in /run' [ ! -e "$R/run/xnu-irq-affinity" ]
+check 'start and stop preserve the existing keystore byte for byte' [ "$(sha256sum "$R/var/tmp/xnu-keystore.bin")" = "$saved" ]
+boot; s=$?; boot stop
+check 'a second start resumes the same keystore' [ "$s" = 0 -a "$(sha256sum "$R/var/tmp/xnu-keystore.bin")" = "$saved" ]
+
+# ---- invalid resume state fails before any build or privileged operation
+for bad in missing corrupt; do
+  host
+  if [ "$bad" = missing ]; then rm "$R/var/tmp/xnu-keystore.bin"; else printf broken > "$R/var/tmp/xnu-keystore.bin"; fi
+  boot; s=$?
+  check "a $bad resume store is refused before changing the host" \
+    [ "$s" = 1 -a "$(grep -cE '^(make|sudo) ' "$T/calls")" = 0 -a "$(grep -c '^keystore: resume:' "$T/out")" = 1 ]
+  if [ "$bad" = missing ]; then
+    check 'a failed resume never initializes the missing store' [ ! -e "$R/var/tmp/xnu-keystore.bin" ]
+  else
+    check 'a failed resume never repairs a damaged store' is "$R/var/tmp/xnu-keystore.bin" broken
+  fi
+done
+host; saved=$(sha256sum "$R/var/tmp/xnu-keystore.bin")
+INPUT_IN="$R/var/tmp/xnu-keystore.bin" boot; s=$?
+check 'the input queue cannot alias and truncate the keystore' \
+  [ "$s" = 1 -a "$(sha256sum "$R/var/tmp/xnu-keystore.bin")" = "$saved" -a "$(grep -c '^make ' "$T/calls")" = 0 ]
+for args in 'keystore=/missing' 'fb_dump=/another' 'input-in=/another' 'disk=/another' '"keystore=/missing"'; do
+  host; saved=$(sha256sum "$R/var/tmp/xnu-keystore.bin"); XNU_ARGS="$args" boot; s=$?
+  check "extra module arguments cannot override lifecycle-owned paths: $args" \
+    [ "$s" = 1 -a "$(grep -cE '^(make|sudo) ' "$T/calls")" = 0 -a "$(sha256sum "$R/var/tmp/xnu-keystore.bin")" = "$saved" ]
+done
+host; VM16K='keystore=/missing' boot; s=$?
+check 'the internal VM16K override cannot replace the checked path either' [ "$s" = 1 -a "$(grep -c '^make ' "$T/calls")" = 0 ]
+host; ln -s "$R/var/tmp/xnu-keystore.bin" "$R/var/tmp/xnu-insmod.log"
+saved=$(sha256sum "$R/var/tmp/xnu-keystore.bin"); boot; s=$?
+check 'boot-log redirection cannot truncate the store through an alias' \
+  [ "$s" = 1 -a "$(grep -c '^make ' "$T/calls")" = 0 -a "$(sha256sum "$R/var/tmp/xnu-keystore.bin")" = "$saved" ]
+host; (cd "$R/var/tmp" && KEYSTORE=xnu-keystore.bin boot); s=$?; boot stop
+check 'a relative KEYSTORE is resolved from the caller, not the repository' \
+  [ "$s" = 0 -a "$(grep -c "keystore=$R/var/tmp/xnu-keystore.bin" "$T/calls")" != 0 ]
 
 # ---- the disk's medium
 host; touch "$T/rotates"; boot; boot stop

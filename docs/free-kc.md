@@ -49,7 +49,9 @@ kernel has; and a kext's load tag.
 2. `scripts/mk-puredarwin-disk.sh root.tar.gz pd.img > pd.conf` (Linux, with `hfsprogs`, `gdisk` and the kernel's
    `hfsplus` module, or a Mac) makes the HFS+ disk and prints its UUIDs.
 3. In the VM, after `scripts/vm-xnu-rebuild.sh`: `scripts/free-kc/build.sh`, which writes `/lib/firmware/xnu/kc-free.bin`.
-4. Boot it: `MAC_CONF=pd.conf DISK=pd.img IMAGE=xnu/kc-free.bin TRUSTCACHE= GPU=off scripts/xnulinux-boot.sh`. The console
+4. Initialize this installation's store once: `python3 scripts/xnulinux-keystore.py init pd.keystore`.
+   PureDarwin does not use XnuEAN, but the boot script requires a valid file.
+   Boot it: `MAC_CONF=pd.conf DISK=pd.img KEYSTORE=pd.keystore IMAGE=xnu/kc-free.bin TRUSTCACHE= GPU=off scripts/xnulinux-boot.sh`. The console
    (what root writes to `/dev/xnu-chan0`; its output is in the kernel log) is PureDarwin's zsh. Its `halt` and `reboot`
    end the run.
 
@@ -73,6 +75,8 @@ Apple's kexts from their own copy of macOS into a collection of their own, and c
    the one `vm-xnu-rebuild.sh` links from the same kernelcache, byte for byte. Another kernelcache is refused: the
    kernel's segment slots were laid out for that one.
 3. `IMAGE=xnu/kc-apple.bin scripts/xnulinux-boot.sh` boots macOS on it; `IMAGE=xnu/kc-free.bin` boots PureDarwin.
+   Each needs its own matching disk, configuration and initialized `KEYSTORE`; ordinary starts only resume it
+   ([keystore lifecycle](keystore.md)).
 
 The NFS client in that collection is not Apple's prelinked one but `com.apple.kext.triggers` and
 `com.apple.filesystems.nfs` from Apple's open sources, built as for `kc-free.bin` (`scripts/free-kc/lib.sh`, which both

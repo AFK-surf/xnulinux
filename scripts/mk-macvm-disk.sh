@@ -145,6 +145,8 @@ D=$W/data
 # The system keybag the installer and the first boot made is sealed to the keys of the VM it ran in (Apple's virtual
 # platform keystore, xART in that VM's auxiliary storage); the hosted keystore (kexts/XnuEAN) has its own, so
 # applekeystored would wait on a bag it cannot open. Without one it makes a new bag on first boot, as after a restore.
+# This provisions a new installation, not a resume/migration. Pair the new disk with its own initialized hosted store
+# (docs/keystore.md); never repeat this preparation as a repair for an existing installation's missing keys.
 echo "keybags: $(sudo -n ls "$D/private/var/keybags" 2>/dev/null | tr '\n' ' ')"
 sudo -n rm -f "$D"/private/var/keybags/*
 sudo -n python3 tools/hosted/gui-user.py "$D" "$W/sys/System/Library/User Template"

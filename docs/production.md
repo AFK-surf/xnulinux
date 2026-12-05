@@ -24,6 +24,7 @@ What the PoC did to get each step running, and what replaces it. Ordered by what
 
 | Now | Replace with |
 |---|---|
+| Done: boot resumes a validated existing XnuEAN store; offline init and explicit reset are separate (`docs/keystore.md`) | Transactional runtime writes, sync/error propagation and strict kernel-side loading; qualified keybag persistence, format migration and platform security |
 | `mk-macvm-disk.sh` merges the OS cryptex into the sealed System volume (breaks the seal) | Graft the OS and App cryptexes at boot as macOS does (`graftdmg`), so the System volume stays sealed and an OS update replaces only the cryptex |
 | `kc-amfi-platform.py` patches AMFI's expected platform version in the kernel collection | Build the collection from the same macOS build as the disk (one version source), no byte patching |
 | `amfi_get_out_of_my_way=1`, `lp-sip0=0x802`, `kern.memorystatus_highwater_enabled=0` | Keep SIP/AMFI on; sign our plugin and kexts (ad-hoc trust cache of our own), only the unauthenticated-root bit stays |

@@ -5,7 +5,9 @@
 # and loads xnu.ko on the disk mk-macvm-disk.sh made. Returns once XNU is running; xnu.ko stays loaded until the hosted
 # system halts or `xnulinux-boot.sh stop` ends it.
 #
-# Usage: xnulinux-boot.sh            boot it and return once XNU runs
+# Usage: xnulinux-boot.sh            resume it and return once XNU runs
+#   First provision a new installation's keystore: python3 scripts/xnulinux-keystore.py init PATH
+#   Normal starts never create, reset or migrate it; see docs/keystore.md.
 #        xnulinux-boot.sh --wait     boot it and stay until the run ends (systemd: scripts/install-service.sh); the run's
 #                                    kernel log goes to /var/log/xnulinux/, the exit status says how it ended
 #        xnulinux-boot.sh stop       end it (the disk synced first)
@@ -31,9 +33,9 @@ for ((i = 0; i < ${#ARGS[@]}; i++)); do
     *) echo "xnulinux-boot.sh: unknown argument ${ARGS[i]}" >&2; exit 2;;
   esac
 done
-# a relative --disk, or MAC_CONF or DISK in the environment, is a file where the caller is (docs/free-kc.md:
-# MAC_CONF=pd.conf DISK=pd.img)
-for v in DISK_ARG MAC_CONF DISK; do [[ ${!v:-/} = /* ]] || printf -v "$v" %s "$PWD/${!v}"; done
+# a relative --disk, or MAC_CONF, DISK or KEYSTORE in the environment, is a file where the caller is
+# (docs/free-kc.md: MAC_CONF=pd.conf DISK=pd.img)
+for v in DISK_ARG MAC_CONF DISK KEYSTORE; do [[ ${!v:-/} = /* ]] || printf -v "$v" %s "$PWD/${!v}"; done
 cd "$(dirname "$0")/.."
 [ ! -f /etc/xnulinux.conf ] || . /etc/xnulinux.conf
 irqs_back() {	# Linux's device interrupts back on the CPUs they had before the start took them off XNU's (/run: gone at a reboot, as they are)
@@ -71,6 +73,21 @@ KEYSTORE=${KEYSTORE:-/var/tmp/xnu-keystore.bin}; TRUSTCACHE=${TRUSTCACHE-xnu/tru
 BOOTARGS=${BOOTARGS:-amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10}
 : "${ROOT_UUID:?no ROOT_UUID (/var/tmp/mac.conf from mk-macvm-disk.sh)}" "${BOOT_UUID:?no BOOT_UUID}"
 [ -d /sys/module/xnu ] && { echo "xnu.ko is loaded: a hosted system is running (sudo rmmod xnu first)" >&2; exit 1; }
+# Extra module arguments cannot replace the paths this script validates. Preserve the existing word-splitting
+# convention, but expand once so a later pathname expansion cannot change which arguments were checked.
+EXTRA_ARGS=(${XNU_ARGS:-})
+for a in "${EXTRA_ARGS[@]}" ${VM16K:-}; do
+  name=${a%%=*}; name=${name//\"/}; name=${name//\'/}
+  case $name in
+    keystore|disk|input_in|input-in|fb_dump|fb-dump)
+      echo "set KEYSTORE, DISK, INPUT_IN or FB_DUMP instead of overriding $name in extra module arguments" >&2; exit 1;;
+  esac
+done
+# Fail before building modules or changing the host. A missing or malformed store is not a new installation.
+python3 scripts/xnulinux-keystore.py resume "$KEYSTORE"
+for f in "$DISK" "$INPUT_IN" "$FB_DUMP" /var/tmp/xnu-insmod.log; do
+  [ ! "$KEYSTORE" -ef "$f" ] || { echo "keystore must not also be the disk, input queue, framebuffer or boot log: $f" >&2; exit 1; }
+done
 
 K=/lib/modules/$(uname -r)/build
 build() {	# a module; on failure its compiler errors, modpost's, and what make said when it stopped (no kernel headers)
@@ -117,10 +134,9 @@ fi
   echo "fki has no carve-out (scripts/vm-install-fki-service.sh): the allocation from CMA may fail" >&2
 bash scripts/vm-net-up.sh
 
-# the hosted system's files on the host: the input queue, the framebuffer xnu.ko writes, the keystore (its console's
-# input is no file: what is written to /dev/xnu-chan0, fki's channel 0, while it runs)
+# Only transient output/input files are cleared. The validated keystore belongs to the installation and is kept.
+# Console input is no file: it is written to /dev/xnu-chan0, fki's channel 0, while the system runs.
 : > "$INPUT_IN"; : > "$FB_DUMP"
-rm -f "$KEYSTORE"; truncate -s 1M "$KEYSTORE"	# fresh each boot, as the disk was made (persisting it: production.md)
 # XNU's DRAM is one physically contiguous block (GBs, from CMA): free the page cache and compact first. Right after the VM
 # boots the allocation can still fail with the area free (a page in the way not yet migratable): wait and try again,
 # for up to three minutes.
@@ -235,7 +251,7 @@ for try in 1 2 3 4 5 6 7 8 9; do
   sudo dmesg -C
   sudo setsid nohup insmod xnu-ko/xnu.ko mode=3 cpus="$CPUS" ram_mb="$RAM_MB" image="$IMAGE" \
     ${TRUSTCACHE:+trustcache="$TRUSTCACHE"} disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
-    input_in="$INPUT_IN" fb_dump="$FB_DUMP" keystore="$KEYSTORE" bootargs="\"$BOOTARGS\"" "${NAMES[@]}" ${VM16K:-} ${XNU_ARGS:-} \
+    input_in="$INPUT_IN" fb_dump="$FB_DUMP" keystore="$KEYSTORE" bootargs="\"$BOOTARGS\"" "${NAMES[@]}" ${VM16K:-} "${EXTRA_ARGS[@]}" \
     > /var/tmp/xnu-insmod.log 2>&1 < /dev/null &
   sleep 5
   if sudo dmesg | grep -aE "fki: carve-out .* (overlaps|is not all RAM)" >/dev/null; then	# a configuration error: no retry
