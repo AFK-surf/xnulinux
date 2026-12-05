@@ -4,7 +4,8 @@
 # copy of macOS's kernelcache with the kernel and kexts of a kit (scripts/apple-kc/package.sh) into a kernel collection
 # to boot macOS with:
 #   scripts/apple-kc/link.sh KIT [KERNELCACHE [OUTPUT]]     (OUTPUT: /lib/firmware/xnu/kc-apple.bin where that exists)
-# then IMAGE=xnu/kc-apple.bin scripts/xnulinux-boot.sh. Nothing of Apple's is in the kit; the collection this makes is
+# then IMAGE=xnu/kc-apple.bin scripts/xnulinux-boot.sh, with a matching disk and initialized keystore (docs/keystore.md).
+# Nothing of Apple's is in the kit; the collection this makes is
 # the one scripts/vm-xnu-rebuild.sh makes from the same kernelcache, byte for byte (both link with scripts/kclink).
 #
 # KERNELCACHE is macOS 27.2's kernelcache.release.vma2 (Apple's virtual Mac): the 27.2 IPSW itself or its URL (by

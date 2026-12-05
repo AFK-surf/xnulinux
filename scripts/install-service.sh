@@ -4,6 +4,7 @@
 # macOS as a system service. It starts at boot, is stopped cleanly (its disk synced) when the VM shuts down, and is
 # started again after a panic or a run that ended by itself; each run's kernel log is in /var/log/xnulinux/.
 #   sudo systemctl status xnulinux     journalctl -u xnulinux     settings: /etc/xnulinux.conf (then: systemctl restart xnulinux)
+#   Provision the installation's keystore before starting this service (docs/keystore.md); restarts only resume it.
 #   scripts/install-service.sh remove    stop the hosted system (its disk synced first) and take the service away again
 set -euo pipefail
 P=$(cd "$(dirname "$0")/.." && pwd)
@@ -34,6 +35,7 @@ M=$(unset MAC_CONF; [ -f /etc/xnulinux.conf ] && . /etc/xnulinux.conf >/dev/null
 CPUS=${CPUS:-2}		# its CPUs (the Linux CPUs from 0 up; Linux keeps the rest and its device interrupts)
 RAM_MB=${RAM_MB:-7900}	# its memory, within fki's carve-out
 #DISK=/var/tmp/mac.img
+#KEYSTORE=/var/tmp/xnu-keystore.bin  # initialize once with scripts/xnulinux-keystore.py; never reset on restart
 GPU=${GPU:-auto}	# auto: the host GPU when the VM has a render node; off: CPU rendering only; remote: another machine's (GPU_REMOTE)
 #GPU_REMOTE=10.0.0.2:7001	# with GPU=remote: the machine that runs xm2v-server (gpu/xnu-m2v-remote)
 #XNU_ARGS="model=VirtualMac2,1"

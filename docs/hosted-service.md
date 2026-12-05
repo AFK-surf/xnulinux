@@ -99,10 +99,14 @@ arm64e slices and both Vulkan drivers. The user's disk script installs the bundl
    TRUSTCACHE=
    MAC_CONF=/var/lib/xnulinux/pd.conf
    DISK=/var/lib/xnulinux/pd.img
+   KEYSTORE=/var/lib/xnulinux/pd-keystore.bin
    GPU=off
    CPUS=2
    RAM_MB=7900
    ```
+   Before starting the service, run `python3 scripts/xnulinux-keystore.py init /var/lib/xnulinux/pd-keystore.bin`
+   as the service user, with that directory writable. PureDarwin does not use XnuEAN, but boot still validates the
+   configured file. See [keystore lifecycle](keystore.md) for existing stores and destructive reset.
    Run it as the user the service is to run as. The service has no terminal, so that user needs sudo without a
    password (a `NOPASSWD` rule), or run the installer as root.
 5. **Isolation.** The hosted kernel runs at EL1 inside the Linux kernel, so a hosted system that is compromised owns
@@ -131,18 +135,23 @@ Apple's installer (`tart` or another Virtualization.framework installer).
    OS cryptex into the system volume (`docs/production.md` §3), adds to the Data volume: the local user and automatic login, the Metal plugin (§2.4), the
    console shell, and a list of disabled hardware daemons. It also takes the static trust cache from the disk's own
    Preboot volume. It sends `mac.img`, `mac.conf` and `trustcache-mac.bin` to the Linux host.
-3. **Boot it.** Edit `/etc/xnulinux.conf`, then run `sudo systemctl restart xnulinux`:
+3. **Boot it.** Stop the hosted system first. For this new disk initialize a separate keystore once with
+   `python3 scripts/xnulinux-keystore.py init /var/tmp/mac-keystore.bin` as the service user. Do not initialize on
+   subsequent starts. Edit `/etc/xnulinux.conf`, then run `sudo systemctl restart xnulinux`:
    ```
    IMAGE=xnu/kc-apple.bin
    TRUSTCACHE=xnu/trustcache-mac.bin
    MAC_CONF=/var/tmp/mac.conf
    DISK=/var/tmp/mac.img
+   KEYSTORE=/var/tmp/mac-keystore.bin
    GPU=auto
    ```
-   Switching back to PureDarwin is `IMAGE=xnu/kc-free.bin` with its disk. Both collections share the same kernel and
+   Switching back to PureDarwin is `IMAGE=xnu/kc-free.bin` with its disk, configuration and keystore. Both collections share the same kernel and
    `xnu.ko`.
 4. **macOS updates.** The user's disk and kernel collection must come from the builds the kit supports. When we
-   ship a kit for a new macOS build, the user reruns step 1 (`link.sh` with the new kit) and step 2. Until then,
+   ship a kit for a new macOS build, the user reruns step 1 (`link.sh` with the new kit) and step 2. This recreates
+   the disk: it is reprovisioning, not migration. Retain the old disk, identity and keystore together, and select
+   a separate newly initialized store for the new installation as in step 3. Until then,
    macOS's Software Update must stay off: an updated disk will not match the kernel collection. If the disk's build is
    older than the kernelcache's, set `AMFI_PLATFORM` (default 26; `scripts/kc-amfi-platform.py`) when running
    `link.sh`.
@@ -155,7 +164,7 @@ Apple's installer (`tart` or another Virtualization.framework installer).
 | Making the macOS disk needs a Mac with Xcode and `tart` (`mk-macvm-disk.sh`) | users need a Mac to make their macOS disk; a Linux disk maker (from the IPSW's APFS images) would remove that. Check `tart`'s own license for commercial use, or use another Virtualization.framework installer. The PureDarwin disk needs none: `mk-puredarwin-disk.sh` makes it on the Linux host (`mkfs.hfsplus`) as well |
 | One kit per macOS build, fixed segment slots | each macOS release needs a new kit before users can update |
 | AMFI relaxed (`amfi_get_out_of_my_way=1`) and SIP partly off (`lp-sip0`); the OS cryptex merged into the system volume | the hosted macOS is less locked down than a real Mac. State this in the service's documentation (`docs/production.md` §3) |
-| The keystore is fresh at every boot | FileVault-style data protection does not persist across reboots |
+| Boot preserves the keystore, but runtime writes still lack transactional commits and reliable error propagation | FileVault, persistent Apple keybags and iCloud/ADP remain unqualified; see [keystore lifecycle](keystore.md) |
 | GPU bridge: virtio-gpu (Venus), or virglrenderer on the host's own Vulkan driver (tested on a DGX Spark) | Mac hosts and the DGX Spark get the host GPU; other bare-metal hosts are untested |
 | Bare-metal hosts need their own carve-out layout (`mem=`, `carve_base`) | one layout per host model, set up when it is provisioned |
 | `xnu.ko` built on the host at boot | needs kernel headers and a compiler on the host. Package it as DKMS |
