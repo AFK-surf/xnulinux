@@ -593,6 +593,12 @@ static void stop_commit(void)
 	unsigned s;
 	do s = stop_state; while (!(s & STOP_COMMIT) && !stop_cas(s, s | STOP_COMMIT));
 }
+static void kick_other_cpus(int me)
+{
+	for (int c = 0; c < cpus; c++)
+		if (c != me && (c == 0 || cpu_running[c]))
+			fki_kick_cpu(c);
+}
 static int stop_park(int me)	/* 1: the run is abandoned, do not return to XNU */
 {
 	unsigned s, last_active;
@@ -603,9 +609,7 @@ static int stop_park(int me)	/* 1: the run is abandoned, do not return to XNU */
 		if (s & STOP_COMMIT) return 1;
 	} while (!stop_cas(s, s + 1));
 	last_active = (s & STOP_ACTIVE_MASK) >> STOP_ACTIVE_SHIFT;
-	for (int c = 0; c < cpus; c++)
-		if (c != me && (c == 0 || cpu_running[c]))
-			fki_kick_cpu(c);
+	kick_other_cpus(me);
 	end = fki_counter() + fki_counter_frequency() / 500;	/* 2 ms */
 	for (;;) {
 		unsigned parked, active;
@@ -616,9 +620,7 @@ static int stop_park(int me)	/* 1: the run is abandoned, do not return to XNU */
 		active = (s & STOP_ACTIVE_MASK) >> STOP_ACTIVE_SHIFT;
 		if (active != last_active) {
 			last_active = active;
-			for (int c = 0; c < cpus; c++)
-				if (c != me && (c == 0 || cpu_running[c]))
-					fki_kick_cpu(c);
+			kick_other_cpus(me);
 		}
 		if (parked >= active) { stop_cas(s, s | STOP_COMMIT); continue; }
 		if (fki_counter() > end && stop_cas(s, s - 1)) return 0;
@@ -743,12 +745,9 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 	if (do_perf)
 		acct_add(call, fki_counter() - t0);
 	if (r) {
-		int me = linux_cpu_of_slot[in_s];
 		WRITE_ONCE(stop_run, 1);	/* this CPU ends the run by itself (a panic, a failed assert) */
 		stop_commit();
-		for (int c = 0; c < cpus; c++)
-			if (c != me && (c == 0 || cpu_running[c]))
-				fki_kick_cpu(c);
+		kick_other_cpus(linux_cpu_of_slot[in_s]);
 	} else if (*(volatile int *)&stop_run && stop_park(linux_cpu_of_slot[in_s])) {	/* back from a long call when the stop was asked */
 		logs("xnu: run stopped by the host (stop_run)");
 		r = 1;
