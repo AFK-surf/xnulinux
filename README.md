@@ -127,7 +127,8 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower 
    IORESOURCE_SYSTEM_RAM`). Then
    `scripts/xnulinux-boot.sh` (on the arm64 Linux host): builds `fki.ko` and `xnu.ko` against the running kernel, brings
    up the network (and the GPU bridge when there is a render node) and boots the hosted system. Its console is
-   `scripts/xnu-console.sh`, its screen `tools/hosted/fb2png.py`, input `tools/hosted/xnu-input.py`. On a bare-metal
+   `scripts/xnu-console.sh`, its screen `tools/hosted/fb2png.py`, input `tools/hosted/xnu-input.py`, and live WebRTC
+   stream `tools/hosted/xnu-stream.py`. On a bare-metal
    host (such as a DGX Spark), set the carve-out (`mem=`, `carve_base=`, `carve_mb=`) to fit the machine's physical
    memory layout; its GPU needs virglrenderer installed before `xnudrmd` is built (`tools/dgx-spark/README.md`), or
    `GPU=off`.

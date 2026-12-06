@@ -5,8 +5,10 @@
     python3 tests/tools/test_xnu_stream.py
 """
 import argparse
+import errno
 import http.client
 import importlib.util
+import io
 import json
 import os
 import socket
@@ -14,7 +16,6 @@ import struct
 import tempfile
 import threading
 import unittest
-from http.server import ThreadingHTTPServer
 from unittest import mock
 
 TOOL = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools', 'hosted', 'xnu-stream.py')
@@ -143,7 +144,7 @@ class HttpSecurityTest(unittest.TestCase):
         args = argparse.Namespace(http='127.0.0.1:0', advertise='127.0.0.1', host_ip='')
         valid_hosts = set()
         Handler = xnu_stream.make_handler(args, [], self.state, stop, lambda w: None, self.token, valid_hosts)
-        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.server = xnu_stream.make_http_server('127.0.0.1:0', Handler)
         self.port = self.server.server_address[1]
         valid_hosts.update(xnu_stream.allowed_hosts('127.0.0.1:%d' % self.port, advertise='127.0.0.1'))
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -213,6 +214,82 @@ class HttpSecurityTest(unittest.TestCase):
             [json.loads(line)['sdp'] for line in self.worker.written],
             ['v=0-header', 'v=0-query'],
         )
+
+    def test_non_ascii_token_returns_403(self):
+        for path in ('/session?k=%C3%A9', '/answer?k=%C3%A9'):
+            status, _, _ = self._request('POST', path, body=b'v=0')
+            self.assertEqual(status, 403, path)
+        status, _, _ = self._request('POST', '/answer', headers={'X-Xnu-Token': '\xe9'}, body=b'v=0')
+        self.assertEqual(status, 403)
+        self.assertEqual(self.stop_calls, [])
+        self.assertEqual(self.worker.written, [])
+
+    def test_ipv6_http_server_binds_and_serves(self):
+        args = argparse.Namespace(http='[::1]:0', advertise='127.0.0.1', host_ip='')
+        valid_hosts = set()
+        Handler = xnu_stream.make_handler(args, [], self.state, lambda replaced=False: None, lambda w: None, self.token, valid_hosts)
+        try:
+            srv = xnu_stream.make_http_server('[::1]:0', Handler)
+        except OSError as e:
+            if e.errno in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL):
+                self.skipTest('IPv6 loopback unavailable: %s' % e)
+            raise
+        port = srv.server_address[1]
+        valid_hosts.update(xnu_stream.allowed_hosts('[::1]:%d' % port, advertise='127.0.0.1'))
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            self.assertEqual(srv.address_family, socket.AF_INET6)
+            conn = http.client.HTTPConnection('::1', port, timeout=5)
+            try:
+                conn.request('GET', '/', headers={'Host': '[::1]:%d' % port})
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 200)
+                resp.read()
+            finally:
+                conn.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(2)
+
+
+class SessionCloseTest(unittest.TestCase):
+    def test_close_replaced_logs_failure_and_releases_input(self):
+        session = xnu_stream.Session.__new__(xnu_stream.Session)
+        session.closed = False
+        released = []
+        pipe_states = []
+
+        class FailingChannel:
+            def emit(self, *_args):
+                raise RuntimeError('channel not open')
+
+        class FakeInput:
+            def release_all(self):
+                released.append(True)
+
+        class FakePipe:
+            def set_state(self, st):
+                pipe_states.append(st)
+
+        class FakeGst:
+            class State:
+                NULL = 'NULL'
+
+        session.channel = FailingChannel()
+        session.input = FakeInput()
+        session.pipe = FakePipe()
+        stderr = io.StringIO()
+        with mock.patch.object(xnu_stream, 'Gst', FakeGst), \
+             mock.patch.object(xnu_stream.os, '_exit', side_effect=SystemExit(0)) as mock_exit, \
+             mock.patch('sys.stderr', stderr):
+            with self.assertRaises(SystemExit):
+                session.close(replaced=True)
+        self.assertIn('replaced notice failed: channel not open', stderr.getvalue())
+        self.assertEqual(released, [True])
+        self.assertEqual(pipe_states, ['NULL'])
+        mock_exit.assert_called_once_with(0)
 
 
 if __name__ == '__main__':

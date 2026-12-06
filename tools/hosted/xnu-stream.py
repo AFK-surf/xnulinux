@@ -20,6 +20,8 @@ open to the viewer, and the page should still be placed behind TLS/access contro
 
 Needs GStreamer 1.20 or later with webrtcbin, libnice, x264enc or vp8enc, and the Python bindings (Ubuntu:
 gstreamer1.0-plugins-{base,good,bad,ugly} gstreamer1.0-nice gir1.2-gst-plugins-bad-1.0 python3-gst-1.0).
+Run as the same user that started the hosted system: Linux's fs.protected_regular stops root from opening another user's
+--input file in sticky /var/tmp.
 
 A modifier is let go when the browser no longer reports it down or the page loses the keyboard (a system shortcut that
 takes the keyboard away never sends the key-up). Shortcuts the browser or the viewer's system keeps for itself (Command-W,
@@ -101,7 +103,7 @@ class Input:
             self.key(BUTTONS[m['b']], bool(m.get('d')))
         elif t == 'k' and m.get('c') in CODES:
             self.key(CODES[m['c']], bool(m.get('d')))
-        elif t == 's':   # scrolling by pixels (y down, x right): XnuInput's scroll service, 120 units a line of 40 pixels
+        elif t == 's':   # scrolling by pixels (y down, x right): XnuInput's scroll service, 3 hi-res units/px (natural scrolling)
             dx, dy = float(m.get('x', 0)), float(m.get('y', 0))
             if not (math.isfinite(dx) and math.isfinite(dy)):
                 return
@@ -323,11 +325,12 @@ class Session:
         if not self.closed:
             self.closed = True
             if replaced and self.channel:
+                errs = (RuntimeError, TypeError, GLib.Error) if GLib is not None else (RuntimeError, TypeError)
                 try:
                     self.channel.emit('send-string', json.dumps({'t': 'replaced'}))
                     time.sleep(0.05)
-                except Exception:
-                    pass
+                except errs as e:
+                    print('replaced notice failed:', e, file=sys.stderr, flush=True)
             self.input.release_all()
             self.pipe.set_state(Gst.State.NULL)
             os._exit(0)   # a viewer is a process: its ports and its encoder go with it
@@ -374,6 +377,7 @@ async function start() {
         if (JSON.parse(ev.data).t === 'replaced') {
           replaced = true;
           clearTimeout(again);
+          if (pc) { pc.onconnectionstatechange = null; pc.close(); }
           s.textContent = 'taken over by another tab — click to reconnect';
         }
       } catch {}
@@ -405,9 +409,9 @@ v.addEventListener('pointerdown', e => { if (replaced) { start().catch(err => re
 v.addEventListener('pointerup', e => { send({ t: 'm', ...at(e) }); send({ t: 'b', b: e.button, d: 0, mods: mods(e) }); e.preventDefault(); });
 v.addEventListener('contextmenu', e => e.preventDefault());
 // Scrolling goes over by the pixel, as the browser reports it (two fingers on a trackpad, either way). With ?gestures=1
-// in the address it also goes over as a gesture that begins and, a moment after its last event, ends: what a swipe on
-// the other side waits for. That is off by default: a swipe on a notification was not dismissed with it, and before the
-// end of a gesture was sure to arrive, one such swipe stopped all scrolling there until the hosted system restarted.
+// in the address it also brackets events with BTN_TOUCH so XnuScroll sends Began/Ended phases after a 150 ms idle gap.
+// That stays opt-in: browsers do not expose finger-lift boundaries and already emit local momentum wheel events, so
+// synthesizing Ended on a timer triggers extra AppKit flick coasting in NSScrollView (and still does not dismiss banners).
 const gestures = new URLSearchParams(location.search).get('gestures') === '1';
 let scrollEnd = 0;
 v.addEventListener('wheel', e => {
@@ -430,7 +434,7 @@ window.xnuStats = async () => {   // for a check without a person: what arrives 
   }
   return o;
 };
-setInterval(async () => { if (!pc || pc.connectionState !== 'connected') return; const o = await xnuStats(); if (last) s.textContent = (o.frames - last.frames) + ' frames a second, ' + Math.round((o.bytes - last.bytes) * 8 / 1000) + ' kbit/s, wait ' + Math.round(o.jitterBufferMs || 0) + ' ms'; last = o; }, 1000);
+setInterval(async () => { if (replaced || !pc || pc.connectionState !== 'connected') return; const o = await xnuStats(); if (replaced) return; if (last) s.textContent = (o.frames - last.frames) + ' frames a second, ' + Math.round((o.bytes - last.bytes) * 8 / 1000) + ' kbit/s, wait ' + Math.round(o.jitterBufferMs || 0) + ' ms'; last = o; }, 1000);
 window.xnuSend = send;
 start().catch(e => retry('failed: ' + e.message));
 </script>'''
@@ -543,7 +547,7 @@ def make_handler(a, argv, state, stop, follow, token, valid_hosts):
         def _token_ok(self, parsed):
             q_token = urllib.parse.parse_qs(parsed.query).get('k', [''])[0]
             provided = self.headers.get('X-Xnu-Token') or q_token
-            return bool(provided) and hmac.compare_digest(provided, token)
+            return bool(provided) and hmac.compare_digest(provided.encode('utf-8'), token.encode('utf-8'))
 
         def do_GET(self):
             if not self._host_ok():
@@ -607,6 +611,16 @@ def make_handler(a, argv, state, stop, follow, token, valid_hosts):
     return Handler
 
 
+class _ThreadingHTTPServerV6(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
+def make_http_server(http_addr, handler):
+    host, port = _host_port(http_addr)
+    cls = _ThreadingHTTPServerV6 if ':' in host else ThreadingHTTPServer
+    return cls((host, port), handler)
+
+
 def serve(a, argv, token=None):
     token = token or secrets.token_hex(16)
     state = {'worker': None, 'stats': {}, 'lock': threading.Lock()}
@@ -633,8 +647,7 @@ def serve(a, argv, token=None):
 
     valid_hosts = allowed_hosts(a.http, advertise=a.advertise, host_ip=a.host_ip)
     Handler = make_handler(a, argv, state, stop, follow, token, valid_hosts)
-    host, port = _host_port(a.http)
-    server = ThreadingHTTPServer((host, port), Handler)
+    server = make_http_server(a.http, Handler)
     signal.signal(signal.SIGTERM, lambda *_: (stop(), os._exit(0)))
     try:
         server.serve_forever()
