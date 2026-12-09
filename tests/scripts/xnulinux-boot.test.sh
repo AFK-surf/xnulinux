@@ -35,17 +35,6 @@ stub nproc <<'EOF'
 echo 4
 EOF
 stub lscpu < /dev/null
-stub dmidecode <<'EOF'
-printf 'Memory Device\n\tSize: No Module Installed\n\tType: Unknown\n\tManufacturer: Not Specified\n'
-printf 'Memory Device\n\tSize: 128 GB\n\tType: LPDDR5\n\tType Detail: Synchronous\n\tManufacturer: SK Hynix\n\tPart Number: To Be Filled by OEM\n'
-EOF
-stub findmnt <<'EOF'
-[ -e "$T/no-device" ] || echo /dev/stand-in1	# no-device: the disk is on no block device (a tmpfs)
-EOF
-stub lsblk <<'EOF'
-[ "${*: -1}" = /dev/stand-in1 ] || { echo "lsblk: ${*: -1}: not a block device" >&2; exit 32; }
-[ -e "$T/rotates" ] && echo 1 || echo 0
-EOF
 stub sync < /dev/null
 stub systemctl < /dev/null
 stub systemd-run < /dev/null
@@ -115,7 +104,7 @@ host() {	# a host after its boot: fki.ko loaded by its unit (unless FKI=no), not
   echo f > "$R/proc/irq/default_smp_affinity"; echo f > "$R/proc/irq/1/smp_affinity"; echo 3 > "$R/proc/irq/2/smp_affinity"
   printf 'ROOT_UUID=11111111-2222-3333-4444-555555555555\nBOOT_UUID=66666666-7777-8888-9999-000000000000\n' > "$R/var/tmp/mac.conf"
   mkdir -p "$R/lib/modules/$(uname -r)/build"; : > "$R/lib/modules/$(uname -r)/build/Module.symvers"	# no fki in vmlinux
-  : > "$T/ring"; : > "$T/klog"; : > "$T/calls"; rm -f "$T/conlevel" "$T/no-srcversion" "$T/no-device" "$T/rotates"; echo "${1:-run}" > "$T/scenario"
+  : > "$T/ring"; : > "$T/klog"; : > "$T/calls"; rm -f "$T/conlevel" "$T/no-srcversion"; echo "${1:-run}" > "$T/scenario"
   [ "${FKI:-}" = no ] || insmod fki-ko/fki.ko carve_base=0x200000000 carve_mb=8156
 }
 boot() { /bin/bash "$P/scripts/xnulinux-boot.sh" "$@" > "$T/out" 2>&1; }
@@ -124,11 +113,6 @@ log() { ls "$R"/var/log/xnulinux/run-*.log 2>/dev/null | head -1; }
 
 # ---- a start, and a stop
 host; boot; s=$?
-check "a start names the hosted system's serial number after the disk's boot UUID: XN and ten hex digits" \
-  called '^insmod xnu-ko/xnu.ko .* serial=XN278EC6A360( |$)'
-check "... and its ECID: the twelve hex digits after them" called '^insmod xnu-ko/xnu.ko .* ecid=0x68C0901295E6( |$)'
-check "... the memory's type and maker, each the first a memory device states" called '^insmod xnu-ko/xnu.ko .* dram_type="LPDDR5" dram_vendor="SK Hynix"'
-check '... and a disk on a device that does not rotate as solid state' called '^insmod xnu-ko/xnu.ko .* disk_medium="Solid State"'
 check 'a start returns 0 once the hosted system runs, and says where its console is' [ $s = 0 -a "$(grep -c '^booting: ' "$T/out")" = 1 ]
 check '... the console level lets an alert (an XNU panic) through to the VM console: 2' is "$T/conlevel" 2
 check "... Linux's device interrupts are off XNU's CPU (CPUS=1 of 4: mask e)" is "$R/proc/irq/default_smp_affinity" e
@@ -141,14 +125,6 @@ check '... and gives the interrupts their CPUs back, each its own (f, f, 3)' \
   [ "$(cat "$R/proc/irq/default_smp_affinity" "$R/proc/irq/1/smp_affinity" "$R/proc/irq/2/smp_affinity" | tr '\n' ' ')" = "f f 3 " ]
 check '... and the idle states' is "$R/sys/devices/system/cpu/cpu0/cpuidle/state1/disable" 0
 check '... with nothing left in /run' [ ! -e "$R/run/xnu-irq-affinity" ]
-
-# ---- the disk's medium
-host; touch "$T/rotates"; boot; boot stop
-check 'a disk on a device that rotates: rotational' called '^insmod xnu-ko/xnu.ko .* disk_medium="Rotational"'
-host; touch "$T/no-device"; boot; boot stop
-check 'a disk on no block device: no medium' not called '^insmod xnu-ko/xnu.ko .*disk_medium='
-host; touch "$T/no-device"; SERIAL=XN0000000001 ECID=0x1234 DISK_MEDIUM=Rotational boot; boot stop
-check '... SERIAL, ECID and DISK_MEDIUM given: those' called '^insmod xnu-ko/xnu.ko .* serial=XN0000000001 ecid=0x1234 .*disk_medium="Rotational"'
 
 # ---- a start whose xnu.ko does not load
 host refused; boot; s=$?

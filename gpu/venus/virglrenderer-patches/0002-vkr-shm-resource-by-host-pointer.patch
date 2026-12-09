@@ -1,86 +1,148 @@
 From: xnulinux <xnulinux@local>
-Subject: [PATCH] vkr: a shm resource held by its mapping is imported by that pointer
+Subject: [PATCH] vkr: a shm resource is imported by the pointer of its mapping
 
-vkAllocateMemory with VkImportMemoryResourceInfoMESA naming a shm resource the context holds by its mapping (an
-imported one, on Linux) imports that mapping with VK_EXT_external_memory_host, into a memory type the driver names for
-the pointer. xnudrmd makes such a resource of pages of the hosted system (gpu/xnu-drm), so the GPU uses those pages.
+vkAllocateMemory with VkImportMemoryResourceInfoMESA naming a shm resource imports the resource's mapping with
+VK_EXT_external_memory_host, which the device enables where the driver has it, into a memory type the driver names for
+that pointer. xnudrmd makes such a resource of pages of the hosted system (gpu/xnu-drm), so the GPU uses those pages.
 The extension is listed to the guest driver although the protocol has none of its commands: it says that such imports
-work.
+work. The context closes the descriptor of a shm resource it has mapped.
 
 ---
-
-diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
-index 7345b25e..fe6e6bea 100644
+diff --color -ruN a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -269,6 +269,7 @@
+       return false;
+    }
+ 
++   close(fd); /* the mapping keeps the pages */
+    return true;
+ }
+ 
+diff --color -ruN a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -75,6 +75,11 @@
+ 
+    vn_util_init_device_proc_table(dev->base.handle.device, vk->GetDeviceProcAddr,
+                                   api_version, &ext_table, &dev->proc_table);
++   if (dev->physical_device->EXT_external_memory_host) {
++      dev->get_memory_host_pointer_properties =
++         (PFN_vkGetMemoryHostPointerPropertiesEXT)vk->GetDeviceProcAddr(
++            dev->base.handle.device, "vkGetMemoryHostPointerPropertiesEXT");
++   }
+ }
+ 
+ static void
+@@ -133,6 +138,7 @@
+    ext_count += physical_dev->KHR_external_memory_fd;
+    ext_count += physical_dev->EXT_external_memory_dma_buf;
+    ext_count += physical_dev->KHR_external_fence_fd;
++   ext_count += physical_dev->EXT_external_memory_host;
+    if (ext_count > args->pCreateInfo->enabledExtensionCount) {
+       exts = malloc(sizeof(*exts) * ext_count);
+       if (!exts) {
+@@ -149,6 +155,8 @@
+          exts[ext_count++] = "VK_EXT_external_memory_dma_buf";
+       if (physical_dev->KHR_external_fence_fd)
+          exts[ext_count++] = "VK_KHR_external_fence_fd";
++      if (physical_dev->EXT_external_memory_host)
++         exts[ext_count++] = "VK_EXT_external_memory_host";
+ 
+       ((VkDeviceCreateInfo *)args->pCreateInfo)->ppEnabledExtensionNames = exts;
+       ((VkDeviceCreateInfo *)args->pCreateInfo)->enabledExtensionCount = ext_count;
+diff --color -ruN a/src/venus/vkr_device.h b/src/venus/vkr_device.h
+--- a/src/venus/vkr_device.h
++++ b/src/venus/vkr_device.h
+@@ -18,6 +18,8 @@
+    struct vkr_physical_device *physical_device;
+ 
+    struct vn_device_proc_table proc_table;
++   /* with VK_EXT_external_memory_host, whose commands are not in the protocol's table */
++   PFN_vkGetMemoryHostPointerPropertiesEXT get_memory_host_pointer_properties;
+ 
+    struct list_head queues;
+ 
+diff --color -ruN a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
 --- a/src/venus/vkr_device_memory.c
 +++ b/src/venus/vkr_device_memory.c
-@@ -447,11 +447,12 @@ vkr_fix_alloc_info_with_host_ptr_import(struct vkr_device *dev,
+@@ -245,17 +245,43 @@
  
- static bool
- vkr_fix_import_info(struct vkr_context *ctx,
--                    const struct vkr_physical_device *physical_dev,
-+                    struct vkr_device *dev,
-                     VkMemoryAllocateInfo *alloc_info,
-                     void *prev_of_res_info,
-                     struct vkr_blob_mem_info *local_info)
- {
-+   const struct vkr_physical_device *physical_dev = dev->physical_device;
-    const VkImportMemoryResourceInfoMESA *res_info = vkr_pnext_get_next(prev_of_res_info);
-    struct vkr_resource *res = vkr_context_get_resource(ctx, res_info->resourceId);
-    if (!res) {
-@@ -460,6 +461,32 @@ vkr_fix_import_info(struct vkr_context *ctx,
-       return false;
-    }
- 
-+   /* a shm resource held by its mapping is imported by that pointer: the GPU uses its pages */
-+   if (res->fd_type == VIRGL_RESOURCE_FD_SHM && vkr_resource_is_mapped(res)) {
-+      if (!physical_dev->EXT_external_memory_host || alloc_info->allocationSize > res->size)
-+         return false;
-+
-+      VkMemoryHostPointerPropertiesEXT host_props = {
-+         .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
-+      };
-+      if (dev->GetMemoryHostPointerPropertiesEXT(
-+             dev->base.handle.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
-+             res->u.data, &host_props) != VK_SUCCESS)
-+         return false;
-+      vkr_physical_device_mem_type_spoof(physical_dev, &host_props.memoryTypeBits);
-+      if (!(host_props.memoryTypeBits & (1u << alloc_info->memoryTypeIndex)))
-+         return false;
-+
-+      local_info->host_ptr = (VkImportMemoryHostPointerInfoEXT){
-+         .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
-+         .pNext = res_info->pNext,
-+         .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
-+         .pHostPointer = res->u.data,
-+      };
-+      vkr_pnext_set_next(prev_of_res_info, &local_info->host_ptr);
-+      return true;
-+   }
-+
-    if (!res->fd_valid)
-       return false;
- 
-@@ -648,8 +675,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    /* translate VkImportMemoryResourceInfoMESA into VkImportMemoryFdInfoKHR in place */
+    VkImportMemoryFdInfoKHR local_import_info = { .fd = -1 };
++   VkImportMemoryHostPointerInfoEXT local_host_info;
+    VkImportMemoryResourceInfoMESA *res_info = NULL;
+    VkBaseInStructure *prev_of_res_info = vkr_find_prev_struct(
        alloc_info, VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA);
     if (prev_of_res_info) {
-       /* translate VkImportMemoryResourceInfoMESA into import info in place */
--      if (!vkr_fix_import_info(ctx, physical_dev, alloc_info, prev_of_res_info,
--                               &blob_info)) {
-+      if (!vkr_fix_import_info(ctx, dev, alloc_info, prev_of_res_info, &blob_info)) {
-          args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
-          return;
-       }
-diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
-index 3ecfb755..b3bf45d1 100644
---- a/src/venus/vkr_physical_device.c
-+++ b/src/venus/vkr_physical_device.c
-@@ -347,6 +347,9 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
-          if (props->specVersion > spec_ver)
-             props->specVersion = spec_ver;
-          exts[advertised_count++] = exts[i];
-+      } else if (!strcmp(props->extensionName, "VK_EXT_external_memory_host")) {
-+         /* no command of it is in the protocol: the driver learns that shm resources are imported */
-+         exts[advertised_count++] = exts[i];
-       }
+       res_info = (VkImportMemoryResourceInfoMESA *)prev_of_res_info->pNext;
+-      if (!vkr_get_fd_info_from_resource_info(ctx, res_info, &local_import_info)) {
+-         args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+-         return;
+-      }
++      struct vkr_resource *res = vkr_context_get_resource(ctx, res_info->resourceId);
++      if (res && res->fd_type == VIRGL_RESOURCE_FD_SHM) {
++         /* a shm resource is imported by the pointer of its mapping: the GPU uses its pages */
++         VkMemoryHostPointerPropertiesEXT host_props = {
++            .sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT,
++         };
++         if (!dev->get_memory_host_pointer_properties ||
++             alloc_info->allocationSize > res->size ||
++             dev->get_memory_host_pointer_properties(
++                dev->base.handle.device,
++                VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, res->u.data,
++                &host_props) != VK_SUCCESS ||
++             !(host_props.memoryTypeBits & (1u << mem_type_index))) {
++            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            return;
++         }
++         local_host_info = (VkImportMemoryHostPointerInfoEXT){
++            .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
++            .pNext = (void *)res_info->pNext,
++            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++            .pHostPointer = res->u.data,
++         };
++         prev_of_res_info->pNext = (const struct VkBaseInStructure *)&local_host_info;
++      } else {
++         if (!vkr_get_fd_info_from_resource_info(ctx, res_info, &local_import_info)) {
++            args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
++            return;
++         }
+ 
+-      prev_of_res_info->pNext = (const struct VkBaseInStructure *)&local_import_info;
++         prev_of_res_info->pNext = (const struct VkBaseInStructure *)&local_import_info;
++      }
     }
  
+    VkExportMemoryAllocateInfo *export_info =
+diff --color -ruN a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -275,11 +275,16 @@
+          physical_dev->EXT_external_memory_dma_buf = true;
+       else if (!strcmp(props->extensionName, "VK_KHR_external_fence_fd"))
+          physical_dev->KHR_external_fence_fd = true;
++      else if (!strcmp(props->extensionName, "VK_EXT_external_memory_host"))
++         physical_dev->EXT_external_memory_host = true;
+ 
+       const uint32_t spec_ver = vkr_extension_get_spec_version(props->extensionName);
+       if (spec_ver) {
+          if (props->specVersion > spec_ver)
+             props->specVersion = spec_ver;
++         exts[advertised_count++] = exts[i];
++      } else if (!strcmp(props->extensionName, "VK_EXT_external_memory_host")) {
++         /* no command of it is in the protocol: the driver learns that shm resources are imported */
+          exts[advertised_count++] = exts[i];
+       }
+    }
+diff --color -ruN a/src/venus/vkr_physical_device.h b/src/venus/vkr_physical_device.h
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -23,6 +23,7 @@
+ 
+    bool KHR_external_memory_fd;
+    bool EXT_external_memory_dma_buf;
++   bool EXT_external_memory_host;
+ 
+    bool KHR_external_fence_fd;
+    bool KHR_external_semaphore_fd;

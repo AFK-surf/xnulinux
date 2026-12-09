@@ -280,8 +280,8 @@ struct boot_args_v2 {			/* pexpert/arm64/boot.h layout */
  */
 static char *model = "VirtualMac2,1";	/* Apple's own virtual Mac's model identifier */
 module_param(model, charp, 0444);
-/* XNU reads /product/product-soc-name for machdep.cpu.brand_string. Playwright looks for "Apple" there via Node.js. */
-static char *soc_name = "Apple Virtual";
+/* Names for System Information: the chip (/product product-soc-name) and the GPU (the sgx node's "model"). */
+static char *soc_name;
 module_param(soc_name, charp, 0444);
 /* XNU's CPUs (bit c: XNU CPU c) of cluster-type 'E' in the device tree: the host's efficiency cores (e.g. the N1X's
  * Cortex-A725s), so the AMP scheduler keeps foreground threads on the 'P' ones. 0: every CPU 'P'. */
@@ -289,18 +289,6 @@ static unsigned long ecpus;
 module_param(ecpus, ulong, 0444);
 static char *gpu_model;
 module_param(gpu_model, charp, 0444);
-/* The serial number, the memory's type and maker, and the disk's medium ("Solid State" or "Rotational", for XnuDisk). */
-static char *serial, *dram_type, *dram_vendor, *disk_medium;
-module_param(serial, charp, 0444);
-module_param(dram_type, charp, 0444);
-module_param(dram_vendor, charp, 0444);
-module_param(disk_medium, charp, 0444);
-/*
- * The hosted system's ECID (/chosen "unique-chip-id"): with /product "udid-version" 2, MobileGestalt's device identifier
- * (UDID) is the chip id and this. 0: the platform's own, the same on every host.
- */
-static unsigned long ecid;
-module_param(ecid, ulong, 0444);
 
 /* the compressor's limit is in VM pages: 6 GB either way */
 static const char *cmdline = "debug=0x8 -v -noprogress serial=0 startup_debug=1";
@@ -586,18 +574,23 @@ _Static_assert(__builtin_offsetof(struct linux64_utcb_req, tpidrro) - __builtin_
  */
 static inline int stop_cas(unsigned old, unsigned new)
 {
-	return __atomic_compare_exchange_n(&stop_state, &old, new, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+	unsigned cur, fail;
+	__asm__ volatile(
+		"1:	ldaxr	%w[cur], [%[p]]\n"
+		"	cmp	%w[cur], %w[old]\n"
+		"	b.ne	2f\n"
+		"	stlxr	%w[fail], %w[new], [%[p]]\n"
+		"	cbnz	%w[fail], 1b\n"
+		"2:"
+		: [cur] "=&r"(cur), [fail] "=&r"(fail)
+		: [p] "r"(&stop_state), [old] "r"(old), [new] "r"(new)
+		: "cc", "memory");
+	return cur == old;
 }
 static void stop_commit(void)
 {
 	unsigned s;
 	do s = stop_state; while (!(s & STOP_COMMIT) && !stop_cas(s, s | STOP_COMMIT));
-}
-static void kick_other_cpus(int me)
-{
-	for (int c = 0; c < cpus; c++)
-		if (c != me && (c == 0 || cpu_running[c]))
-			fki_kick_cpu(c);
 }
 static int stop_park(int me)	/* 1: the run is abandoned, do not return to XNU */
 {
@@ -609,7 +602,9 @@ static int stop_park(int me)	/* 1: the run is abandoned, do not return to XNU */
 		if (s & STOP_COMMIT) return 1;
 	} while (!stop_cas(s, s + 1));
 	last_active = (s & STOP_ACTIVE_MASK) >> STOP_ACTIVE_SHIFT;
-	kick_other_cpus(me);
+	for (int c = 0; c < cpus; c++)
+		if (c != me && (c == 0 || cpu_running[c]))
+			fki_kick_cpu(c);
 	end = fki_counter() + fki_counter_frequency() / 500;	/* 2 ms */
 	for (;;) {
 		unsigned parked, active;
@@ -620,7 +615,9 @@ static int stop_park(int me)	/* 1: the run is abandoned, do not return to XNU */
 		active = (s & STOP_ACTIVE_MASK) >> STOP_ACTIVE_SHIFT;
 		if (active != last_active) {
 			last_active = active;
-			kick_other_cpus(me);
+			for (int c = 0; c < cpus; c++)
+				if (c != me && (c == 0 || cpu_running[c]))
+					fki_kick_cpu(c);
 		}
 		if (parked >= active) { stop_cas(s, s | STOP_COMMIT); continue; }
 		if (fki_counter() > end && stop_cas(s, s - 1)) return 0;
@@ -721,15 +718,6 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 	hot->upcalls++;
 	hot->last_call = call;
 	hot->in_xnu_state = 0;
-	/*
-	 * The loading task (XNU's CPU 0) is being killed, as systemd does at shutdown: end the run as a stop would. Its file
-	 * I/O fails with -EINTR from now on, and the kill cannot complete before insmod returns, so a run left going would
-	 * hold the shutdown until systemd's stop timeout. (The secondary CPUs' kernel threads take no signals.)
-	 */
-	if (!*(volatile int *)&stop_run && fki_fatal_signal_pending()) {
-		stop_run = 1;
-		logs("xnu: the loading task got a fatal signal: stopping the run");
-	}
 	if (*(volatile int *)&stop_run && stop_park(linux_cpu_of_slot[in_s])) {	/* the host asked the run to end (scripts/xnulinux-boot.sh stop): XNU is abandoned here */
 		logs("xnu: run stopped by the host (stop_run)");
 		return 1;
@@ -753,11 +741,9 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 	hot->in_call = 0;
 	if (do_perf)
 		acct_add(call, fki_counter() - t0);
-	if (r) {
-		WRITE_ONCE(stop_run, 1);	/* this CPU ends the run by itself (a panic, a failed assert) */
-		stop_commit();
-		kick_other_cpus(linux_cpu_of_slot[in_s]);
-	} else if (*(volatile int *)&stop_run && stop_park(linux_cpu_of_slot[in_s])) {	/* back from a long call when the stop was asked */
+	if (r)
+		stop_commit();		/* this CPU ends the run by itself (a panic, a failed assert) */
+	else if (*(volatile int *)&stop_run && stop_park(linux_cpu_of_slot[in_s])) {	/* back from a long call when the stop was asked */
 		logs("xnu: run stopped by the host (stop_run)");
 		r = 1;
 	}
@@ -1353,7 +1339,7 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 	logkv("xnu: XNU CPUs", (u64_t)cpus);
 
 	adt_init(&a, base_va + off_dt, 0x40000);
-	adt_node(&a, 3 + (serial && serial[0] ? 1 : 0), 7);	/* / */
+	adt_node(&a, 3, 7);				/* / */
 	adt_prop_str(&a, "name", "device-tree");
 	{	/* the platform's own name, then the model: user space's product type (MobileGestalt) comes from this list */
 		static char compat[96];
@@ -1367,7 +1353,6 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 		adt_prop(&a, "compatible", compat, n);
 	}
 	adt_prop_str(&a, "model", model);
-	if (serial && serial[0]) adt_prop_str(&a, "serial-number", serial);
 	if (root_uuid && x_strlen(root_uuid) == 36) {
 		static const char pre[] = "<dict><key>IOProviderClass</key><string>IOMedia</string><key>IOPropertyMatch</key>"
 		    "<dict><key>UUID</key><string>", post[] = "</string></dict></dict>";
@@ -1376,17 +1361,13 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 		x_memcpy(root_matching + sizeof(pre) - 1 + 36, post, sizeof(post));
 	}
 	/* (an empty boot_uuid went in as it was, and XNU waited for the root volume of that UUID) */
-	adt_node(&a, 22 + (boot_uuid && boot_uuid[0] ? 1 : 0) + (preboot_uuid && preboot_uuid[0] ? 1 : 0) + (root_matching[0] ? 1 : 0) +
-	    (dram_type && dram_type[0] ? 1 : 0) + (dram_vendor && dram_vendor[0] ? 1 : 0) + (disk_medium && disk_medium[0] ? 1 : 0), 3);	/* /chosen */
+	adt_node(&a, 22 + (boot_uuid && boot_uuid[0] ? 1 : 0) + (preboot_uuid && preboot_uuid[0] ? 1 : 0) + (root_matching[0] ? 1 : 0), 3);	/* /chosen */
 	if (root_matching[0]) adt_prop_str(&a, "root-matching", root_matching);
 	if (boot_uuid && boot_uuid[0]) adt_prop_str(&a, "boot-uuid", boot_uuid);
 	if (preboot_uuid && preboot_uuid[0]) adt_prop_str(&a, "apfs-preboot-uuid", preboot_uuid);
 	adt_prop_str(&a, "name", "chosen");
 	adt_prop_u64(&a, "dram-base", phys);
 	adt_prop_u64(&a, "dram-size", size);
-	if (dram_type && dram_type[0]) adt_prop_str(&a, "dram-type", dram_type);
-	if (dram_vendor && dram_vendor[0]) adt_prop_str(&a, "dram-vendor", dram_vendor);
-	if (disk_medium && disk_medium[0]) adt_prop_str(&a, "disk-medium-type", disk_medium);
 	adt_prop(&a, "random-seed", seed, sizeof(seed));
 	adt_prop_str(&a, "firmware-version", "xnulinux-m2");
 	adt_prop_u32(&a, "debug-enabled", 1);
@@ -1410,7 +1391,7 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 	adt_prop_str(&a, "crypto-hash-method", "sha2-384");
 	adt_prop_u32(&a, "chip-id", 0xfe00);
 	adt_prop_u32(&a, "board-id", 0x20);
-	adt_prop_u64(&a, "unique-chip-id", ecid ? ecid : 0x0000584e554c4e58ULL);
+	adt_prop_u64(&a, "unique-chip-id", 0x0000584e554c4e58ULL);
 	adt_prop_u32(&a, "chip-epoch", 0);
 	adt_prop_u32(&a, "security-domain", 1);
 	adt_prop_u32(&a, "certificate-production-status", 0);
@@ -1458,7 +1439,7 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 	}
 	adt_node(&a, 1, 0);				/* /defaults: XNU looks these up without checking */
 	adt_prop_str(&a, "name", "defaults");
-	adt_node(&a, 5 + (soc_name && soc_name[0] ? 1 : 0), 0);	/* /product */
+	adt_node(&a, 4 + (soc_name && soc_name[0] ? 1 : 0), 0);	/* /product */
 	adt_prop_str(&a, "name", "product");
 	/*
 	 * MobileGestalt's product type in sandboxed processes: their profiles let them read only these two /product
@@ -1467,8 +1448,6 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 	adt_prop_str(&a, "sub-product-type", model);
 	adt_prop_str(&a, "unique-model", model);
 	adt_prop_str(&a, "product-name", "xnulinux");
-	/* MobileGestalt's device identifier: chip-id and unique-chip-id, as on a Mac */
-	adt_prop_u32(&a, "udid-version", 2);
 	if (soc_name && soc_name[0])
 		adt_prop_str(&a, "product-soc-name", soc_name);
 	/* /sgx: System Information describes the GPU from the first child of the service of this name (kexts/XnuCpuMetal) */

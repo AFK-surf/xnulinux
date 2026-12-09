@@ -40,10 +40,6 @@ host into the hosted Darwin userspace.*
 *Inside the hosted macOS on DGX Spark: About This Mac (`Chip: Unknown`, `7.80 GB` memory, `macOS Golden Gate 27.2`)
 alongside `sysctl machdep.cpu` (`ARM processor`, `hw.cpufamily: 0`, `hw.ncpu: 4`) and `hw.optional.arm`.*
 
-When the boot script has no host CPU model to pass to `xnu.ko`, `machdep.cpu.brand_string` defaults to
-`Apple Virtual`. This lets tools such as Playwright recognize arm64 through Node.js's CPU model. Set `SOC_NAME`
-in the boot configuration to provide a custom brand string.
-
 ## How it works
 
 ```
@@ -89,7 +85,7 @@ Working on two arm64 Linux setups:
   - Boots to the full macOS desktop (Screen Sharing and SSH working) directly on bare-metal arm64 Linux with `CPUS=4`
     and 8 GiB of RAM reserved for XNU.
   - Renders on the GB10 (`Virtio-GPU Venus (NVIDIA GB10)`, `GPU=auto`) through `xnudrmd`'s virglrenderer backend for a
-    render node that is not virtio-gpu (`gpu/xnu-drm/xnudrmd_virgl.c`, virglrenderer: `tools/dgx-spark/README.md`),
+    render node that is not virtio-gpu (`gpu/xnu-drm/xnudrmd_virgl.c`, virglrenderer 1.2.0: `tools/dgx-spark/README.md`),
     or on the CPU (Mesa lavapipe, `GPU=off`).
 
 Shipping it as a hosted service (what is distributed, what a user installs to run Apple's macOS) is in
@@ -127,8 +123,7 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower 
    IORESOURCE_SYSTEM_RAM`). Then
    `scripts/xnulinux-boot.sh` (on the arm64 Linux host): builds `fki.ko` and `xnu.ko` against the running kernel, brings
    up the network (and the GPU bridge when there is a render node) and boots the hosted system. Its console is
-   `scripts/xnu-console.sh`, its screen `tools/hosted/fb2png.py`, input `tools/hosted/xnu-input.py`, and live WebRTC
-   stream `tools/hosted/xnu-stream.py`. On a bare-metal
+   `scripts/xnu-console.sh`, its screen `tools/hosted/fb2png.py`, input `tools/hosted/xnu-input.py`. On a bare-metal
    host (such as a DGX Spark), set the carve-out (`mem=`, `carve_base=`, `carve_mb=`) to fit the machine's physical
    memory layout; its GPU needs virglrenderer installed before `xnudrmd` is built (`tools/dgx-spark/README.md`), or
    `GPU=off`.
@@ -137,16 +132,6 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower 
    running.
 6. GPU (optional, on the Mac): `gpu/venus/build-darwin.sh` builds the hosted Vulkan driver, `gpu/xnu-cpu-metal/` the
    Metal plugin (see its README).
-
-## Release downloads
-
-Version tags publish `apple-kc-kit.tar.gz`, `XnuCpuMetal.bundle.tar.gz` and `SHA256SUMS` on
-[GitHub Releases](https://github.com/AFK-surf/xnulinux/releases). Verify the two archives with
-`sha256sum -c SHA256SUMS` (or `shasum -a 256 -c SHA256SUMS` on macOS). See
-[the hosted service guide](docs/hosted-service.md#22-the-kernel-kit) for setup and the kit layout.
-
-The `release` workflow also supports manual builds. Download the three files from its `release-assets`
-workflow artifact. To publish from a manual run, select an existing `v*` tag and enable `publish`.
 
 ## Repository layout and licenses
 

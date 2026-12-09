@@ -93,8 +93,7 @@ void fki_realtime(fki_u64 *sec, fki_u64 *nsec) { *sec = *nsec = 0; }
 int fki_bind_cpu(int cpu) { return 0; }
 int fki_num_cpus(void) { return host_cpus; }
 int fki_cpu_mpidr(int cpu, fki_u64 *mpidr) { *mpidr = host_mpidr ? host_mpidr(cpu) : (fki_u64)cpu; return 0; }
-static unsigned int host_kicked_mask;
-void fki_kick_cpu(int cpu) { if (cpu >= 0 && cpu < 32) host_kicked_mask |= 1u << cpu; }
+void fki_kick_cpu(int cpu) {}
 void fki_idle_until(fki_u64 deadline, fki_u64 max_ns, const volatile unsigned int *wake) {}
 void fki_yield(void) {}
 void fki_msleep(unsigned int ms) {}
@@ -111,7 +110,6 @@ void fki_regs_set_reg(void *regs, unsigned int n, unsigned long v) {}
 void *fki_thread_start(int (*fn)(void *), void *arg, int cpu, const char *name) { return &held; }	/* made, and never run */
 void fki_thread_stop(void *thread) {}
 int fki_thread_should_stop(void) { return 1; }
-int fki_fatal_signal_pending(void) { return 0; }
 void fki_thread_wait(const volatile unsigned long *flag) {}
 void fki_thread_wake(void *thread) {}
 /*
@@ -385,9 +383,7 @@ static struct {
 	int cpus; unsigned long ecpus;
 	const char *model, *soc, *gpu, *root_uuid, *boot_uuid, *preboot_uuid, *args;
 	int fb_w, fb_h, vm16k, md0;	/* md0: the root is a RAM disk or a host disk (rd=md0) */
-	const char *serial, *dram_type, *dram_vendor, *disk_medium;
-	unsigned long ecid;
-} want = { 1, 0, "VirtualMac2,1", "Apple Virtual", 0, 0, 0, 0, 0, 1280, 800, 1, 0 };
+} want = { 1, 0, "VirtualMac2,1", 0, 0, 0, 0, 0, 0, 1280, 800, 1, 0 };
 
 static const struct xr_node *dt_root;
 static const struct xr_node *at(const char *path)
@@ -532,7 +528,6 @@ static int boot_data(uint64_t image_end)
 	/* /: IODTPlatformExpert's names; SecureDTFindEntry("name", "device-tree") (PE_init_platform) */
 	CK(xr_find(dt_root, "name", "device-tree") == dt_root, "the first node named \"device-tree\" is not the root");
 	str(dt_root, "/", "model", want.model);
-	if (want.serial) str(dt_root, "/", "serial-number", want.serial); else none(dt_root, "/", "serial-number");
 	if ((p = prop(dt_root, "/", "compatible", 0))) {	/* a list of strings: the platform's, then the model's */
 		static const char own[] = "xnulinux,linux64";
 		int listed = want.model[0] && strcmp(want.model, "xnulinux");
@@ -546,9 +541,6 @@ static int boot_data(uint64_t image_end)
 	n = at("/chosen");
 	u64(n, "/chosen", "dram-base", phys);		/* arm_init: gDramBase, 8 bytes */
 	u64(n, "/chosen", "dram-size", size);
-	if (want.dram_type) str(n, "/chosen", "dram-type", want.dram_type); else none(n, "/chosen", "dram-type");
-	if (want.dram_vendor) str(n, "/chosen", "dram-vendor", want.dram_vendor); else none(n, "/chosen", "dram-vendor");
-	if (want.disk_medium) str(n, "/chosen", "disk-medium-type", want.disk_medium); else none(n, "/chosen", "disk-medium-type");
 	if ((p = prop(n, "/chosen", "random-seed", 0))) {	/* bootseed_init asks PE_get_random_seed for 256 bytes, and all zero is no seed */
 		for (i = 0; i < (int)p->len && !p->val[i]; i++) ;
 		CK(p->len >= 256 && i < (int)p->len, "/chosen \"random-seed\": %u bytes%s; XNU's bootseed_init panics on fewer than 256, or on zeros", p->len,
@@ -566,7 +558,7 @@ static int boot_data(uint64_t image_end)
 	u32(n, "/chosen", "nvram-current-bank", 0);
 	str(n, "/chosen", "crypto-hash-method", "sha2-384");
 	prop(n, "/chosen", "chip-id", 4);		/* IOPlatformExpertDevice::generatePlatformUUID: 4 and 8 bytes */
-	u64(n, "/chosen", "unique-chip-id", want.ecid ? want.ecid : 0x584e554c4e58);	/* ecid=0: the platform's own */
+	prop(n, "/chosen", "unique-chip-id", 8);
 	prop(n, "/chosen", "board-id", 4);
 	prop(n, "/chosen", "chip-epoch", 4);
 	prop(n, "/chosen", "security-domain", 4);
@@ -650,7 +642,6 @@ static int boot_data(uint64_t image_end)
 	str(n, "/product", "unique-model", want.model);
 	str(n, "/product", "sub-product-type", want.model);
 	CK(xr_is_str(prop(n, "/product", "product-name", 0)), "/product \"product-name\" is not a string");
-	u32(n, "/product", "udid-version", 2);
 	if (want.soc) str(n, "/product", "product-soc-name", want.soc); else none(n, "/product", "product-soc-name");
 	/* /sgx: kexts/XnuCpuMetal matches "xnulinux,gpu" and takes a "model" of up to 64 bytes with its terminator */
 	n = at("/sgx");
@@ -912,15 +903,7 @@ static int c_names(void)
 	small(); model = (char *)(want.model = "Mac16,10"); soc_name = (char *)(want.soc = "Cortex-X925"); gpu_model = (char *)(want.gpu = "NVIDIA GB10");
 	return insmod(0, handed);
 }
-static int c_names_empty(void) { small(); soc_name = ""; want.soc = 0; gpu_model = ""; return insmod(0, handed); }
-static int c_hardware(void)
-{
-	small(); serial = (char *)(want.serial = "XN0123456789"); dram_type = (char *)(want.dram_type = "LPDDR5");
-	dram_vendor = (char *)(want.dram_vendor = "SK Hynix"); disk_medium = (char *)(want.disk_medium = "Solid State");
-	ecid = want.ecid = 0x2f1e3d4c5b6aUL;
-	return insmod(0, handed);
-}
-static int c_hardware_empty(void) { small(); serial = ""; dram_type = ""; dram_vendor = ""; disk_medium = ""; return insmod(0, handed); }
+static int c_names_empty(void) { small(); soc_name = ""; gpu_model = ""; return insmod(0, handed); }	/* a script's unset variables: none */
 static int c_model_own(void) { small(); model = (char *)(want.model = "xnulinux"); return insmod(0, handed); }	/* the platform's own name: once */
 static char longname[400000];
 static int c_model_78(void)	/* with the platform's name, the 96 bytes the module has for the list */
@@ -1223,34 +1206,6 @@ static int c_no_events(void)
 	for (char *n = (char *)file + st->stroff; n < (char *)file + st->stroff + st->strsize; n += strlen(n) + 1)
 		if (!strcmp(n, "_linux64_host_events")) n[1] = 'L';
 	return insmod(-22, 0) || !strstr(last_log, "_linux64_host_events");
-}
-
-/*
- * A CPU ending the run via LINUX64_CALL_PANIC sets stop_run, commits the stop, and kicks every other running CPU so
- * another CPU's next upcall (such as linux64_spin_relax's LINUX64_CALL_PREEMPTED) returns 1 immediately.
- */
-static void panic_stops_all_in_run(void)
-{
-	int bad = 0;
-
-	cpu_running[1] = 1;
-	cpu_running[2] = 1;
-	host_kicked_mask = 0;
-	CK(xnu_hook(LINUX64_CALL_PANIC, (unsigned long)"test panic", 0) == 1, "panic upcall did not return 1");
-	CK(stop_run == 1, "panic did not set stop_run");
-	CK((stop_state & STOP_COMMIT) != 0, "panic did not set STOP_COMMIT");
-	CK(host_kicked_mask == ((1u << 1) | (1u << 2)), "panic kicked mask %#x, expected 0x6", host_kicked_mask);
-	CK(xnu_hook(LINUX64_CALL_PREEMPTED, 1, 0) == 1, "subsequent preempted upcall after panic did not return 1");
-	cpu_running[1] = 0;
-	cpu_running[2] = 0;
-	run_bad = bad;
-}
-static int panic_stops_all_after(void) { return run_bad; }
-static int c_panic_stops_all(void)
-{
-	small(); sym("_linux64_cpu_entry", TARGET); firmware[0].size = st->stroff + st->strsize;
-	host_cpus = 4; cpus = 4; in_run = panic_stops_all_in_run;
-	return insmod(0, panic_stops_all_after);
 }
 
 /* what a load is refused for, with nothing left held: no image; a kernel without the hook; one built for another linux64_abi.h */
@@ -1617,8 +1572,6 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "a host CPU whose MPIDR has another's slot: the CPUs below it", c_cpus_slot },
 	{ "model, soc_name and gpu_model: in the root, /product and /sgx", c_names },
 	{ "soc_name and gpu_model given empty: no property", c_names_empty },
-	{ "serial, ecid, dram_type, dram_vendor and disk_medium: in the root and /chosen", c_hardware },
-	{ "serial, dram_type, dram_vendor and disk_medium given empty: no property", c_hardware_empty },
 	{ "model=xnulinux: listed once in the root's compatible", c_model_own },
 	{ "a model of 78 characters: the last that fits the root's compatible", c_model_78 },
 	{ "a soc_name the device tree has no room for is refused", c_name_huge },
@@ -1639,7 +1592,6 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "XNU's channel: bytes each way, a ring that takes part of a write or none, the device closing and opening again", c_chan },
 	{ "the host's events: XNU's channels' only, to XNU's memory at the return of any call on its CPU 0", c_events },
 	{ "a kernel without linux64_host_events is refused, and said", c_no_events },
-	{ "panic sets stop_run, commits stop, kicks other CPUs, and ends subsequent upcalls", c_panic_stops_all },
 	{ "fb_height=0: no framebuffer, no Video, no /arm-io/gpu", c_fb_none },
 	{ "fb_width=-1280: none either", c_fb_neg },
 	{ "a 1366 x 767 framebuffer", c_fb_odd },

@@ -18,8 +18,8 @@ Both boot on the same `xnu.ko` and kernel, so a host can switch between them wit
 
 ## 2. What we ship
 
-Everything below is built from source in this repository and the upstream projects referenced by the build scripts.
-None of it is Apple's, and every artifact comes with its source.
+Everything below is built from source in this repository and pinned upstreams. None of it is Apple's, and every
+artifact comes with its source.
 
 ### 2.1 The host layer (Linux side)
 
@@ -38,8 +38,7 @@ The host Linux is a stock arm64 distribution kernel (Ubuntu 24.04 is tested) wit
 
 ### 2.2 The kernel kit
 
-`apple-kc-kit.tar.gz` from a version release unpacks to `apple-kc-kit/`. The release build uses
-`scripts/apple-kc/package.sh KIT` for the kernel and kexts and adds the user-side linker:
+`scripts/apple-kc/package.sh KIT` (after `scripts/vm-xnu-rebuild.sh`) writes it. It is about 95 MB:
 
 | File | What |
 |---|---|
@@ -47,12 +46,10 @@ The host Linux is a stock arm64 distribution kernel (Ubuntu 24.04 is tested) wit
 | `kexts/NAME/` | our kexts as arm64e objects plus the description `kclink` links them from (`XnuCPU`, `XnuDisk`, `XnuDrm`, `XnuChan`, display, input, ethernet...) |
 | `kc-free.bin` | the PureDarwin kernel collection (`scripts/free-kc/build.sh`). It is the same byte for byte whether or not any Apple kernelcache is visible to the build. |
 | `kit.json` | for `link.sh`: the sha256 of the one kernelcache it links against and Apple's IPSW URL for it, the Apple kexts to keep (`scripts/apple-kc/keep.txt`), the pointers to rebind, AMFI's platform version |
-| `scripts/apple-kc/{link.sh,im4p.py}`, `scripts/kclink/{kclink,kextld,macho}.py`, `scripts/kc-amfi-platform.py` | the user-side linker and scripts (GPL-2.0-only), included in the release archive |
+| `scripts/kclink`, `scripts/apple-kc`, `scripts/kc-amfi-platform.py` | the linker and the user-side scripts (GPL-2.0-only), shipped with the kit but not in it (`package.sh` writes the four files above): unpacked as `/opt/xnulinux/scripts` (§4) |
 
 The kernel's segment slots are laid out for one macOS build (today 27.2, `26B123`, `kernelcache.release.vma2`). Each
-macOS build we support gets its own kit, and `link.sh` refuses any other kernelcache. The release runner reads
-the kernelcache to place the kernel's segments, records its SHA-256 and removes the temporary file before packaging.
-The released kit contains the source-built components and the linker.
+macOS build we support gets its own kit, and `link.sh` refuses any other kernelcache.
 
 ### 2.3 The PureDarwin system disk
 
@@ -66,8 +63,7 @@ The released kit contains the source-built components and the linker.
 
 ### 2.4 The GPU parts for macOS users
 
-The `XnuCpuMetal.bundle.tar.gz` release asset unpacks to the universal `XnuCpuMetal.bundle/`, with arm64 and
-arm64e slices and both Vulkan drivers. The user's disk script installs the bundle into their macOS disk.
+We ship these. The user's disk script installs them into their own macOS disk:
 
 | Artifact | License |
 |---|---|
@@ -90,8 +86,7 @@ arm64e slices and both Vulkan drivers. The user's disk script installs the bundl
 2. **Memory.** `scripts/vm-install-fki-service.sh` with `LINUX_MEM`, `CARVE_BASE` and `CARVE_MB` for that host's
    physical memory map. The carve-out is RAM Linux never manages. The hosted kernel's `RAM_MB` has to fit inside it
    (8 GB → `RAM_MB=7900`). Reboot once.
-3. **Kit.** Unpack the release archive and place its `apple-kc-kit/` directory at `/opt/xnulinux/kit`.
-   Install `/opt/xnulinux/kit/kc-free.bin` as `/lib/firmware/xnu/kc-free.bin`.
+3. **Kit.** Unpack it to `/opt/xnulinux/kit`, and install `kc-free.bin` as `/lib/firmware/xnu/kc-free.bin`.
 4. **Default system.** Put the PureDarwin disk at `/var/lib/xnulinux/pd.img` with its `pd.conf`. Configure
    `/etc/xnulinux.conf` as follows, then run `scripts/install-service.sh`:
    ```
@@ -117,15 +112,13 @@ Apple's installer (`tart` or another Virtualization.framework installer).
 
 1. **Kernel collection: link Apple's kexts into the shipped kit.** On the Linux host:
    ```
-   /opt/xnulinux/kit/scripts/apple-kc/link.sh /opt/xnulinux/kit
+   /opt/xnulinux/scripts/apple-kc/link.sh /opt/xnulinux/kit
    ```
    It downloads only `kernelcache.release.vma2` from Apple's macOS 27.2 IPSW (HTTP range requests, about 81 MB, not the
    whole IPSW) and checks its sha256 against `kit.json`. It then links the Apple kexts the kit names (31, 72 with their dependencies) with our kernel
-   and kexts using `scripts/kclink`, and installs the result as `/lib/firmware/xnu/kc-apple.bin`. The adjacent
-   `kc-apple.bin.corecrypto.sha256` holds the SHA-256 of corecrypto's loaded segments before EL0 instruction patching.
-   On a pure EL0 host, the operator can pass that value explicitly as the `el0_fips_sha256` module parameter for
-   this collection. A local IPSW, its URL, the IM4P or an unpacked kernelcache can be given as a second argument
-   instead. The output is the same byte for byte on every machine.
+   and kexts using `scripts/kclink`, and installs the result as `/lib/firmware/xnu/kc-apple.bin`. A local IPSW, its URL,
+   the IM4P or an unpacked kernelcache can be given as a second argument instead. The output is the same byte for byte
+   on every machine.
 2. **System disk: Apple's installer, on a Mac.** Install macOS from Apple's IPSW into a Virtualization.framework
    disk (`tart create NAME --from-ipsw …`), then run `SRC=~/.tart/vms/NAME/disk.img scripts/mk-macvm-disk.sh` (it works on an APFS clone of it). It merges the
    OS cryptex into the system volume (`docs/production.md` §3), adds to the Data volume: the local user and automatic login, the Metal plugin (§2.4), the

@@ -5,9 +5,9 @@
 name: xnu-drm-virgl
 on:
   push:
-    paths: [.github/workflows/xnu-drm-virgl.yml, gpu/xnu-drm/**, gpu/venus/virglrenderer-patches/**, tools/dgx-spark/gpu/build-virglrenderer.sh]
+    paths: [.github/workflows/xnu-drm-virgl.yml, gpu/xnu-drm/**, tools/dgx-spark/gpu/build-virglrenderer.sh]
   pull_request:
-    paths: [.github/workflows/xnu-drm-virgl.yml, gpu/xnu-drm/**, gpu/venus/virglrenderer-patches/**, tools/dgx-spark/gpu/build-virglrenderer.sh]
+    paths: [.github/workflows/xnu-drm-virgl.yml, gpu/xnu-drm/**, tools/dgx-spark/gpu/build-virglrenderer.sh]
 jobs:
   test:
     runs-on: ubuntu-24.04

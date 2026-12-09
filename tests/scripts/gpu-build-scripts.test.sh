@@ -80,9 +80,7 @@ W=$T/w2 /bin/bash "$P/tools/dgx-spark/gpu/build-virglrenderer.sh" > "$T/out" 2>&
 check 'build-virglrenderer.sh, the download cut short: it stops, nothing kept as the tarball' [ $s != 0 -a "$(tarballs "$T/w2")" = 0 ]
 echo ok > "$T/curl"
 W=$T/w2 /bin/bash "$P/tools/dgx-spark/gpu/build-virglrenderer.sh" > "$T/out" 2>&1; s=$?
-check '... and the next run downloads again, the Venus protocol too, and builds' [ $s = 0 -a "$(grep -c '^curl ' "$T/calls")" = 3 ]
-check '... with each of gpu/venus/virglrenderer-patches applied' \
-  [ "$(grep -c '^patch -d src ' "$T/calls")" = "$(ls "$P"/gpu/venus/virglrenderer-patches/*.patch | wc -l | tr -d ' ')" ]
+check '... and the next run downloads again and builds' [ $s = 0 -a "$(grep -c '^curl ' "$T/calls")" = 2 ]
 
 # ---- gpu/xnu-cpu-metal/scripts/fetch-sources.sh
 M=$P/gpu/xnu-cpu-metal; mkdir -p "$M/src"
