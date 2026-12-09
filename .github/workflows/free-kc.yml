@@ -15,8 +15,8 @@ on:
       - tests/free-kc/**
 jobs:
   test:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     steps:
-      - uses: useblacksmith/checkout@v1
+      - uses: actions/checkout@v4
       - name: The kernel's slots from layout.json
         run: python3 tests/free-kc/test_kernel_slots.py -v

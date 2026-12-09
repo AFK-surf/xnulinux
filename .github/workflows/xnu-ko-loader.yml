@@ -10,8 +10,8 @@ on:
     paths: [.github/workflows/xnu-ko-loader.yml, xnu-ko/**, fki-ko/fki.h, xnu-patches/include/**]
 jobs:
   loader:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     steps:
-      - uses: useblacksmith/checkout@v1
+      - uses: actions/checkout@v4
       - name: xnu.ko's loader in user space (AddressSanitizer)
         run: xnu-ko/test/run.sh

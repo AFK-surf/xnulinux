@@ -9,9 +9,9 @@ on:
     paths: [.github/workflows/xnu-drm.yml, gpu/xnu-drm/**]
 jobs:
   test:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     steps:
-      - uses: useblacksmith/checkout@v1
+      - uses: actions/checkout@v4
       - name: xnudrmd
         run: make -C gpu/xnu-drm VIRGL=0
       - name: The Makefile and the virglrenderer backend
