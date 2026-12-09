@@ -8,9 +8,9 @@ on:
   pull_request:
 jobs:
   build:
-    runs-on: ubuntu-24.04-arm
+    runs-on: blacksmith-4vcpu-ubuntu-2404-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
       - name: Kernel headers
         run: |
           sudo apt-get update -qq
@@ -34,21 +34,21 @@ jobs:
           test "$(modinfo -F license fki-ko/fki.ko)" = GPL
           test "$(modinfo -F license xnu-ko/xnu.ko)" = Proprietary
   chan:
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
       - name: fki's byte channels in user space (AddressSanitizer)
         run: fki-ko/test/chan/run.sh
   apple-kc:
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
       - name: scripts/apple-kc (package.sh, link.sh) on stand-ins for what they read
         run: tests/apple-kc/run.sh
   spdx:
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
       - name: Every source file has an SPDX-License-Identifier
         run: |
           missing=$(git ls-files '*.c' '*.h' '*.cpp' '*.mm' '*.m' '*.rs' '*.S' '*.s' '*.sh' '*.py' '*.metal' '*.comp' '*Makefile' |
