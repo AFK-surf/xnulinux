@@ -7,9 +7,9 @@ on:
   pull_request:
 jobs:
   build:
-    runs-on: ubuntu-24.04-arm
+    runs-on: blacksmith-4vcpu-ubuntu-2404-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
       - name: The newest headers of each series
         run: |
           sudo apt-get update -qq

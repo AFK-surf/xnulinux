@@ -16,7 +16,7 @@ permissions:
   contents: read
 jobs:
   bundle:
-    runs-on: macos-latest
+    runs-on: blacksmith-6vcpu-macos-26
     timeout-minutes: 350
     defaults:
       run:

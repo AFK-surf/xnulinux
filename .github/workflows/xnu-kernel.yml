@@ -28,10 +28,10 @@ on:
       - scripts/kclink/**
 jobs:
   kernel:
-    runs-on: ubuntu-24.04-arm
+    runs-on: blacksmith-4vcpu-ubuntu-2404-arm
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
       - name: The machine
         run: |
           uname -srm; nproc; free -g | sed -n 2p; df -h / "$HOME" | sed -n '2,3p'

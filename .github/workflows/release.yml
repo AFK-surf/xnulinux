@@ -18,10 +18,10 @@ jobs:
     uses: ./.github/workflows/metal-plugin.yml
 
   apple-kc-kit:
-    runs-on: ubuntu-24.04-arm
+    runs-on: blacksmith-4vcpu-ubuntu-2404-arm
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
         with:
           persist-credentials: false
       - name: Build and package the kernel kit
@@ -64,13 +64,13 @@ jobs:
 
   publish:
     needs: [metal-bundle, apple-kc-kit]
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     concurrency:
       group: release-assets-${{ github.ref }}
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
         with:
           persist-credentials: false
       - uses: actions/download-artifact@v4

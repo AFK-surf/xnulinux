@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04-arm, ubuntu-24.04, macos-latest]
+        os: [blacksmith-4vcpu-ubuntu-2404-arm, blacksmith-4vcpu-ubuntu-2404, blacksmith-6vcpu-macos-26]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

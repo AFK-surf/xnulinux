@@ -7,8 +7,8 @@ on:
   pull_request:
 jobs:
   test:
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
       - name: The kernel collection linker's tests
         run: python3 -m unittest discover -s tests/kclink -v

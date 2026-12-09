@@ -10,9 +10,9 @@ on:
     paths: [.github/workflows/xnu-drm-virgl.yml, gpu/xnu-drm/**, gpu/venus/virglrenderer-patches/**, tools/dgx-spark/gpu/build-virglrenderer.sh]
 jobs:
   test:
-    runs-on: ubuntu-24.04
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
       - name: virglrenderer with Venus, and llvmpipe
         run: |
           sudo apt-get update -qq
