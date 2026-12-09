@@ -17,12 +17,11 @@ on:
 jobs:
   fp:
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
-        oid: [ubuntu-26.04]
-        os: [mac-latest]
+        os: [ubuntu-24.04-arm, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v8
+      - uses: actions/checkout@v4
       - name: A host call that changes every FP/SIMD register
         run: uname -sm; cc --version | head -1; bash tests/xnu-patches/hostcall-fp.sh
