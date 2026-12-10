@@ -1,0 +1,206 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -178,6 +178,7 @@
+ bsd/net/ether_inet6_pr_module.c		optional ether inet bound-checks
+ bsd/net/if_loop.c			optional loop bound-checks
+ bsd/kern/linux64_host.c		standard
++bsd/net/if_linux64.c			optional ether networking bound-checks
+ bsd/net/if_mib.c			optional networking bound-checks
+ bsd/net/if_vlan.c			optional vlan bound-checks
+ bsd/net/if_fake.c			optional if_fake bound-checks
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -835,6 +835,9 @@
+ 	/* Register the built-in dlil ethernet interface family */
+ 	bsd_init_kprintf("calling ether_family_init\n");
+ 	ether_family_init();
++	/* The x86 console uses the hosted ifnet when requested at boot. */
++	extern void linux64_net_attach(void);
++	linux64_net_attach();
+ #endif /* ETHER */
+ 
+ #if NETWORKING
+diff --git a/bsd/net/if_linux64.c b/bsd/net/if_linux64.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/net/if_linux64.c
+@@ -0,0 +1,177 @@
++/* SPDX-License-Identifier: APSL-2.0 */
++/*
++ * LINUX64 (xnulinux): the hosted kernel's Ethernet interface en0.
++ *
++ * Frame traffic crosses the hosted ABI to the Linux xnu0 device. A receive
++ * thread polls the host and hands frames to the Darwin network stack.
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/kernel.h>
++#include <sys/mbuf.h>
++#include <sys/socket.h>
++#include <sys/sockio.h>
++#include <sys/kpi_mbuf.h>
++#include <net/if.h>
++#include <net/if_types.h>
++#include <net/if_ether.h>
++#include <net/ethernet.h>
++#include <net/kpi_interface.h>
++#include <kern/thread.h>
++#include <kern/locks.h>
++#include <kern/sched_prim.h>
++
++#include <linux64/linux64.h>
++#include <pexpert/pexpert.h>
++
++extern long linux64_net_send(const void *frame, unsigned long length);
++extern long linux64_net_recv(void *buffer, unsigned long size);
++
++#define L64_FRAME_MAX   (ETHER_MAX_LEN + 64)
++
++static ifnet_t l64_ifp;
++static uint8_t l64_txbuf[L64_FRAME_MAX];
++static uint8_t l64_rxbuf[L64_FRAME_MAX];
++static LCK_GRP_DECLARE(l64_lck_grp, "linux64_net");
++static LCK_MTX_DECLARE(l64_tx_lock, &l64_lck_grp);
++static int l64_rx_event;
++
++/* the MAC is locally administered: 02:58:4e:55:00:01 ("XNU") */
++static const uint8_t l64_mac[ETHER_ADDR_LEN] = { 0x02, 0x58, 0x4e, 0x55, 0x00, 0x01 };
++
++static errno_t
++l64_output(ifnet_t ifp, mbuf_t m)
++{
++	size_t len = mbuf_pkthdr_len(m);
++
++	if (len < ETHER_HDR_LEN || len > sizeof(l64_txbuf)) {
++		ifnet_stat_increment_out(ifp, 0, 0, 1);
++		mbuf_freem(m);
++		return 0;
++	}
++	lck_mtx_lock(&l64_tx_lock);
++	int sent = mbuf_copydata(m, 0, len, l64_txbuf) == 0 &&
++	    linux64_net_send(l64_txbuf, len) == (long)len;
++	ifnet_stat_increment_out(ifp, sent, sent ? (uint32_t)len : 0, !sent);
++	lck_mtx_unlock(&l64_tx_lock);
++	mbuf_freem(m);
++	return 0;
++}
++
++static errno_t
++l64_ioctl(ifnet_t ifp, u_long cmd, void *data)
++{
++	switch (cmd) {
++	case SIOCSIFFLAGS:
++		/* the link to the host is always there: running whenever it is up */
++		ifnet_set_flags(ifp, (ifnet_flags(ifp) & IFF_UP) ? IFF_RUNNING : 0, IFF_RUNNING);
++		return 0;
++	case SIOCSIFADDR:
++	case SIOCAIFADDR:
++	case SIOCADDMULTI:
++	case SIOCDELMULTI:
++		return 0;
++	case SIOCSIFMTU: {
++		struct ifreq *ifr = (struct ifreq *)data;
++		if (ifr->ifr_mtu < 68 || ifr->ifr_mtu > ETHERMTU) {
++			return EINVAL;
++		}
++		return ifnet_set_mtu(ifp, (uint32_t)ifr->ifr_mtu);
++	}
++	default:
++		return EOPNOTSUPP;
++	}
++}
++
++static void
++l64_input_one(long len)
++{
++	mbuf_t m = NULL;
++	struct ifnet_stat_increment_param stats = {};
++
++	/* one packet-header mbuf with a 2 KB cluster holds any frame (ETHER_MAX_LEN 1518): no chain to walk */
++	if (len > MCLBYTES || mbuf_getpacket(MBUF_WAITOK, &m) != 0 || m == NULL) {
++		return;
++	}
++	memcpy(mbuf_data(m), l64_rxbuf, (size_t)len);
++	mbuf_setlen(m, (size_t)len);
++	mbuf_pkthdr_setlen(m, (size_t)len);
++	mbuf_pkthdr_setrcvif(m, l64_ifp);
++	mbuf_pkthdr_setheader(m, mbuf_data(m));
++	mbuf_setdata(m, (char *)mbuf_data(m) + ETHER_HDR_LEN, mbuf_len(m) - ETHER_HDR_LEN);
++	mbuf_pkthdr_adjustlen(m, -ETHER_HDR_LEN);
++	stats.packets_in = 1;
++	stats.bytes_in = (uint32_t)len;
++	ifnet_input(l64_ifp, m, &stats);
++}
++
++static void
++l64_rx_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	for (;;) {
++		for (int n = 0; n < 256; n++) {
++			long len = linux64_net_recv(l64_rxbuf, sizeof(l64_rxbuf));
++			if (len < ETHER_HDR_LEN) {
++				break;
++			}
++			l64_input_one(len);
++		}
++		assert_wait_timeout((event_t)&l64_rx_event, THREAD_UNINT, 2, NSEC_PER_MSEC);
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++}
++
++void linux64_net_attach(void);
++void
++linux64_net_attach(void)
++{
++	struct ifnet_init_eparams init = {};
++	ifnet_t ifp = NULL;
++	thread_t th = THREAD_NULL;
++	errno_t err;
++	int enabled = 0;
++
++	if (!linux64_hook || !PE_parse_boot_argn("linux64-ifnet", &enabled, sizeof(enabled)) || !enabled) {
++		return;
++	}
++	init.ver = IFNET_INIT_CURRENT_VERSION;
++	init.len = sizeof(init);
++	init.flags = IFNET_INIT_LEGACY | IFNET_INIT_NX_NOAUTO;
++	init.uniqueid = "linux64-en0";
++	init.uniqueid_len = sizeof("linux64-en0") - 1;
++	init.name = "en";
++	init.unit = 0;
++	init.family = IFNET_FAMILY_ETHERNET;
++	init.type = IFT_ETHER;
++	init.output = l64_output;
++	init.demux = ether_demux;
++	init.add_proto = ether_add_proto;
++	init.del_proto = ether_del_proto;
++	init.check_multi = ether_check_multi;
++	init.framer_extended = ether_frameout_extended;
++	init.ioctl = l64_ioctl;
++	init.broadcast_addr = etherbroadcastaddr;
++	init.broadcast_len = ETHER_ADDR_LEN;
++	err = ifnet_allocate_extended(&init, &ifp);
++	if (err != 0) {
++		printf("linux64: en0 allocate failed %d\n", err);
++		return;
++	}
++	ifnet_set_mtu(ifp, ETHERMTU);
++	ifnet_set_hdrlen(ifp, ETHER_HDR_LEN);
++	ifnet_set_flags(ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST | IFF_RUNNING, 0xffff);
++	ifnet_set_baudrate(ifp, 1000ULL * 1000 * 1000);
++	err = ifnet_attach(ifp, NULL);
++	if (err != 0) {
++		printf("linux64: en0 attach failed %d\n", err);
++		ifnet_release(ifp);
++		return;
++	}
++	ifnet_set_lladdr(ifp, l64_mac, sizeof(l64_mac));
++	l64_ifp = ifp;
++	if (kernel_thread_start(l64_rx_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++	printf("linux64: en0 attached (%02x:%02x:%02x:%02x:%02x:%02x), frames through the host's xnu0\n",
++	    l64_mac[0], l64_mac[1], l64_mac[2], l64_mac[3], l64_mac[4], l64_mac[5]);
++}
