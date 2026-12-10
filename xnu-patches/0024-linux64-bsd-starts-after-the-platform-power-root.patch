@@ -1,0 +1,54 @@
+From: xnulinux
+Subject: [PATCH] linux64: BSD starts after the platform driver's power root
+
+bsd_init() -> IOKitInitializeTime() waits up to 30 s for IORTC. On hardware the
+platform kext publishes it, so BSD starts once the platform driver is up. A
+hosted kernel has no RTC (its wall clock is the host's), and on kc-free.bin
+(no platform kext, IOPanicPlatform's generic stand-in) nothing publishes IORTC,
+so BSD started while the platform driver was still starting. IOPlatformExpert::
+start() attaches IOResources (setPlatform()) before it makes the power root
+(PMInstantiatePowerDomains()); BSD's IOBSD resource then matched IONetworkStack,
+whose start() calls registerPrioritySleepWakeInterest() and dereferences
+gRootDomain while it was still NULL: a data abort at address 0 in
+_IOConfigThread, which ended the run ("XNU took a fault it cannot handle").
+Whether it happened depended on the two CPUs' timing.
+
+Hosted, wait instead for the IOKit resource, which publishPMRootDomain()
+publishes once the power root exists, and stop with a panic that says so when
+no platform driver brings one within the same 30 s.
+
+diff --git a/iokit/Kernel/IOStartIOKit.cpp b/iokit/Kernel/IOStartIOKit.cpp
+index f09a1dd..a0393e6 100644
+--- a/iokit/Kernel/IOStartIOKit.cpp
++++ b/iokit/Kernel/IOStartIOKit.cpp
+@@ -68,6 +68,7 @@ SECURITY_READ_ONLY_LATE(static IOPlatformExpertDevice*) gRootNub;
+ 
+ #include <kern/clock.h>
+ #include <sys/time.h>
++#include <linux64/linux64.h>
+ 
+ void
+ IOKitInitializeTime( void )
+@@ -79,8 +80,20 @@ IOKitInitializeTime( void )
+ 
+ // RTC is not present on this target
+ #ifndef BCM2837
+-	IOService::waitForService(
+-		IOService::resourceMatching("IORTC"), &t );
++	if (linux64_hook) {
++		/*
++		 * LINUX64 (xnulinux): no RTC (the wall clock is the host's), so nothing may publish IORTC (kc-free.bin has no
++		 * platform kext). What the wait stands for on hardware is the platform driver having started: wait for its
++		 * power root, which publishPMRootDomain announces with the IOKit resource. BSD publishes IOBSD next, and
++		 * IONetworkStack::start, matched on it, dereferences gRootDomain.
++		 */
++		if (!IOService::waitForService(IOService::resourceMatching("IOKit"), &t)) {
++			panic("linux64: no platform driver with a power root after %u s", t.tv_sec);
++		}
++	} else {
++		IOService::waitForService(
++			IOService::resourceMatching("IORTC"), &t );
++	}
+ #endif
+ #if defined(__i386__) || defined(__x86_64__)
+ 	IOService::waitForService(

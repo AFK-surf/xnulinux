@@ -1,0 +1,70 @@
+From: xnulinux
+Subject: [PATCH] linux64: a hosted userland without the IOKit daemon (-no_iokit_daemon)
+
+StartIOKitMatching() holds a busy count on the registry root while
+OSKext::iokitDaemonAvailable(), which is driverkitEnabled() and so always true
+on macOS. Only the daemon's loadfilesetkc kext request ends it
+(OSKext::loadFileSetKexts() -> IOService::iokitDaemonLaunched()). On macOS
+kernelmanagerd sends it. PureDarwin has no kernelmanagerd: its pdkext sends
+loadfilesetkc only for an auxiliary collection, so on kc-free.bin the root
+stayed busy for the whole run. configd waits for the registry to go quiet
+before it names interfaces ("timed out waiting for IOKit to quiesce, Busy
+services: xnulinux,linux64 [1, 300518 ms]", then "No network stack object"),
+so en0 never came up.
+
+A hosted kernel booted with -no_iokit_daemon reports no IOKit daemon: no busy
+count and no deferred matches, as in XNU's own -restore case. IOUserResources'
+IOKit is then published with the power root, as a NO_KEXTD build does, since no
+daemon will publish it. A daemon request in that environment panics, as XNU
+already does (pdkext with an auxiliary collection would be one).
+
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+index 5a2799e..d35739e 100644
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -1657,6 +1657,10 @@ IOService::publishPMRootDomain( void )
+ #if NO_KEXTD
+ 	// Publish IOUserResources now since there is no IOKit daemon.
+ 	publishUserResource(gIOResourceIOKitKey);
++#else
++	if (!OSKext::iokitDaemonAvailable()) {
++		publishUserResource(gIOResourceIOKitKey);       /* LINUX64: hosted, -no_iokit_daemon */
++	}
+ #endif
+ 	IOServicePH::init(getPMRootDomain());
+ }
+diff --git a/libkern/c++/OSKext.cpp b/libkern/c++/OSKext.cpp
+index 186c3a9..c334a73 100644
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -30,6 +30,7 @@
+ 
+ extern "C" {
+ #include <string.h>
++#include <linux64/linux64.h>
+ #include <kern/clock.h>
+ #include <kern/host.h>
+ #include <kern/kext_alloc.h>
+@@ -1630,6 +1631,22 @@ OSKext::iokitDaemonAvailable(void)
+ 	}
+ #endif /* XNU_TARGET_OS_XR || XNU_TARGET_OS_BRIDGE */
+ 
++	/*
++	 * LINUX64 (xnulinux): a hosted userland without kernelmanagerd (PureDarwin) says so with -no_iokit_daemon.
++	 * Waiting for it there would keep the registry root busy forever (StartIOKitMatching's count, which only the
++	 * daemon's loadfilesetkc request ends) and leave deferred matches unstarted.
++	 */
++	if (linux64_hook) {
++		static int no_daemon = -1;
++		if (no_daemon < 0) {
++			int notused;
++			no_daemon = PE_parse_boot_argn("-no_iokit_daemon", &notused, sizeof(notused)) ? 1 : 0;
++		}
++		if (no_daemon) {
++			return false;
++		}
++	}
++
+ 	return driverkitEnabled();
+ }
+ 
