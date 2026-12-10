@@ -29,6 +29,7 @@ struct xnu_image {
 	u64_t entry;			/* unslid */
 	u32_t filetype;			/* MH_EXECUTE kernel or MH_FILESET kernel collection */
 	u64_t kernel_mh;		/* MH_FILESET: the com.apple.kernel entry's header (unslid vmaddr) */
+	u64_t collection_mh;		/* MH_FILESET: mapped address of the outer file header */
 };
 struct fileset_entry_lc { u32_t cmd, cmdsize; u64_t vmaddr, fileoff; u32_t entry_id, reserved; };
 
