@@ -151,6 +151,17 @@ void linux64_spin_relax(void);
 /* osfmk/kern/sched_prim.c: every thread's state and saved frames to the host log (on the host's request) */
 void linux64_dump_threads(void);
 
+/*
+ * Alias pages (bsd/kern/linux64_host.c): physical page numbers above all memory, each standing for the four 4 KB
+ * frames of the host's that make one 16 KB VM page, wherever those frames are. pmap gives each of the page's table
+ * entries its own frame and marks it with LINUX64_PTE_ALIAS, a software bit of the entry that XNU leaves alone.
+ */
+#define LINUX64_ALIAS_BASE      0x100000000000ULL       /* 16 TB, and 64 GB from there: no host has memory there */
+#define LINUX64_ALIAS_SIZE      0x1000000000ULL
+#define LINUX64_ALIAS_PAGE_SIZE 0x4000ULL
+#define LINUX64_PTE_ALIAS       0x0080000000000000ULL
+const __UINT64_TYPE__ *linux64_alias_frames(__UINT64_TYPE__ pa);
+
 #ifdef __cplusplus
 }
 #endif

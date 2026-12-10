@@ -26,9 +26,8 @@ virglrenderer on the machine's Vulkan driver (`gpu/xnu-drm/xnudrmd_virgl.c`). Ub
 `gpu/venus/virglrenderer-patches`. With `GPU=auto` and the
 Venus driver in `/Library/GPUBundles/XnuCpuMetal.bundle`, Metal and WindowServer run on `Virtio-GPU Venus (NVIDIA GB10)`.
 
-The backend's shared memory is Linux's 4 KB pages, not contiguous, and XnuDrm cannot map those into a task with 16 KB VM
-pages (`map handle ...: 0xe00002bd`; every client then falls back to the software renderer): `xnulinux-boot.sh` starts
-XNU with `vm16k=0` when xnudrmd serves this backend.
+The backend's shared memory is Linux's 4 KB pages, not contiguous. A task with 16 KB VM pages (`xnu.ko`'s default) maps
+them through the kernel's alias pages (`xnu-patches/0023`): a page number that stands for the four frames of a VM page.
 
 NVIDIA's driver (580) on this machine, measured natively:
 
