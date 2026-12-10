@@ -20,7 +20,7 @@ use metal2vulkan_runtime::{
     ArgumentEncoder, BlitCommandEncoder, BlitOption, Buffer, ClearColor, CommandBuffer,
     CommandBufferStatus, CommandQueue, ComputeCommandEncoder, ComputePipelineState, Deallocator,
     DepthStencilState, Device, DeviceOptions, Event, EventRef, Fence, Function,
-    FunctionDescriptor, HeapDescriptor, HeapType, HostBacking, HostMemory, IoSurfacePlane, IoSurfaceYCbCr,
+    FunctionDescriptor, HeapDescriptor, MessageSink, HeapType, HostBacking, HostMemory, IoSurfacePlane, IoSurfaceYCbCr,
     Library, LoadAction, MultisampleDepthResolveFilter, MultisampleStencilResolveFilter, Origin,
     PipelineOptions, Region, RenderCommandEncoder, RenderPassDescriptor, RenderPipelineState,
     ResourceOptions, ResourceRef, SamplerState, ScissorRect, ShaderCacheOptions, SharedEvent,
@@ -45,10 +45,17 @@ fn trace_errors() -> bool {
     *ON.get_or_init(|| std::env::var_os("XNU_CPU_METAL_TRACE").is_some())
 }
 
+/// A line on stderr. A failed write is left at that: `eprintln!` panics on one, and the host process may have no
+/// stderr to write to (a sandboxed service), where a panic's unwind ends an arm64e process.
+fn stderr_line(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
+}
+
 fn set_error(msg: impl Into<String>) {
     let s = msg.into();
     if trace_errors() {
-        eprintln!("xm2v: {s}");
+        stderr_line(&format!("xm2v: {s}"));
     }
     LAST_ERR.with(|cell| {
         let mut buf = cell.borrow_mut();
@@ -398,6 +405,12 @@ pub extern "C" fn xm2v_device_open_direct(
             sc.memory_capacity = mem_mb << 20;
             opts.shader_cache = sc;
         }
+        // The device's degrade notices, which the runtime would print with `eprintln!` itself
+        opts.messages = Some(MessageSink::new(|m| {
+            if m.degradation.is_some() {
+                stderr_line(&m.text);
+            }
+        }));
         let res = Device::system_default_with(&opts).map_err(|e| format!("device open: {e:?}"));
         if icd_opt.is_some() {
             unsafe {
