@@ -20,8 +20,8 @@ use metal2vulkan_runtime::{
     ArgumentEncoder, BlitCommandEncoder, BlitOption, Buffer, ClearColor, CommandBuffer,
     CommandBufferStatus, CommandQueue, ComputeCommandEncoder, ComputePipelineState, Deallocator,
     DepthStencilState, Device, DeviceOptions, Event, EventRef, Fence, Function,
-    FunctionDescriptor, HeapDescriptor, MessageSink, HeapType, HostBacking, HostMemory, IoSurfacePlane, IoSurfaceYCbCr,
-    Library, LoadAction, MultisampleDepthResolveFilter, MultisampleStencilResolveFilter, Origin,
+    FunctionDescriptor, HeapDescriptor, HeapType, HostBacking, HostMemory, IoSurfacePlane, IoSurfaceYCbCr,
+    Library, LoadAction, MessageSeverity, MessageSink, MultisampleDepthResolveFilter, MultisampleStencilResolveFilter, Origin,
     PipelineOptions, Region, RenderCommandEncoder, RenderPassDescriptor, RenderPipelineState,
     ResourceOptions, ResourceRef, SamplerState, ScissorRect, ShaderCacheOptions, SharedEvent,
     SharedEventHandle, SharedEventListener, Size, StoreAction, StoreActionOptions,
@@ -405,12 +405,12 @@ pub extern "C" fn xm2v_device_open_direct(
             sc.memory_capacity = mem_mb << 20;
             opts.shader_cache = sc;
         }
-        // The device's degrade notices, which the runtime would print with `eprintln!` itself
-        opts.messages = Some(MessageSink::new(|m| {
-            if m.degradation.is_some() {
-                stderr_line(&m.text);
-            }
-        }));
+        // What the runtime would print with `eprintln!` itself without a sink (its degrade notices, a failed
+        // submission's line, the `METAL2VULKAN_*` logs), and the instance's Vulkan warnings and errors. From `Info`
+        // up: the runtime formats no `Verbose` line the sink does not hear.
+        opts.messages = Some(
+            MessageSink::new(|m| stderr_line(&m.text)).with_least_severity(MessageSeverity::Info),
+        );
         let res = Device::system_default_with(&opts).map_err(|e| format!("device open: {e:?}"));
         if icd_opt.is_some() {
             unsafe {
