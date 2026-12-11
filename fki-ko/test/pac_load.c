@@ -48,4 +48,16 @@ int main(void)
     state.x[17] ^= 1;
     assert(pac_execute(&state, 0xdac11a30) == PAC_EXECUTED);
     assert(state.pc == 0x100010 && (state.x[16] >> 61 & 3) == 1);
+
+    /* The dyld prologue and epilogue use the same SP and B key. */
+    state.sp = 0x16f897e18;
+    state.x[30] = 0x10075a548;
+    assert(pac_execute(&state, 0xd503237f) == PAC_EXECUTED); /* PACIBSP */
+    assert(state.x[30] != 0x10075a548);
+    state.sp -= 16;
+    assert(pac_execute(&state, 0xd65f0fff) == PAC_AUTH_FAILED); /* RETAB */
+    assert(state.pc == 0x100014);
+    state.sp += 16;
+    assert(pac_execute(&state, 0xd65f0fff) == PAC_EXECUTED);
+    assert(state.pc == 0x10075a548);
 }
