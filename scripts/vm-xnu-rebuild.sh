@@ -40,7 +40,7 @@ mirror() {	# mirror SRC DST: DST holds exactly SRC's files
 rm -rf $T/osfmk/corecrypto $T/osfmk/arm64/corecrypto
 mirror "$P"/corecrypto/include/corecrypto $T/EXTERNAL_HEADERS/corecrypto
 mirror "$P"/corecrypto/kernel $T/osfmk/xnulinux_crypto
-t=$SECONDS; JOBS=12 bash k27/build-kernel27.sh 2>&1 | tail -15; echo "kernel: $((SECONDS - t)) s"
+t=$SECONDS; JOBS=${JOBS:-12} bash k27/build-kernel27.sh 2>&1 | tail -15; echo "kernel: $((SECONDS - t)) s"
 sudo mkdir -p /lib/firmware/xnu	# where xnu.ko takes the kernel and the collection from: a new host has none
 cp k27/segaddrs.sh /tmp/segaddrs.before
 if [ -e "$KC" ]; then
@@ -52,7 +52,7 @@ elif [ -e "$POC"/scripts/free-kc/kernel-slots.py ]; then
 fi
 if ! cmp -s /tmp/segaddrs.before k27/segaddrs.sh; then
   echo "kernel slots moved: linking the kernel again"
-  JOBS=12 bash k27/build-kernel27.sh 2>&1 | tail -3
+  JOBS=${JOBS:-12} bash k27/build-kernel27.sh 2>&1 | tail -3
 fi
 # xnulinux's own kexts (kexts/*/NAME.json + NAME.cpp), built against the k27 kernel's objects. With or without Apple's
 # kernelcache: the collection without Apple's kexts (scripts/free-kc/build.sh) links XnuCPU, XnuDisk, XnuDrm and XnuChan
