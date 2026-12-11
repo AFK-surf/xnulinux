@@ -1,0 +1,101 @@
+--- a/osfmk/kern/page_decrypt.h
++++ b/osfmk/kern/page_decrypt.h
+@@ -56,6 +56,7 @@
+ 	volatile int    crypt_refcnt;
+ };
+ typedef struct pager_crypt_info pager_crypt_info_t;
++extern int linux64_pac_hint_page(const void *, void *, unsigned long long, void *);
+ 
+ typedef enum {
+ 	CRYPT_ORIGIN_ANY,
+--- a/osfmk/vm/vm_apple_protect.c
++++ b/osfmk/vm/vm_apple_protect.c
+@@ -43,6 +43,7 @@
+ #include <kern/host.h>
+ #include <kern/kalloc.h>
+ #include <kern/page_decrypt.h>
++#include <linux64/linux64_pac_hint.h>
+ #include <kern/queue.h>
+ #include <kern/thread.h>
+ #include <kern/ipc_kobject.h>
+@@ -542,6 +543,16 @@
+ 		for (offset_in_page = 0;
+ 		    offset_in_page < PAGE_SIZE;
+ 		    offset_in_page += 4096) {
++			if (pager->crypt_info->page_decrypt == linux64_pac_hint_page) {
++				uint64_t pos = offset + cur_offset + offset_in_page;
++				unsigned int first = pos >= pager->crypto_start ? 0 :
++				    (unsigned int)MIN(pager->crypto_start - pos, 4096);
++				unsigned int end = pos >= pager->crypto_end ? 0 :
++				    (unsigned int)MIN(pager->crypto_end - pos, 4096);
++				ret = linux64_pac_hint_page((const void *)(src_vaddr + offset_in_page),
++				    (void *)(dst_vaddr + offset_in_page), first, &end);
++				continue;
++			}
+ 			if (offset + cur_offset + offset_in_page <
+ 			    pager->crypto_start ||
+ 			    offset + cur_offset + offset_in_page >=
+@@ -1491,6 +1502,20 @@
+ 	}
+ }
+ 
++/* Only instruction words inside the Mach-O section are translated. */
++int
++linux64_pac_hint_page(const void *src, void *dst, unsigned long long first, void *limit)
++{
++	const uint32_t *input = src;
++	uint32_t *output = dst;
++	unsigned int end = *(const unsigned int *)limit;
++	memcpy(dst, src, 4096);
++	for (unsigned int off = (unsigned int)first; off < end; off += 4) {
++		output[off / 4] = linux64_pac_hint_register(input[off / 4]);
++	}
++	return 0;
++}
++
+ static uint64_t
+ apple_protect_pager_purge(
+ 	apple_protect_pager_t pager)
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -76,6 +76,7 @@
+ #include <kern/task.h>
+ #include <kern/thread.h>
+ #include <kern/page_decrypt.h>
++#include <linux64/linux64.h>
+ 
+ #include <mach-o/fat.h>
+ #include <mach-o/loader.h>
+@@ -2872,6 +2873,32 @@
+ 		ret = LOAD_SUCCESS;
+ 	}
+ 
++#if CONFIG_CODE_DECRYPTION && __arm64__
++	if (ret == LOAD_SUCCESS && linux64_hook && (linux64_el0_caps & LINUX64_EL0_CAP_SOFT_PAC) &&
++	    lcp->cmd == LC_SEGMENT_64 && control && (scp->initprot & VM_PROT_EXECUTE) &&
++	    !(scp->maxprot & VM_PROT_WRITE) && !(scp->flags & SG_PROTECTED_VERSION_1)) {
++		const struct section_64 *sections = (const void *)(scp + 1);
++		for (uint32_t j = 0; j < scp->nsects; ++j) {
++			const struct section_64 *sec = &sections[j];
++			if (!(sec->flags & S_ATTR_PURE_INSTRUCTIONS) || !sec->size) {
++				continue;
++			}
++			if (sec->addr < scp->vmaddr || sec->offset < scp->fileoff ||
++			    sec->addr - scp->vmaddr != sec->offset - scp->fileoff ||
++			    sec->size > scp->filesize || sec->offset - scp->fileoff > scp->filesize - sec->size ||
++			    ((sec->addr | sec->size) & 3)) {
++				return LOAD_BADMACHO;
++			}
++			uint64_t start = vm_offset + (sec->addr - scp->vmaddr);
++			struct pager_crypt_info info = { .page_decrypt = linux64_pac_hint_page };
++			if (vm_map_apple_protected(map, start, start + sec->size, (vm_object_offset_t)-1,
++			    &info, CRYPTID_APP_ENCRYPTION) != KERN_SUCCESS) {
++				return LOAD_FAILURE;
++			}
++		}
++	}
++#endif
++
+ 	if (LOAD_SUCCESS == ret &&
+ 	    filetype == MH_DYLINKER &&
+ 	    result->all_image_info_addr == MACH_VM_MIN_ADDRESS) {
