@@ -14,7 +14,7 @@
 +			memcpy(pac.x, x, sizeof(pac.x));
 +			pac.sp = sp;
 +			pac.pc = pc;
-+			pac.shadow = (const void *)phystokv(pa & ~((pmap_paddr_t)PAGE_MASK));
++			pac.shadow = (const void *)phystokv(pa & ~((pmap_paddr_t)ARM_PGMASK));
 +#if HAS_APPLE_PAC
 +			pac.rop_pid = thread->machine.rop_pid;
 +			pac.jop_pid = thread->machine.jop_pid;
