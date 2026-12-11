@@ -103,8 +103,8 @@ static unsigned int pac_rewrite_calls;
 void fki_pac_forget_user_page(const void *shadow) {}
 int fki_pac_user_instruction(const void *shadow, fki_u64 pc, unsigned int *insn) { return -2; }
 int fki_pac_prepare_user_page(const void *source, void *shadow, void *original) { return -95; }
-int fki_pac_emulate_user(struct fki_utcb_regs *regs, unsigned int insn, struct fki_pac_user_load *load) { return -95; }
-int fki_pac_pointer(fki_u64 value, fki_u64 modifier, unsigned int key, int authenticate, fki_u64 *result) { return -95; }
+int fki_pac_emulate_user(struct fki_utcb_regs *regs, unsigned int insn, fki_u64 user_tcr, struct fki_pac_user_load *load) { return -95; }
+int fki_pac_pointer(fki_u64 value, fki_u64 modifier, unsigned int key, int authenticate, fki_u64 user_tcr, fki_u64 *result) { return -95; }
 int fki_pac_rewrite_text(void *text, unsigned long size, unsigned int va_bits, int ti, int td)
 {
 	if (!size || va_bits != 48 || ti || td)

@@ -8,6 +8,12 @@ int main(void)
         .va_bits = 48, .pc = 0x100000,
         .keys = {[PAC_DA] = {1, 2}, [PAC_DB] = {3, 4}},
     };
+    pac_user_address_format(&state, 17 | (UINT64_C(1) << 37) | (UINT64_C(1) << 51));
+    assert(state.va_bits == 47 && state.tbi_data && !state.tbi_instruction);
+    pac_user_address_format(&state, 16 | (UINT64_C(1) << 37));
+    assert(state.va_bits == 48 && state.tbi_data && state.tbi_instruction);
+    pac_user_address_format(&state, 16);
+    assert(state.va_bits == 48 && !state.tbi_data && !state.tbi_instruction);
     uint64_t base = 0x12000;
     uint64_t signed_base = pac_sign(base, 0, state.keys[PAC_DA], 48, false);
 

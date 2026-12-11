@@ -26,6 +26,14 @@ struct pac_execution {
     struct pac_memory_access memory;
 };
 
+/* TTBR0 pointer formats follow the guest TCR_EL1 saved on the world switch. */
+static inline void pac_user_address_format(struct pac_execution *state, uint64_t tcr)
+{
+    state->va_bits = 64 - (tcr & 63);
+    state->tbi_data = !!(tcr & (UINT64_C(1) << 37)); /* TBI0 */
+    state->tbi_instruction = state->tbi_data && !(tcr & (UINT64_C(1) << 51)); /* TBID0 */
+}
+
 static inline uint64_t pac_read_reg(const struct pac_execution *state,
                                    unsigned int reg, bool use_sp)
 {

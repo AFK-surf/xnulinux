@@ -853,7 +853,7 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		x_memcpy(regs.x, q->x, sizeof(regs.x));
 		regs.sp = q->sp;
 		regs.pc = q->pc;
-		q->err = fki_pac_emulate_user(&regs, insn, &load);
+		q->err = fki_pac_emulate_user(&regs, insn, xnu_worlds[this_slot()]->xnu_tcr, &load);
 		if (fki_pac_swap(&saved, &tmp)) {
 			logs("xnu: failed to restore kernel PAC keys");
 			return 1;
@@ -882,7 +882,8 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 		}
 		if (fki_caps() & FKI_CAP_SOFT_PAC) {
 			fki_u64 result;
-			q->err = fki_pac_pointer(q->value, q->discriminator, q->key, q->is_auth, &result);
+			q->err = fki_pac_pointer(q->value, q->discriminator, q->key, q->is_auth,
+						     xnu_worlds[this_slot()]->xnu_tcr, &result);
 			if (!q->err)
 				q->result = result;
 		} else {

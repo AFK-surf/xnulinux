@@ -87,16 +87,16 @@ int fki_pac_swap(const struct fki_pac_keys *load, struct fki_pac_keys *save);
 /* Emulate a rewritten instruction against a fault callback's register frame. Caller is pinned to the active CPU. */
 int fki_pac_emulate_regs(void *regs, unsigned int insn, unsigned int va_bits,
 			int tbi_instruction, int tbi_data);
-/* Sign or authenticate a 48-bit untagged guest pointer with the active software key. */
+/* Sign or authenticate a TTBR0 guest pointer with the active software key. */
 int fki_pac_pointer(fki_u64 value, fki_u64 modifier, unsigned int key,
-		    int authenticate, fki_u64 *result);
+		    int authenticate, fki_u64 user_tcr, fki_u64 *result);
 /* Emulate a decoded userspace instruction without exposing host exception frames or system registers. */
 struct fki_pac_user_load {
 	fki_u64 address;
 	unsigned int rt, rn, writeback;
 };
 /* A positive result requests a guest memory read. The guest commits writes only after that read. */
-int fki_pac_emulate_user(struct fki_utcb_regs *regs, unsigned int insn,
+int fki_pac_emulate_user(struct fki_utcb_regs *regs, unsigned int insn, fki_u64 user_tcr,
 			 struct fki_pac_user_load *load);
 /* Prepare a separate 4 KiB executable shadow of an immutable user page; return the number of rewrites. */
 int fki_pac_prepare_user_page(const void *source, void *shadow, void *original);

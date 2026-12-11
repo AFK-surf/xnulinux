@@ -316,14 +316,15 @@ int fki_pac_emulate_regs(void *context, unsigned int insn, unsigned int va_bits,
 EXPORT_SYMBOL(fki_pac_emulate_regs);
 
 int fki_pac_pointer(fki_u64 value, fki_u64 modifier, unsigned int key,
-		     int authenticate, fki_u64 *result)
+		     int authenticate, fki_u64 user_tcr, fki_u64 *result)
 {
-	struct pac_execution state = {.x = {value, modifier}, .va_bits = 48};
+	struct pac_execution state = {.x = {value, modifier}};
 	unsigned int insn;
 	int error;
 
 	if (key > PAC_DB || !result)
 		return -EINVAL;
+	pac_user_address_format(&state, user_tcr);
 	insn = 0xdac10020U | (key << 10) | (!!authenticate << 12);
 	error = fki_pac_execute(&state, insn);
 	if (!error)
@@ -332,14 +333,15 @@ int fki_pac_pointer(fki_u64 value, fki_u64 modifier, unsigned int key,
 }
 EXPORT_SYMBOL(fki_pac_pointer);
 
-int fki_pac_emulate_user(struct fki_utcb_regs *regs, unsigned int insn,
+int fki_pac_emulate_user(struct fki_utcb_regs *regs, unsigned int insn, fki_u64 user_tcr,
 			 struct fki_pac_user_load *load)
 {
-	struct pac_execution state = {.va_bits = 48};
+	struct pac_execution state = {};
 	int error;
 
 	if (!regs)
 		return -EINVAL;
+	pac_user_address_format(&state, user_tcr);
 	state.sp = regs->sp;
 	state.pc = regs->pc;
 	memcpy(state.x, regs->x, sizeof(state.x));
