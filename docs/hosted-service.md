@@ -32,9 +32,10 @@ None of it is Apple's, and every artifact comes with its source.
 | kernel command line | `vm-install-fki-service.sh` | | `mem=`, `nokaslr`, `log_buf_len=`; the carve-out (`carve_base`, `carve_mb`) sized for each host model |
 | on Mac hosts | `scripts/krun-vm.sh`, `install-krun-agent.sh`, krunkit (Apache-2.0) | | the Linux VM with virtio-gpu Venus; a launchd agent keeps it running |
 
-The host Linux is a stock arm64 distribution kernel (Ubuntu 24.04 is tested) with 4K pages. The CPU needs PAC
-(`FEAT_PAuth`), and Linux must run at EL1, not as a bare-metal VHE kernel at EL2 (`kvm-arm.mode=nvhe` on a DGX Spark).
-`fki.ko` refuses to load otherwise.
+The host Linux is a stock arm64 distribution kernel (Ubuntu 24.04 is tested) with 4K pages. Linux must run at
+EL1 (`kvm-arm.mode=nvhe` on a DGX Spark). The default mode requires hardware PAC (`FEAT_PAuth`). Experimental
+software PAC is opt-in on hosts without it. Integration with the EL0 executable-page mapping lifecycle is pending,
+and a full macOS desktop boot remains unverified.
 
 ### 2.2 The kernel kit
 
