@@ -4,6 +4,8 @@
  */
 #include "fki.h"
 #include "fki_internal.h"
+#include "pac_execute.h"
+#include "pac_rewrite.h"
 #include <linux/efi.h>
 #include <linux/gfp.h>
 #include <linux/io.h>
@@ -13,6 +15,7 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/preempt.h>
+#include <linux/percpu.h>
 #include <linux/printk.h>
 #include <linux/sched.h>
 #include <linux/smp.h>
@@ -20,6 +23,9 @@
 #include <linux/delay.h>
 #include <linux/memremap.h>
 #include <linux/vmalloc.h>
+#include <linux/xarray.h>
+#include <asm/cacheflush.h>
+#include <asm/esr.h>
 #include <asm/arch_timer.h>
 #include <asm/barrier.h>
 #include <asm/cpufeature.h>
@@ -30,12 +36,18 @@
 #include <asm/tlbflush.h>
 #include <asm/virt.h>
 
+static bool soft_pac;
+module_param(soft_pac, bool, 0444);
+MODULE_PARM_DESC(soft_pac, "Emulate PAC on hosts without hardware support");
+
 unsigned long fki_caps(void)
 {
 	unsigned long caps = FKI_CAP_EXEC_ONLY;
 
 	if (system_supports_address_auth())
 		caps |= FKI_CAP_PAC;
+	else if (soft_pac)
+		caps |= FKI_CAP_SOFT_PAC;
 	return caps;
 }
 EXPORT_SYMBOL(fki_caps);
@@ -126,10 +138,17 @@ void fki_region_free(struct fki_region *r)
 }
 EXPORT_SYMBOL(fki_region_free);
 
+static DEFINE_PER_CPU(struct fki_pac_keys, fki_soft_keys);
+
 #define FKI_SCTLR_EN (SCTLR_ELx_ENIA | SCTLR_ELx_ENIB | SCTLR_ELx_ENDA | SCTLR_ELx_ENDB)
 
 static __always_inline void keys_read(struct fki_pac_keys *k)
 {
+	if (!system_supports_address_auth()) {
+		*k = *this_cpu_ptr(&fki_soft_keys);
+		return;
+	}
+
 	k->ia[0] = read_sysreg_s(SYS_APIAKEYLO_EL1); k->ia[1] = read_sysreg_s(SYS_APIAKEYHI_EL1);
 	k->ib[0] = read_sysreg_s(SYS_APIBKEYLO_EL1); k->ib[1] = read_sysreg_s(SYS_APIBKEYHI_EL1);
 	k->da[0] = read_sysreg_s(SYS_APDAKEYLO_EL1); k->da[1] = read_sysreg_s(SYS_APDAKEYHI_EL1);
@@ -140,6 +159,11 @@ static __always_inline void keys_read(struct fki_pac_keys *k)
 
 static __always_inline void keys_write(const struct fki_pac_keys *k)
 {
+	if (!system_supports_address_auth()) {
+		*this_cpu_ptr(&fki_soft_keys) = *k;
+		return;
+	}
+
 	write_sysreg_s(k->ia[0], SYS_APIAKEYLO_EL1); write_sysreg_s(k->ia[1], SYS_APIAKEYHI_EL1);
 	write_sysreg_s(k->ib[0], SYS_APIBKEYLO_EL1); write_sysreg_s(k->ib[1], SYS_APIBKEYHI_EL1);
 	write_sysreg_s(k->da[0], SYS_APDAKEYLO_EL1); write_sysreg_s(k->da[1], SYS_APDAKEYHI_EL1);
@@ -190,6 +214,152 @@ __attribute__((target("branch-protection=none"))) int fki_pac_swap(const struct 
 	return 0;
 }
 EXPORT_SYMBOL(fki_pac_swap);
+
+static int fki_pac_execute(struct pac_execution *state, unsigned int insn)
+{
+	const struct fki_pac_keys *keys;
+	enum pac_result result;
+
+	if (!soft_pac || system_supports_address_auth())
+		return -EOPNOTSUPP;
+	if (state->va_bits < 32 || state->va_bits > 55 || preemptible())
+		return -EINVAL;
+
+	keys = this_cpu_ptr(&fki_soft_keys);
+	state->keys[PAC_IA] = (struct pac_key){keys->ia[0], keys->ia[1]};
+	state->keys[PAC_IB] = (struct pac_key){keys->ib[0], keys->ib[1]};
+	state->keys[PAC_DA] = (struct pac_key){keys->da[0], keys->da[1]};
+	state->keys[PAC_DB] = (struct pac_key){keys->db[0], keys->db[1]};
+	state->keys[PAC_GA] = (struct pac_key){keys->ga[0], keys->ga[1]};
+	state->disabled_keys = (!(keys->sctlr_en & SCTLR_ELx_ENIA) << PAC_IA) |
+			       (!(keys->sctlr_en & SCTLR_ELx_ENIB) << PAC_IB) |
+			       (!(keys->sctlr_en & SCTLR_ELx_ENDA) << PAC_DA) |
+			       (!(keys->sctlr_en & SCTLR_ELx_ENDB) << PAC_DB);
+
+	result = pac_execute(state, insn);
+	if (result == PAC_EXECUTED)
+		return 0;
+	if (result == PAC_MEMORY_ACCESS)
+		return 1;
+	return result == PAC_AUTH_FAILED ? -EFAULT : -EOPNOTSUPP;
+}
+
+static int fki_pac_emulate_sysreg(struct pt_regs *regs, u32 insn,
+				  enum pac_kind kind)
+{
+	unsigned int xt = insn & 31;
+	unsigned long pc = instruction_pointer(regs);
+	struct fki_pac_keys *keys;
+	u64 *bank[PAC_KEY_COUNT];
+	int reg;
+
+	if (!soft_pac || system_supports_address_auth() || user_mode(regs) ||
+	    preemptible())
+		return -EOPNOTSUPP;
+
+	if (kind == PAC_FEATURE_REGISTER) {
+		/* Preserve native features and report our baseline IMPDEF PAC. */
+		if (xt != 31) {
+			u64 isar1 = read_sysreg_s(SYS_ID_AA64ISAR1_EL1);
+
+			isar1 &= ~((0xffUL << 4) | (0xffUL << 24));
+			regs->regs[xt] = isar1 | (1UL << 8) | (1UL << 28);
+		}
+	} else {
+		keys = this_cpu_ptr(&fki_soft_keys);
+		bank[PAC_IA] = keys->ia;
+		bank[PAC_IB] = keys->ib;
+		bank[PAC_DA] = keys->da;
+		bank[PAC_DB] = keys->db;
+		bank[PAC_GA] = keys->ga;
+		reg = pac_key_register(insn);
+		if (insn & 0x00200000U) {
+			if (xt != 31)
+				regs->regs[xt] = bank[reg / 2][reg % 2];
+		} else {
+			bank[reg / 2][reg % 2] = xt != 31 ? regs->regs[xt] : 0;
+		}
+	}
+
+	instruction_pointer_set(regs, pc + 4);
+	return 0;
+}
+
+int fki_pac_emulate_regs(void *context, unsigned int insn, unsigned int va_bits,
+			 int tbi_instruction, int tbi_data)
+{
+	struct pt_regs *regs = context;
+	struct pac_execution state = {
+		.va_bits = va_bits,
+		.tbi_instruction = tbi_instruction,
+		.tbi_data = tbi_data,
+	};
+	enum pac_kind kind;
+	int error;
+
+	if (!regs)
+		return -EINVAL;
+	kind = pac_decode(insn);
+	if (kind == PAC_KEY_REGISTER || kind == PAC_FEATURE_REGISTER)
+		return fki_pac_emulate_sysreg(regs, insn, kind);
+	state.sp = regs->sp;
+	state.pc = instruction_pointer(regs);
+	memcpy(state.x, regs->regs, sizeof(state.x));
+	error = fki_pac_execute(&state, insn);
+	if (error)
+		return error;
+
+	memcpy(regs->regs, state.x, sizeof(state.x));
+	instruction_pointer_set(regs, state.pc);
+	return 0;
+}
+EXPORT_SYMBOL(fki_pac_emulate_regs);
+
+int fki_pac_pointer(fki_u64 value, fki_u64 modifier, unsigned int key,
+		     int authenticate, fki_u64 *result)
+{
+	struct pac_execution state = {.x = {value, modifier}, .va_bits = 48};
+	unsigned int insn;
+	int error;
+
+	if (key > PAC_DB || !result)
+		return -EINVAL;
+	insn = 0xdac10020U | (key << 10) | (!!authenticate << 12);
+	error = fki_pac_execute(&state, insn);
+	if (!error)
+		*result = state.x[0];
+	return error;
+}
+EXPORT_SYMBOL(fki_pac_pointer);
+
+int fki_pac_emulate_user(struct fki_utcb_regs *regs, unsigned int insn,
+			 struct fki_pac_user_load *load)
+{
+	struct pac_execution state = {.va_bits = 48};
+	int error;
+
+	if (!regs)
+		return -EINVAL;
+	state.sp = regs->sp;
+	state.pc = regs->pc;
+	memcpy(state.x, regs->x, sizeof(state.x));
+	error = fki_pac_execute(&state, insn);
+	if (error == 1) {
+		if (!load)
+			return -EINVAL;
+		load->address = state.memory.address;
+		load->rt = state.memory.rt;
+		load->rn = state.memory.rn;
+		load->writeback = state.memory.writeback;
+		return 1;
+	}
+	if (error)
+		return error;
+	memcpy(regs->x, state.x, sizeof(state.x));
+	regs->pc = state.pc;
+	return 0;
+}
+EXPORT_SYMBOL(fki_pac_emulate_user);
 
 fki_u64 fki_counter_frequency(void)
 {
@@ -242,6 +412,136 @@ EXPORT_SYMBOL(fki_regs_reg);
 static struct kprobe fki_fault_kp = { .symbol_name = "__do_kernel_fault", .pre_handler = fki_fault_pre };
 static int fki_fault_registered;
 
+static DEFINE_XARRAY(fki_pac_text);
+static DEFINE_XARRAY(fki_pac_user_text);
+static DEFINE_MUTEX(fki_pac_text_lock);
+static int fki_die_registered;
+
+int fki_pac_prepare_user_page(const void *source, void *shadow, void *original)
+{
+	unsigned long a = (unsigned long)source;
+	unsigned long b = (unsigned long)shadow;
+	unsigned long c = (unsigned long)original;
+	u32 *saved = original;
+	unsigned long base = b >> 2;
+	int count, i, error;
+
+	if (!soft_pac || system_supports_address_auth())
+		return -EOPNOTSUPP;
+	if (!a || !b || !c || !PAGE_ALIGNED(a | b | c) ||
+	    PAGE_SIZE != 4096 || a == b || a == c || b == c)
+		return -EINVAL;
+
+	count = pac_user_page_count(source);
+	if (count < 0)
+		return -EOPNOTSUPP;
+	if (count == 0)
+		return 0;
+	pac_user_page_rewrite(source, shadow, original);
+	for (i = 0; i < FKI_PAC_PAGE_WORDS; ++i) {
+		if (!saved[i])
+			continue;
+		error = xa_insert(&fki_pac_user_text, base + i,
+				  xa_mk_value(saved[i]), GFP_ATOMIC);
+		if (error) {
+			while (i > 0) {
+				--i;
+				if (saved[i])
+					xa_erase(&fki_pac_user_text, base + i);
+			}
+			return error;
+		}
+	}
+	flush_icache_range(b, b + PAGE_SIZE);
+	return count;
+}
+EXPORT_SYMBOL(fki_pac_prepare_user_page);
+
+void fki_pac_forget_user_page(const void *shadow)
+{
+	unsigned long base = (unsigned long)shadow >> 2;
+
+	if (!PAGE_ALIGNED((unsigned long)shadow))
+		return;
+	for (unsigned int i = 0; i < FKI_PAC_PAGE_WORDS; ++i)
+		xa_erase(&fki_pac_user_text, base + i);
+}
+EXPORT_SYMBOL(fki_pac_forget_user_page);
+
+int fki_pac_user_instruction(const void *shadow, fki_u64 user_pc, unsigned int *insn)
+{
+	unsigned long page = (unsigned long)shadow;
+	unsigned long offset = user_pc & (PAGE_SIZE - 1);
+	void *entry;
+
+	if (!page || !PAGE_ALIGNED(page) || !insn || (offset & 3))
+		return -EINVAL;
+	entry = xa_load(&fki_pac_user_text, (page + offset) >> 2);
+	if (!entry)
+		return -ENOENT;
+	*insn = xa_to_value(entry);
+	return 0;
+}
+EXPORT_SYMBOL(fki_pac_user_instruction);
+
+int fki_pac_rewrite_text(void *text, unsigned long size, unsigned int va_bits,
+			 int tbi_instruction, int tbi_data)
+{
+	unsigned long start = (unsigned long)text;
+	unsigned long format;
+	u32 *words = text;
+	unsigned long i, count = size / sizeof(*words);
+	int error = 0;
+
+	if (!soft_pac || system_supports_address_auth())
+		return 0;
+	if ((start | size) & 3 || !size || va_bits < 32 || va_bits > 55)
+		return -EINVAL;
+
+	mutex_lock(&fki_pac_text_lock);
+	if (!fki_die_registered || start < fki_fault_lo || start >= fki_fault_hi ||
+	    size > fki_fault_hi - start) {
+		error = -EINVAL;
+		goto out;
+	}
+
+	format = ((unsigned long)va_bits << 32) |
+		 ((unsigned long)!!tbi_instruction << 38) |
+		 ((unsigned long)!!tbi_data << 39);
+	for (i = 0; i < count; ++i) {
+		u32 insn = words[i];
+		enum pac_kind kind = pac_decode(insn);
+
+		if (kind == PAC_NONE)
+			continue;
+		if (kind == PAC_LOAD || kind == PAC_EXCEPTION_RETURN) {
+			error = -EOPNOTSUPP;
+			break;
+		}
+		error = xa_insert(&fki_pac_text, (start >> 2) + i,
+				  xa_mk_value(format | insn), GFP_KERNEL);
+		if (error)
+			break;
+	}
+	if (error) {
+		while (i > 0) {
+			--i;
+			if (pac_decode(words[i]) != PAC_NONE)
+				xa_erase(&fki_pac_text, (start >> 2) + i);
+		}
+		goto out;
+	}
+
+	for (i = 0; i < count; ++i)
+		if (pac_decode(words[i]) != PAC_NONE)
+			words[i] = FKI_PAC_BRK;
+	flush_icache_range(start, start + size);
+out:
+	mutex_unlock(&fki_pac_text_lock);
+	return error;
+}
+EXPORT_SYMBOL(fki_pac_rewrite_text);
+
 static int fki_die_pre(struct kprobe *p, struct pt_regs *kregs)
 {
 	struct pt_regs *regs = (struct pt_regs *)kregs->regs[1];
@@ -252,15 +552,34 @@ static int fki_die_pre(struct kprobe *p, struct pt_regs *kregs)
 		return 0;
 	if (instruction_pointer(regs) < fki_fault_lo || instruction_pointer(regs) >= fki_fault_hi)
 		return 0;
+	if (ESR_ELx_EC(esr) == ESR_ELx_EC_BRK64 &&
+	    (esr & 0xffff) == FKI_PAC_BRK_IMM) {
+		void *entry = xa_load(&fki_pac_text, instruction_pointer(regs) >> 2);
+
+		if (entry) {
+			unsigned long encoded = xa_to_value(entry);
+			int error;
+
+			error = fki_pac_emulate_regs(regs, (u32)encoded,
+						 (encoded >> 32) & 63,
+						 (encoded >> 38) & 1,
+						 (encoded >> 39) & 1);
+			if (error) {
+				pr_err("fki: PAC trap at %px instruction %08x failed: %d\n",
+				       (void *)instruction_pointer(regs), (u32)encoded, error);
+				return 0;
+			}
+			goto handled;
+		}
+	}
 	if (h(0, esr, regs))
 		return 0;
+handled:
 	instruction_pointer_set(kregs, kregs->regs[30]);	/* die returns at once */
 	return 1;
 }
 NOKPROBE_SYMBOL(fki_die_pre);
 static struct kprobe fki_die_kp = { .symbol_name = "die", .pre_handler = fki_die_pre };
-static int fki_die_registered;
-
 int fki_fault_register(unsigned long lo, unsigned long hi, int (*handler)(unsigned long far, unsigned long esr, void *regs))
 {
 	int err;
@@ -295,6 +614,10 @@ void fki_fault_unregister(void)
 		fki_die_kp.symbol_name = "die";
 		fki_die_kp.pre_handler = fki_die_pre;
 	}
+	mutex_lock(&fki_pac_text_lock);
+	xa_destroy(&fki_pac_text);
+	xa_destroy(&fki_pac_user_text);
+	mutex_unlock(&fki_pac_text_lock);
 	WRITE_ONCE(fki_fault_handler, NULL);
 	fki_fault_registered = 0;
 	memset(&fki_fault_kp, 0, sizeof(fki_fault_kp));
@@ -710,15 +1033,13 @@ int fki_arch_init(void)
 	 * Two hosts are refused here, before a foreign kernel can be started on them (docs/hosted-service.md, 2.1):
 	 * - Linux at EL2, a bare-metal kernel with VHE. The foreign kernel is entered at Linux's own exception level and is
 	 *   built for EL1. kvm-arm.mode=nvhe on the command line keeps Linux at EL1; a guest is always there.
-	 * - no pointer authentication. fki_enter() switches the keys whatever fki_caps() said: without FEAT_PAuth (or with
-	 *   it hidden from this kernel) those registers are an undefined instruction, taken in the kernel with interrupts
-	 *   off on the first entry.
+	 * - no pointer authentication unless software key storage was explicitly selected for rewritten guest code.
 	 */
 	if (is_kernel_in_hyp_mode()) {
 		pr_err("fki: Linux runs at EL2 (VHE) here and a foreign kernel needs it at EL1: boot with kvm-arm.mode=nvhe, or use a guest\n");
 		return -ENODEV;
 	}
-	if (!system_supports_address_auth()) {
+	if (!system_supports_address_auth() && !soft_pac) {
 		pr_err("fki: no pointer authentication (FEAT_PAuth) on this CPU, or this kernel does not use it: the foreign kernel's entry switches its keys\n");
 		return -ENODEV;
 	}
@@ -737,6 +1058,7 @@ int fki_arch_init(void)
 
 void fki_arch_exit(void)
 {
+	xa_destroy(&fki_pac_user_text);
 	if (resv_pg && !resv_used)
 		p_cma_release(*p_cma_area, resv_pg, resv_cnt);
 	if (carve_va) {

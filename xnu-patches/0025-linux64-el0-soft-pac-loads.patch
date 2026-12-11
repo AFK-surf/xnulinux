@@ -1,0 +1,31 @@
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -3941,6 +3941,28 @@
+ 			    ARM_MACHINE_THREAD_DISABLE_USER_JOP) != 0;
+ 			pac.err = -1;
+ 			linux64_call(LINUX64_CALL_USER_PAC_INSN, &pac);
++			if (pac.err == LINUX64_PAC_USER_LOAD) {
++				uint64_t value;
++
++				if (copyin((user_addr_t)pac.load_address, &value, sizeof(value)) == 0) {
++					if (pac.load_rt < 31) {
++						pac.x[pac.load_rt] = value;
++					}
++					if (pac.load_writeback) {
++						if (pac.load_rn < 31) {
++							pac.x[pac.load_rn] = pac.load_address;
++						} else {
++							sp = pac.load_address;
++						}
++					}
++					pac.pc += 4;
++					pac.err = 0;
++				} else {
++					esr = ((uint64_t)ESR_EC_DABORT_EL0 << ESR_EC_SHIFT) |
++					    ESR_IL | FSC_TRANSLATION_FAULT_L3;
++					far = pac.load_address;
++				}
++			}
+ 			if (pac.err == 0) {
+ 				x = pac.x;
+ 				pc = pac.pc;

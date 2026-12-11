@@ -1,0 +1,34 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+#include <assert.h>
+#include "pac_execute.h"
+
+int main(void)
+{
+    struct pac_execution state = {
+        .va_bits = 48, .pc = 0x100000,
+        .keys = {[PAC_DA] = {1, 2}, [PAC_DB] = {3, 4}},
+    };
+    uint64_t base = 0x12000;
+    uint64_t signed_base = pac_sign(base, 0, state.keys[PAC_DA], 48, false);
+
+    state.x[1] = signed_base;
+    /* LDRAA x0, [x1, #-4096] */
+    assert(pac_execute(&state, 0xf8600420) == PAC_MEMORY_ACCESS);
+    assert(state.memory.address == 0x11000 && !state.memory.writeback);
+    assert(state.pc == 0x100000 && state.x[1] == signed_base);
+    pac_complete_load(&state, 0xfeed);
+    assert(state.pc == 0x100004 && state.x[0] == 0xfeed);
+    assert(state.x[1] == signed_base);
+
+    state.sp = pac_sign(base, 0, state.keys[PAC_DB], 48, false);
+    /* LDRAB x9, [sp, #4088]! */
+    assert(pac_execute(&state, 0xf8bfffe9) == PAC_MEMORY_ACCESS);
+    assert(state.memory.address == 0x12ff8 && state.memory.writeback);
+    pac_complete_load(&state, 0xcafe);
+    assert(state.pc == 0x100008 && state.x[9] == 0xcafe);
+    assert(state.sp == 0x12ff8);
+
+    state.x[1] = signed_base ^ (UINT64_C(1) << 63);
+    assert(pac_execute(&state, 0xf8600420) == PAC_AUTH_FAILED);
+    assert(state.pc == 0x100008 && state.x[0] == 0xfeed);
+}

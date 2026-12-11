@@ -1,0 +1,48 @@
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -3919,6 +3919,35 @@
+ 	thread_t thread = current_thread();
+ 	arm_saved_state_t *ss = thread->machine.upcb;
+ 
++	struct linux64_user_pac_insn pac;
++	bool pac_emulated = false;
++
++	if ((linux64_el0_caps & LINUX64_EL0_CAP_SOFT_PAC) &&
++	    ESR_EC(esr) == ESR_EC_BRK_AARCH64 && (esr & 0xffff) == LINUX64_SOFT_PAC_BRK) {
++		pmap_paddr_t pa = pmap_find_pa(thread->map->pmap, pc);
++		if (pa && pmap_valid_address(pa)) {
++			memcpy(pac.x, x, sizeof(pac.x));
++			pac.sp = sp;
++			pac.pc = pc;
++			pac.shadow = (const void *)phystokv(pa & ~((pmap_paddr_t)PAGE_MASK));
++#if HAS_APPLE_PAC
++			pac.rop_pid = thread->machine.rop_pid;
++			pac.jop_pid = thread->machine.jop_pid;
++#else
++			pac.rop_pid = 0;
++			pac.jop_pid = 0;
++#endif
++			pac.disable_jop = (thread->machine.arm_machine_flags &
++			    ARM_MACHINE_THREAD_DISABLE_USER_JOP) != 0;
++			pac.err = -1;
++			linux64_call(LINUX64_CALL_USER_PAC_INSN, &pac);
++			if (pac.err == 0) {
++				x = pac.x;
++				pc = pac.pc;
++				pac_emulated = true;
++			}
++		}
++	}
+ #if PRECISE_USER_KERNEL_TIME
+ 	recount_leave_user();		/* interrupts are still off here, as on locore's exception entry */
+ #endif
+@@ -4016,6 +4045,9 @@
+ 		s64->cpsr = cpsr;
+ #endif
+ 	}
++	if (pac_emulated) {
++		thread_exception_return();
++	}
+ 	if (esr == ~0ULL) {
+ 		/*
+ 		 * A host IRQ arrived while user code ran (EL0 runs with IRQs unmasked). Let Linux take it and run what it
