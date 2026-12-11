@@ -3,7 +3,7 @@ policy from the boot-arg lp-sip0, the unauthenticated-root allowance, the Preboo
 and the code-signing exceptions amfi_get_out_of_my_way gives locally built code.
 
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 5362b32..9f46961 100644
+index 5362b32..a120ed8 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -1,4 +1,5 @@
@@ -29,7 +29,7 @@ index 5362b32..9f46961 100644
  		if (require_rootauth) {
  			/* enforce sealedness */
  			int autherr = VNOP_IOCTL(rootvnode, FSIOC_KERNEL_ROOTAUTH, NULL, 0, vfs_context_kernel());
-@@ -1177,6 +1188,24 @@ bsd_init(void)
+@@ -1177,6 +1188,61 @@ bsd_init(void)
  	}
  #endif /* DEVFS */
  
@@ -44,9 +44,46 @@ index 5362b32..9f46961 100644
 +		 */
 +		if (linux64_hook && rootvnode && strcmp(rootvnode->v_mount->mnt_vfsstat.f_fstypename, "apfs") == 0) {
 +			char prebootpath[] = "/System/Volumes/Preboot"; /* !const because of internal casting */
-+			int perr = kernel_mount("apfs", NULLVP, NULLVP, prebootpath, rootvnode->v_mount, 0, 0,
++			int perr = kernel_mount("apfs", NULLVP, NULLVP, prebootpath, rootvnode->v_mount, 0, MNT_DONTBROWSE,
 +			    KERNEL_MOUNT_PREBOOTVOL, vfs_context_kernel());
 +			printf("LINUX64: Preboot volume at %s: %d\n", prebootpath, perr);
++			if (perr == 0) {
++				vnode_t pvp = NULLVP;
++				int lerr = vnode_lookup(prebootpath, 0, &pvp, vfs_context_kernel());
++				if (lerr != 0) {
++					printf("LINUX64: Preboot lookup at %s failed: %d\n", prebootpath, lerr);
++				} else if (pvp->v_mount == NULL || pvp->v_mount == rootvnode->v_mount) {
++					printf("LINUX64: Preboot mount at %s skipped rw upgrade (invalid/root mount)\n", prebootpath);
++					vnode_put(pvp);
++				} else {
++					uint32_t pre_flags = pvp->v_mount->mnt_flag;
++					if ((pre_flags & MNT_RDONLY) != 0) {
++						int preserve = (int)(pre_flags & MNT_CPROTECT);
++						vnode_put(pvp);
++						int uerr = kernel_mount("apfs", NULLVP, NULLVP, prebootpath, NULL, 0,
++						    MNT_UPDATE | MNT_DONTBROWSE | preserve, 0, vfs_context_kernel());
++						if (uerr == 0) {
++							uint32_t post_flags = pre_flags;
++							vnode_t pvp2 = NULLVP;
++							if (vnode_lookup(prebootpath, 0, &pvp2, vfs_context_kernel()) == 0) {
++								if (pvp2->v_mount != NULL) {
++									post_flags = pvp2->v_mount->mnt_flag;
++								}
++								vnode_put(pvp2);
++							}
++							printf("LINUX64: Preboot volume rw upgrade at %s: err=%d flags=0x%x->0x%x\n",
++							    prebootpath, uerr, (unsigned)pre_flags, (unsigned)post_flags);
++						} else {
++							printf("LINUX64: Preboot volume rw upgrade at %s: err=%d pre_flags=0x%x\n",
++							    prebootpath, uerr, (unsigned)pre_flags);
++						}
++					} else {
++						vnode_put(pvp);
++						printf("LINUX64: Preboot volume at %s already rw: flags=0x%x\n",
++						    prebootpath, (unsigned)pre_flags);
++					}
++				}
++			}
 +		}
 +	}
 +#endif
@@ -162,7 +199,7 @@ index fac307f..bfc5687 100644
  
  		break;
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index 2bf34ab..3777cc5 100644
+index e49caec..11bb75c 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
 @@ -1,4 +1,5 @@
@@ -201,7 +238,7 @@ index 2bf34ab..3777cc5 100644
  	if (cache_error) panic("offline owner root check failed: %d", cache_error);
  #endif
  #if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS
-@@ -8741,6 +8751,7 @@ proc_process_signature(proc_t p, os_reason_t *signature_failure_reason)
+@@ -8771,6 +8781,7 @@ proc_process_signature(proc_t p, os_reason_t *signature_failure_reason)
  
  	if (kr != KERN_SUCCESS) {
  		error = EINVAL;
@@ -209,7 +246,7 @@ index 2bf34ab..3777cc5 100644
  
  		if (error_msg != NULL) {
  			uint32_t error_msg_len = (uint32_t)strlen(error_msg) + 1;
-@@ -8843,6 +8854,23 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -8873,6 +8884,23 @@ process_signature(proc_t p, struct image_params *imgp)
  	 * which is unexpected but security framework does not
  	 * approve of exec, kill and return immediately.
  	 */
@@ -233,7 +270,7 @@ index 2bf34ab..3777cc5 100644
  	if (imgp->ip_mac_return != 0) {
  		boot_progress_process_stage(proc_getpid(p),p->p_name,"exec MAC policy REFUSED");
  		KERNEL_DEBUG_CONSTANT(BSDDBG_CODE(DBG_BSD_PROC, BSD_PROC_EXITREASON_CREATE) | DBG_FUNC_NONE,
-@@ -8850,6 +8878,7 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -8880,6 +8908,7 @@ process_signature(proc_t p, struct image_params *imgp)
  		signature_failure_reason = os_reason_create(OS_REASON_EXEC, EXEC_EXIT_REASON_SECURITY_POLICY);
  		error = imgp->ip_mac_return;
  		unexpected_failure = TRUE;
@@ -241,7 +278,7 @@ index 2bf34ab..3777cc5 100644
  		goto done;
  	}
  
-@@ -8857,6 +8886,8 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -8887,6 +8916,8 @@ process_signature(proc_t p, struct image_params *imgp)
  		signature_failure_reason = imgp->ip_cs_error;
  		imgp->ip_cs_error = OS_REASON_NULL;
  		error = EACCES;
@@ -250,7 +287,7 @@ index 2bf34ab..3777cc5 100644
  		goto done;
  	}
  
-@@ -8864,6 +8895,7 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -8894,6 +8925,7 @@ process_signature(proc_t p, struct image_params *imgp)
  	os_reason_t launch_constraint_reason;
  	if ((error = mac_proc_check_launch_constraints(p, imgp, &launch_constraint_reason)) != 0) {
  		signature_failure_reason = launch_constraint_reason;
@@ -258,7 +295,7 @@ index 2bf34ab..3777cc5 100644
  		goto done;
  	}
  
-@@ -9059,6 +9091,7 @@ done:
+@@ -9089,6 +9121,7 @@ done:
  			proc_csflags_set(p, CS_KILLED);
  		}
  		/* make very sure execution fails */
@@ -468,6 +505,35 @@ index 229d6a1..913adf3 100644
  	mp->mnt_vnodecovered = NULLVP;
  	//mp->mnt_stat.f_type = vfsp->vfc_typenum;
  	mp->mnt_flag |= vfsp->vfc_flags & MNT_VISFLAGMASK;
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 873eb8f..81106c9 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -72,6 +72,7 @@
+  */
+ 
+ #include <sys/param.h>
++#include <linux64/linux64.h>
+ #include <sys/systm.h>
+ #include <sys/syslimits.h> /* For MAXLONGPATHLEN */
+ #include <sys/namei.h>
+@@ -1512,6 +1513,16 @@ update:
+ 		}
+ #endif // CONFIG_BASESYSTEMROOT
+ 
++		/*
++		 * LINUX64 (xnulinux): a kernel-initiated MNT_UPDATE with NULL fsmountargs (used to
++		 * upgrade the Preboot mount to read-write in bsd_init) has no userspace devpath to
++		 * copyin; leave devpath as USER_ADDR_NULL so mount_common proceeds directly to the
++		 * MNTK_WANTRDWR device reopen and VFS_MOUNT update path.
++		 */
++		if (linux64_hook && kernelmount && (flags & MNT_UPDATE) && fsmountargs == USER_ADDR_NULL) {
++			do_copyin_devpath = false;
++		}
++
+ 		if (do_copyin_devpath) {
+ 			if (vfs_context_is64bit(ctx)) {
+ 				if ((error = copyin(fsmountargs, (caddr_t)&devpath, sizeof(devpath)))) {
 diff --git a/libkern/amfi/amfi.c b/libkern/amfi/amfi.c
 index 58df36b..bcd81f2 100644
 --- a/libkern/amfi/amfi.c

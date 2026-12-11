@@ -185,8 +185,9 @@ with open(p, "wb") as f:
     plistlib.dump(awake, f)
 os.chown(p, 0, 0); os.chmod(p, 0o644)
 # Preboot read-write, as apfs_boot_util mounts it on a Mac: the kernel mounts it before launchd (for the cryptexes'
-# contents) and APFS gives the kernel's mount read-only; apfs_boot_util then finds it mounted and leaves it. cryptexd
-# keeps its state there and aborts on a read-only one, every twenty minutes.
+# contents) and now upgrades the initial read-only APFS role mount to read-write in bsd_init. Keep this launchd job
+# as a compatibility fallback for older kernels (where apfs_boot_util leaves a read-only Preboot alone and cryptexd
+# aborts on a read-only volume).
 preboot = {"Label": "xnulinux.preboot", "RunAtLoad": True,
            "ProgramArguments": ["/sbin/mount", "-u", "-o", "rw,nobrowse", "/System/Volumes/Preboot"]}
 p = D + "/Library/LaunchDaemons/xnulinux.preboot.plist"
