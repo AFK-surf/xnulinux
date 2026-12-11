@@ -1,0 +1,32 @@
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -3923,7 +3923,8 @@
+ 	bool pac_emulated = false;
+ 
+ 	if ((linux64_el0_caps & LINUX64_EL0_CAP_SOFT_PAC) &&
+-	    ESR_EC(esr) == ESR_EC_BRK_AARCH64 && (esr & 0xffff) == LINUX64_SOFT_PAC_BRK) {
++	    ((ESR_EC(esr) == ESR_EC_BRK_AARCH64 && (esr & 0xffff) == LINUX64_SOFT_PAC_BRK) ||
++	    ESR_EC(esr) == ESR_EC_UNCATEGORIZED)) {
+ 		pmap_paddr_t pa = pmap_find_pa(thread->map->pmap, pc);
+ 		if (pa && pmap_valid_address(pa)) {
+ 			memcpy(pac.x, x, sizeof(pac.x));
+@@ -3940,7 +3941,18 @@
+ 			pac.disable_jop = (thread->machine.arm_machine_flags &
+ 			    ARM_MACHINE_THREAD_DISABLE_USER_JOP) != 0;
+ 			pac.err = -1;
+-			linux64_call(LINUX64_CALL_USER_PAC_INSN, &pac);
++			if (ESR_EC(esr) == ESR_EC_UNCATEGORIZED) {
++				uint32_t opcode;
++				memcpy(&opcode, (const void *)phystokv(pa), sizeof(opcode));
++				linux64_call2(LINUX64_CALL_USER_PAC_UNDEF, (unsigned long)&pac, opcode);
++				if (pac.err == -14) {
++					esr = ((uint64_t)ESR_EC_DABORT_EL0 << ESR_EC_SHIFT) |
++					    ESR_IL | FSC_TRANSLATION_FAULT_L3;
++					far = pc;
++				}
++			} else {
++				linux64_call(LINUX64_CALL_USER_PAC_INSN, &pac);
++			}
+ 			if (pac.err == LINUX64_PAC_USER_LOAD) {
+ 				uint64_t value;
+ 

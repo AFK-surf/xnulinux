@@ -830,7 +830,7 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 			fki_pac_forget_user_page((const void *)a1);
 		return 0;
 	}
-	if (call == LINUX64_CALL_USER_PAC_INSN) {
+	if (call == LINUX64_CALL_USER_PAC_INSN || call == LINUX64_CALL_USER_PAC_UNDEF) {
 		struct linux64_user_pac_insn *q = (void *)a1;
 		struct fki_pac_keys keys, saved, tmp;
 		struct fki_utcb_regs regs;
@@ -843,9 +843,13 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 			q->err = -95;
 			return 0;
 		}
-		q->err = fki_pac_user_instruction(q->shadow, q->pc, &insn);
-		if (q->err)
-			return 0;
+		if (call == LINUX64_CALL_USER_PAC_UNDEF) {
+			insn = (unsigned int)a2;
+		} else {
+			q->err = fki_pac_user_instruction(q->shadow, q->pc, &insn);
+			if (q->err)
+				return 0;
+		}
 		derive_user_pac_keys(q->rop_pid, q->jop_pid, q->disable_jop, &keys);
 		q->err = fki_pac_swap(&keys, &saved);
 		if (q->err)

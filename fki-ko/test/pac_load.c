@@ -37,4 +37,15 @@ int main(void)
     state.x[1] = signed_base ^ (UINT64_C(1) << 63);
     assert(pac_execute(&state, 0xf8600420) == PAC_AUTH_FAILED);
     assert(state.pc == 0x100008 && state.x[0] == 0xfeed);
+
+    /* dyld authenticates its section pointer with AUTDA x16, x17. */
+    state.x[17] = UINT64_C(0x9abf000100f7c220);
+    state.x[16] = pac_sign(base, state.x[17], state.keys[PAC_DA], 48, false);
+    uint64_t signed_section = state.x[16];
+    assert(pac_execute(&state, 0xdac11a30) == PAC_EXECUTED);
+    assert(state.pc == 0x10000c && state.x[16] == base);
+    state.x[16] = signed_section;
+    state.x[17] ^= 1;
+    assert(pac_execute(&state, 0xdac11a30) == PAC_EXECUTED);
+    assert(state.pc == 0x100010 && (state.x[16] >> 61 & 3) == 1);
 }

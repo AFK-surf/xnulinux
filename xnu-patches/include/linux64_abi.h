@@ -46,6 +46,7 @@ enum linux64_call {
 	LINUX64_CALL_USER_PAC_INSN  = 232,	/* a1 = struct linux64_user_pac_insn: rewritten EL0 instruction */
 	LINUX64_CALL_USER_PAC_PAGE  = 233,	/* a1 = struct linux64_user_pac_page: prepare executable shadow */
 	LINUX64_CALL_USER_PAC_FORGET = 234,	/* a1 = unmapped executable shadow page */
+	LINUX64_CALL_USER_PAC_UNDEF = 235,	/* a1 = user instruction state, a2 = faulting opcode */
 	LINUX64_CALL_IDLE           = 810,	/* a1 = nanoseconds to XNU's next timer (0: one is due), a2 = this CPU's pending-IPI word
 					 * (the host does not sleep while it is set); the host runs Linux meanwhile */
 	LINUX64_CALL_PREEMPTED      = 811,	/* a host interrupt is pending: let Linux handle it; a1 = 1 from the kernel, 0 from EL0 */
