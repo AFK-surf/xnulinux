@@ -3,7 +3,7 @@ policy from the boot-arg lp-sip0, the unauthenticated-root allowance, the Preboo
 and the code-signing exceptions amfi_get_out_of_my_way gives locally built code.
 
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index 5362b32..a120ed8 100644
+index 5362b32..ffc418a 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -1,4 +1,5 @@
@@ -29,7 +29,7 @@ index 5362b32..a120ed8 100644
  		if (require_rootauth) {
  			/* enforce sealedness */
  			int autherr = VNOP_IOCTL(rootvnode, FSIOC_KERNEL_ROOTAUTH, NULL, 0, vfs_context_kernel());
-@@ -1177,6 +1188,61 @@ bsd_init(void)
+@@ -1177,6 +1188,75 @@ bsd_init(void)
  	}
  #endif /* DEVFS */
  
@@ -58,21 +58,35 @@ index 5362b32..a120ed8 100644
 +				} else {
 +					uint32_t pre_flags = pvp->v_mount->mnt_flag;
 +					if ((pre_flags & MNT_RDONLY) != 0) {
-+						int preserve = (int)(pre_flags & MNT_CPROTECT);
++						const uint32_t updatable_mask = MNT_NOSUID | MNT_NOEXEC | MNT_NODEV |
++						    MNT_SYNCHRONOUS | MNT_UNION | MNT_ASYNC |
++						    MNT_UNKNOWNPERMISSIONS | MNT_DONTBROWSE |
++						    MNT_AUTOMOUNTED | MNT_DEFWRITE | MNT_NOATIME | MNT_STRICTATIME |
++						    MNT_QUARANTINE | MNT_CPROTECT;
++						int update_flags = (int)((pre_flags & updatable_mask) |
++						    (uint32_t)(MNT_UPDATE | MNT_DONTBROWSE));
 +						vnode_put(pvp);
 +						int uerr = kernel_mount("apfs", NULLVP, NULLVP, prebootpath, NULL, 0,
-+						    MNT_UPDATE | MNT_DONTBROWSE | preserve, 0, vfs_context_kernel());
++						    update_flags, 0, vfs_context_kernel());
 +						if (uerr == 0) {
-+							uint32_t post_flags = pre_flags;
++							uint32_t post_flags = 0;
++							bool have_post = false;
 +							vnode_t pvp2 = NULLVP;
-+							if (vnode_lookup(prebootpath, 0, &pvp2, vfs_context_kernel()) == 0) {
++							int lerr2 = vnode_lookup(prebootpath, 0, &pvp2, vfs_context_kernel());
++							if (lerr2 == 0) {
 +								if (pvp2->v_mount != NULL) {
 +									post_flags = pvp2->v_mount->mnt_flag;
++									have_post = true;
 +								}
 +								vnode_put(pvp2);
 +							}
-+							printf("LINUX64: Preboot volume rw upgrade at %s: err=%d flags=0x%x->0x%x\n",
-+							    prebootpath, uerr, (unsigned)pre_flags, (unsigned)post_flags);
++							if (have_post) {
++								printf("LINUX64: Preboot volume rw upgrade at %s: err=%d flags=0x%x->0x%x\n",
++								    prebootpath, uerr, (unsigned)pre_flags, (unsigned)post_flags);
++							} else {
++								printf("LINUX64: Preboot volume rw upgrade at %s: err=%d flags=0x%x->unavailable (lookup_err=%d)\n",
++								    prebootpath, uerr, (unsigned)pre_flags, lerr2);
++							}
 +						} else {
 +							printf("LINUX64: Preboot volume rw upgrade at %s: err=%d pre_flags=0x%x\n",
 +							    prebootpath, uerr, (unsigned)pre_flags);
@@ -506,7 +520,7 @@ index 229d6a1..913adf3 100644
  	//mp->mnt_stat.f_type = vfsp->vfc_typenum;
  	mp->mnt_flag |= vfsp->vfc_flags & MNT_VISFLAGMASK;
 diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
-index 873eb8f..81106c9 100644
+index 873eb8f..1129fb4 100644
 --- a/bsd/vfs/vfs_syscalls.c
 +++ b/bsd/vfs/vfs_syscalls.c
 @@ -72,6 +72,7 @@
@@ -517,23 +531,64 @@ index 873eb8f..81106c9 100644
  #include <sys/systm.h>
  #include <sys/syslimits.h> /* For MAXLONGPATHLEN */
  #include <sys/namei.h>
-@@ -1512,6 +1513,16 @@ update:
+@@ -1168,6 +1169,8 @@ mount_common(const char *fstypename, vnode_t pvp, vnode_t vp,
+ 	struct proc *p = vfs_context_proc(ctx);
+ 	int error, flag = 0;
+ 	bool flag_set = false;
++	bool did_set_wantrdwr = false;
++	bool is_hosted_preboot_rw_update = false;
+ 	user_addr_t devpath = USER_ADDR_NULL;
+ 	int ronly = 0;
+ 	int mntalloc = 0;
+@@ -1429,6 +1432,11 @@ mount_common(const char *fstypename, vnode_t pvp, vnode_t vp,
+ 
+ update:
+ 
++	is_hosted_preboot_rw_update = linux64_hook && kernelmount &&
++	    (flags & MNT_UPDATE) && fsmountargs == USER_ADDR_NULL &&
++	    strcmp(mp->mnt_vfsstat.f_fstypename, "apfs") == 0 &&
++	    strcmp(mp->mnt_vfsstat.f_mntonname, "/System/Volumes/Preboot") == 0;
++
+ 	/*
+ 	 * Set the mount level flags.
+ 	 */
+@@ -1441,6 +1449,9 @@ update:
+ 			error = EPERM;
+ 			goto out1;
+ 		}
++		if (is_hosted_preboot_rw_update && (mp->mnt_kern_flag & MNTK_WANTRDWR) == 0) {
++			did_set_wantrdwr = true;
++		}
+ 		mp->mnt_kern_flag |= MNTK_WANTRDWR;
+ 	}
+ 	mp->mnt_flag &= ~(MNT_NOSUID | MNT_NOEXEC | MNT_NODEV |
+@@ -1512,6 +1523,16 @@ update:
  		}
  #endif // CONFIG_BASESYSTEMROOT
  
 +		/*
-+		 * LINUX64 (xnulinux): a kernel-initiated MNT_UPDATE with NULL fsmountargs (used to
-+		 * upgrade the Preboot mount to read-write in bsd_init) has no userspace devpath to
-+		 * copyin; leave devpath as USER_ADDR_NULL so mount_common proceeds directly to the
-+		 * MNTK_WANTRDWR device reopen and VFS_MOUNT update path.
++		 * LINUX64 (xnulinux): the kernel-initiated MNT_UPDATE with NULL fsmountargs that
++		 * upgrades the hosted APFS Preboot mount to read-write in bsd_init has no userspace
++		 * devpath to copyin; leave devpath as USER_ADDR_NULL so mount_common proceeds
++		 * directly to the MNTK_WANTRDWR device reopen and VFS_MOUNT update path.
 +		 */
-+		if (linux64_hook && kernelmount && (flags & MNT_UPDATE) && fsmountargs == USER_ADDR_NULL) {
++		if (is_hosted_preboot_rw_update) {
 +			do_copyin_devpath = false;
 +		}
 +
  		if (do_copyin_devpath) {
  			if (vfs_context_is64bit(ctx)) {
  				if ((error = copyin(fsmountargs, (caddr_t)&devpath, sizeof(devpath)))) {
+@@ -2063,6 +2084,9 @@ out1:
+ 		if (flag_set) {
+ 			mp->mnt_flag = flag;  /* restore mnt_flag value */
+ 		}
++		if (did_set_wantrdwr) {
++			mp->mnt_kern_flag &= ~MNTK_WANTRDWR;
++		}
+ 		lck_rw_done(&mp->mnt_rwlock);
+ 	}
+ 
 diff --git a/libkern/amfi/amfi.c b/libkern/amfi/amfi.c
 index 58df36b..bcd81f2 100644
 --- a/libkern/amfi/amfi.c
