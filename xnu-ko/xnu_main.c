@@ -169,13 +169,15 @@ static void *hd_file; static fki_u64 hd_size;
 #define CONSOLE_CHAN 0
 static int console_open;
 static volatile unsigned int xnu_chans;
+static volatile unsigned int xnu_disk_events;
 /*
  * The host's events for XNU (fki_events()): at the return of every call on XNU's CPU 0, the events of XNU's channels
- * go into its linux64_host_events and that CPU's linux64_ipi_pending word is set (linux64_abi.h).
+ * and async disk completions go into its linux64_host_events and that CPU's linux64_ipi_pending word is set (linux64_abi.h).
  */
 static volatile unsigned int *xnu_host_events, *xnu_ipi_pending;
 _Static_assert(FKI_CHANNELS <= LINUX64_CHANNELS && FKI_EVENT_CHAN(1) == LINUX64_EVENT_CHAN(1) &&
-	       FKI_CHAN_OPEN == LINUX64_CHAN_OPEN && FKI_CHAN_HUP == LINUX64_CHAN_HUP, "fki's channels are linux64_abi.h's");
+	       FKI_EVENT_DISK == LINUX64_EVENT_DISK &&
+	       FKI_CHAN_OPEN == LINUX64_CHAN_OPEN && FKI_CHAN_HUP == LINUX64_CHAN_HUP, "fki's channels/events are linux64_abi.h's");
 /*
  * Input events for XnuInput (kexts/XnuInput): a host file of 8-byte records {u16 type, u16 code, s32 value} as Linux's evdev
  * (tools/hosted/xnu-input.py appends them); LINUX64_CALL_INPUT_READ reads the whole records written since the load.
@@ -185,10 +187,36 @@ module_param(input_in, charp, 0444);
 static char *keystore;		/* the hosted keystore's file (XnuEAN's EAN blobs): read and written through LINUX64_CALL_KEYSTORE_RW */
 module_param(keystore, charp, 0444);
 static void *ks_file;
-/* The hosted system's block disk (kexts/XnuDisk: IOKit media, e.g. an APFS container), read-write (LINUX64_CALL_DISK_SIZE, _RW, _SYNC) */
+/* The hosted system's block disk (kexts/XnuDisk: IOKit media, e.g. an APFS container), read-write (LINUX64_CALL_DISK_*) */
 static char *disk;
 module_param(disk, charp, 0444);
 static void *dk_file; static fki_u64 dk_size;
+/*
+ * Asynchronous host disk workers: LINUX64_CALL_DISK_SUBMIT queues a read/write/sync into a lock-free slot and wakes a
+ * non-XNU Linux worker thread; LINUX64_CALL_DISK_COMPLETE reaps the result (and copies read bytes into XNU memory while
+ * XNU's tables are active). The workers never touch XNU VAs and no XNU CPU blocks on Linux disk I/O or vfs_fsync.
+ */
+#define DISK_ASYNC_SLOTS   8
+#define DISK_ASYNC_WORKERS 4
+#define DISK_ASYNC_CHUNK   LINUX64_DISK_ASYNC_MAX
+enum {
+	DK_SLOT_FREE     = 0,
+	DK_SLOT_BUILDING = 1,
+	DK_SLOT_PENDING  = 2,
+	DK_SLOT_RUNNING  = 3,
+	DK_SLOT_DONE     = 4,
+};
+static struct dk_async_slot {
+	volatile unsigned int state;
+	unsigned int op;
+	u64_t off;
+	unsigned long len;
+	long res;
+} dk_slots[DISK_ASYNC_SLOTS];
+static unsigned char dk_bounce[DISK_ASYNC_SLOTS][DISK_ASYNC_CHUNK];
+static void *dk_workers[DISK_ASYNC_WORKERS];
+static int dk_worker_count;
+static volatile unsigned long dk_work_pending;
 /*
  * What iBoot tells an APFS boot in /chosen: the system volume's UUID (boot-uuid; boot-arg rd=uuid finds the root by it) and
  * the volume group's folder in Preboot (apfs-preboot-uuid: kern.apfsprebootuuid, from which dyld's libignition grafts the
@@ -639,12 +667,141 @@ static void host_events_post(unsigned slot)
 
 	if (linux_cpu_of_slot[slot] != 0)
 		return;
-	ev = fki_events() & xnu_chans;	/* taken whatever they are: fki_idle_until() does not sleep on one that is pending */
+	ev = fki_events() & (xnu_chans | xnu_disk_events);	/* taken whatever they are: fki_idle_until() does not sleep on one that is pending */
 	if (!ev || !xnu_host_events)
 		return;
 	/* XNU takes the events on whichever of its CPUs gets to them first (an exchange with 0): or them in, in one step */
 	__atomic_fetch_or(xnu_host_events, ev, __ATOMIC_RELEASE);
 	__atomic_store_n(&xnu_ipi_pending[slot], 1, __ATOMIC_RELEASE);
+}
+
+static int dk_worker_step(void)
+{
+	for (unsigned i = 0; i < DISK_ASYNC_SLOTS; i++) {
+		unsigned expected = DK_SLOT_PENDING;
+		struct dk_async_slot *s = &dk_slots[i];
+		long res;
+
+		if (!__atomic_compare_exchange_n(&s->state, &expected, DK_SLOT_RUNNING,
+						 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+			continue;
+		__atomic_sub_fetch(&dk_work_pending, 1, __ATOMIC_SEQ_CST);
+		if (!dk_file)
+			res = -6;
+		else if (s->op == LINUX64_DISK_OP_SYNC)
+			res = fki_file_fsync(dk_file);
+		else if (s->op == LINUX64_DISK_OP_WRITE)
+			res = fki_file_pwrite(dk_file, dk_bounce[i], s->len, s->off);
+		else
+			res = fki_file_pread(dk_file, dk_bounce[i], s->len, s->off);
+		s->res = res;
+		__atomic_store_n(&s->state, DK_SLOT_DONE, __ATOMIC_RELEASE);
+		fki_event_raise(FKI_EVENT_DISK);
+		return 1;
+	}
+	return 0;
+}
+
+static int dk_worker_fn(void *arg)
+{
+	(void)arg;
+	while (!fki_thread_should_stop()) {
+		fki_thread_wait(&dk_work_pending);
+		while (!fki_thread_should_stop() && dk_worker_step())
+			;
+	}
+	return 0;
+}
+
+static void dk_workers_start(void)
+{
+	int ncpus = fki_num_cpus();
+	int host_base = cpus < ncpus ? cpus : ncpus - 1;
+	int host_span = cpus < ncpus ? ncpus - cpus : 1;
+
+	dk_work_pending = 0;
+	for (unsigned i = 0; i < DISK_ASYNC_SLOTS; i++)
+		dk_slots[i].state = DK_SLOT_FREE;
+	dk_worker_count = 0;
+	if (!dk_file)
+		return;
+	for (int w = 0; w < DISK_ASYNC_WORKERS; w++) {
+		int cpu = host_base + (w % host_span);
+		void *t = fki_thread_start(dk_worker_fn, 0, cpu, "xnu-disk");
+		if (t)
+			dk_workers[dk_worker_count++] = t;
+	}
+}
+
+static void dk_workers_stop(void)
+{
+	for (int w = 0; w < dk_worker_count; w++) {
+		fki_thread_stop(dk_workers[w]);
+		dk_workers[w] = 0;
+	}
+	dk_worker_count = 0;
+	dk_work_pending = 0;
+	xnu_disk_events = 0;
+	for (unsigned i = 0; i < DISK_ASYNC_SLOTS; i++)
+		dk_slots[i].state = DK_SLOT_FREE;
+}
+
+static long disk_async_submit(struct linux64_disk_op *q)
+{
+	unsigned i;
+
+	if (!dk_file || !dk_worker_count)
+		return -6;
+	if (q->op != LINUX64_DISK_OP_READ && q->op != LINUX64_DISK_OP_WRITE && q->op != LINUX64_DISK_OP_SYNC)
+		return -22;
+	if (q->op != LINUX64_DISK_OP_SYNC) {
+		if (q->len > DISK_ASYNC_CHUNK || (q->len && !q->buf))
+			return -22;
+	}
+	for (i = 0; i < DISK_ASYNC_SLOTS; i++) {
+		unsigned expected = DK_SLOT_FREE;
+		if (__atomic_compare_exchange_n(&dk_slots[i].state, &expected, DK_SLOT_BUILDING,
+						0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+			break;
+	}
+	if (i == DISK_ASYNC_SLOTS)
+		return -11;	/* -EAGAIN: all slots busy */
+	dk_slots[i].op = q->op;
+	dk_slots[i].off = q->off;
+	dk_slots[i].len = (unsigned long)q->len;
+	dk_slots[i].res = 0;
+	if (q->op == LINUX64_DISK_OP_WRITE && q->len)
+		x_memcpy(dk_bounce[i], q->buf, (unsigned long)q->len);
+	xnu_disk_events = FKI_EVENT_DISK;
+	__atomic_store_n(&dk_slots[i].state, DK_SLOT_PENDING, __ATOMIC_RELEASE);
+	__atomic_add_fetch(&dk_work_pending, 1, __ATOMIC_SEQ_CST);
+	for (int w = 0; w < dk_worker_count; w++)
+		fki_thread_wake(dk_workers[w]);
+	q->slot = i;
+	return 0;
+}
+
+static long disk_async_complete(struct linux64_disk_op *q)
+{
+	struct dk_async_slot *s;
+	unsigned int state;
+	long res;
+
+	if (q->slot >= DISK_ASYNC_SLOTS)
+		return -22;
+	s = &dk_slots[q->slot];
+	state = __atomic_load_n(&s->state, __ATOMIC_ACQUIRE);
+	if (state == DK_SLOT_PENDING || state == DK_SLOT_RUNNING)
+		return -11;	/* -EAGAIN: still running on host worker */
+	if (state != DK_SLOT_DONE)
+		return -22;
+	res = s->res;
+	if (s->op == LINUX64_DISK_OP_READ && res > 0 && q->buf) {
+		unsigned long n = (unsigned long)res < (unsigned long)q->len ? (unsigned long)res : (unsigned long)q->len;
+		x_memcpy(q->buf, dk_bounce[q->slot], n);
+	}
+	__atomic_store_n(&s->state, DK_SLOT_FREE, __ATOMIC_RELEASE);
+	return res;
 }
 
 /*
@@ -1056,6 +1213,19 @@ static long xnu_hook_body(unsigned long call, unsigned long a1, unsigned long a2
 	}
 	if (call == LINUX64_CALL_DISK_SYNC) {		/* the block disk's file to stable storage: *a1 = 0 or -errno */
 		if (a1) *(long long *)a1 = dk_file ? fki_file_sync(dk_file) : -6;
+		return 0;
+	}
+	if (call == LINUX64_CALL_DISK_SUBMIT) {		/* queue a non-blocking host disk op on a worker thread */
+		struct linux64_disk_op *q = (struct linux64_disk_op *)a1;
+		if (q) q->result = disk_async_submit(q);
+		return 0;
+	}
+	if (call == LINUX64_CALL_DISK_COMPLETE) {	/* reap a completed host disk op (or -EAGAIN) */
+		struct linux64_disk_op *q = (struct linux64_disk_op *)a1;
+		if (q) {
+			q->result = disk_async_complete(q);
+			if (q->result > 0) acct_disk_slot[this_slot()] += (unsigned long)q->result;
+		}
 		return 0;
 	}
 	if (call == LINUX64_CALL_KEYSTORE_RW) {		/* the keystore file: q->result = bytes moved or -errno */
@@ -2316,6 +2486,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 			monitor = fki_thread_start(monitor_fn, 0, monitor_cpu, "xnu-monitor");
 		if (fb_off && fb_dump && fb_dump_ms > 0 && img.region.va)
 			fb_thread = fki_thread_start(fb_fn, 0, monitor_cpu >= 0 ? monitor_cpu : host_cpu, "xnu-fb");
+		dk_workers_start();
 	}
 	{
 		u64_t a_kf = macho_sym(&img, "_linux64_kernel_fault");
@@ -2341,6 +2512,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 		int ferr = fki_fault_register(0xffffffe000000000ULL, 0xfffffffc00000000ULL, xnu_fault);
 		if (ferr) {
 			logkv("xnu: the host cannot forward XNU's kernel faults: not starting, err", (u64_t)ferr);
+			dk_workers_stop();
 			fki_thread_stop(monitor); monitor = 0;
 			fki_thread_stop(fb_thread); fb_thread = 0;
 			return ferr;
@@ -2404,6 +2576,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 	monitor = 0;
 	fki_thread_stop(fb_thread);
 	fb_thread = 0;
+	dk_workers_stop();
 	logkv(r ? "xnu: run ended by stage hook, r =" : "xnu: arm_init returned (unexpected), r =", (u64_t)r);
 	return 0;
 }
@@ -2560,6 +2733,7 @@ static void xnu_cleanup(void)
 	if (blob) { fki_blob_put(blob); blob = 0; }
 	if (rd_blob) { fki_blob_put(rd_blob); rd_blob = 0; }
 	if (tc_blob) { fki_blob_put(tc_blob); tc_blob = 0; }
+	dk_workers_stop();
 	if (hd_file) { fki_file_close(hd_file); hd_file = 0; }
 	if (ks_file) { fki_file_close(ks_file); ks_file = 0; }
 	if (dk_file) { fki_file_close(dk_file); dk_file = 0; }

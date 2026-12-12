@@ -304,6 +304,7 @@ void fki_event_raise(unsigned int events)
 	fki_kick_cpu(0);
 	preempt_enable();
 }
+EXPORT_SYMBOL(fki_event_raise);
 
 unsigned int fki_events(void)
 {
@@ -533,6 +534,16 @@ long fki_file_sync(void *file)
 }
 EXPORT_SYMBOL(fki_file_sync);
 
+long fki_file_pread(void *file, void *buf, unsigned long len, fki_u64 off)
+{
+	loff_t pos = off;
+
+	if (!file || !(((struct file *)file)->f_mode & FMODE_READ))
+		return -EBADF;
+	return kernel_read(file, buf, len, &pos);
+}
+EXPORT_SYMBOL(fki_file_pread);
+
 long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off)
 {
 	loff_t pos = off;
@@ -542,6 +553,14 @@ long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off
 	return kernel_write(file, buf, len, &pos);
 }
 EXPORT_SYMBOL(fki_file_pwrite);
+
+long fki_file_fsync(void *file)
+{
+	if (!file)
+		return -EBADF;
+	return vfs_fsync(file, 0);
+}
+EXPORT_SYMBOL(fki_file_fsync);
 
 void fki_file_close(void *file)
 {
