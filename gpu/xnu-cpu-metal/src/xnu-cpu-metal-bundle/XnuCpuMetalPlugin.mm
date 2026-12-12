@@ -4226,8 +4226,13 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
     }
 
     std::string loader = contentsDir.empty() ? "libvulkan.1.dylib" : (contentsDir + "/Frameworks/libvulkan.1.dylib");
-    std::string lvpIcd = contentsDir.empty() ? "" : (contentsDir + "/Resources/lvp_icd.aarch64.json");
-    std::string venusIcd = contentsDir.empty() ? "" : (contentsDir + "/Resources/virtio_icd.aarch64.json");
+#if defined(__x86_64__)
+    constexpr const char *icdArch = "x86_64";
+#else
+    constexpr const char *icdArch = "aarch64";
+#endif
+    std::string lvpIcd = contentsDir.empty() ? "" : (contentsDir + "/Resources/lvp_icd." + icdArch + ".json");
+    std::string venusIcd = contentsDir.empty() ? "" : (contentsDir + "/Resources/virtio_icd." + icdArch + ".json");
     std::string lvpDylib = contentsDir.empty() ? "" : (contentsDir + "/Frameworks/libvulkan_lvp.dylib");
     std::string venusDylib = contentsDir.empty() ? "" : (contentsDir + "/Frameworks/libvulkan_virtio.dylib");
 
@@ -4408,7 +4413,9 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
         dev = xnu_cpu_metal_open_device_direct(loader.c_str(), directPfn, icdJson.c_str(), cacheDir, port);
         if (dev && backend) xcmCapsToRegistry(port, backend);
     }
-    if (!dev && useVenus && !forcedBackend && !customDriver && !lvpDylib.empty()) {
+    struct stat lvpFile = {};
+    if (!dev && useVenus && !forcedBackend && !customDriver && !lvpDylib.empty() &&
+        stat(lvpDylib.c_str(), &lvpFile) == 0) {
         os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: Venus backend open failed (%{public}s), falling back to lavapipe",
                      xm2v_last_error() ?: "?");
         configureLavapipeEnv();
