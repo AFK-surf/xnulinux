@@ -2,23 +2,26 @@ From: xnulinux
 Subject: [PATCH] linux64: BSD starts after the platform driver's power root
 
 bsd_init() -> IOKitInitializeTime() waits up to 30 s for IORTC. On hardware the
-platform kext publishes it, so BSD starts once the platform driver is up. A
-hosted kernel has no RTC (its wall clock is the host's), and on kc-free.bin
-(no platform kext, IOPanicPlatform's generic stand-in) nothing publishes IORTC,
-so BSD started while the platform driver was still starting. IOPlatformExpert::
-start() attaches IOResources (setPlatform()) before it makes the power root
-(PMInstantiatePowerDomains()); BSD's IOBSD resource then matched IONetworkStack,
-whose start() calls registerPrioritySleepWakeInterest() and dereferences
-gRootDomain while it was still NULL: a data abort at address 0 in
+platform driver brings the RTC up, so the wait also holds BSD back until the
+platform driver has started. This tree's BCM2837 configuration compiles that
+wait out ("RTC is not present on this target"), and nothing publishes IORTC
+here anyway: a hosted kernel has no RTC (its wall clock is the host's).
+
+So nothing held BSD back. ArmDTPlatform's start() (IOPlatformExpert::start())
+attaches IOResources (setPlatform()) before it makes the power root
+(PMInstantiatePowerDomains()); BSD's IOBSD resource could then match
+IONetworkStack, whose start() calls registerPrioritySleepWakeInterest() and
+dereferences gRootDomain while it was still NULL: a data abort at address 0 in
 _IOConfigThread, which ended the run ("XNU took a fault it cannot handle").
 Whether it happened depended on the two CPUs' timing.
 
 Hosted, wait instead for the IOKit resource, which publishPMRootDomain()
-publishes once the power root exists, and stop with a panic that says so when
-no platform driver brings one within the same 30 s.
+always publishes once the power root exists, and stop with a panic that says
+so when no platform driver brings one within the same 30 s. The wait is
+outside the BCM2837 guard, so it is in this configuration.
 
 diff --git a/iokit/Kernel/IOStartIOKit.cpp b/iokit/Kernel/IOStartIOKit.cpp
-index f09a1dd..a0393e6 100644
+index f09a1dd..4408dab 100644
 --- a/iokit/Kernel/IOStartIOKit.cpp
 +++ b/iokit/Kernel/IOStartIOKit.cpp
 @@ -68,6 +68,7 @@ SECURITY_READ_ONLY_LATE(static IOPlatformExpertDevice*) gRootNub;
@@ -29,26 +32,29 @@ index f09a1dd..a0393e6 100644
  
  void
  IOKitInitializeTime( void )
-@@ -79,8 +80,20 @@ IOKitInitializeTime( void )
+@@ -77,11 +78,25 @@ IOKitInitializeTime( void )
+ 	t.tv_sec = 30;
+ 	t.tv_nsec = 0;
  
- // RTC is not present on this target
- #ifndef BCM2837
--	IOService::waitForService(
--		IOService::resourceMatching("IORTC"), &t );
 +	if (linux64_hook) {
 +		/*
-+		 * LINUX64 (xnulinux): no RTC (the wall clock is the host's), so nothing may publish IORTC (kc-free.bin has no
-+		 * platform kext). What the wait stands for on hardware is the platform driver having started: wait for its
-+		 * power root, which publishPMRootDomain announces with the IOKit resource. BSD publishes IOBSD next, and
-+		 * IONetworkStack::start, matched on it, dereferences gRootDomain.
++		 * LINUX64 (xnulinux): before BSD starts, the platform driver must have made its power root: BSD publishes
++		 * IOBSD next, and IONetworkStack::start, matched on it, dereferences gRootDomain. On hardware the IORTC wait
++		 * below stands for that (the platform driver brings the RTC up), but this tree's BCM2837 configuration
++		 * compiles that wait out, and a hosted kernel has no RTC (its wall clock is the host's). Wait for the power
++		 * root itself, which publishPMRootDomain announces with the IOKit resource. Outside the BCM2837 guard, so the
++		 * wait is in every configuration.
 +		 */
 +		if (!IOService::waitForService(IOService::resourceMatching("IOKit"), &t)) {
 +			panic("linux64: no platform driver with a power root after %u s", t.tv_sec);
 +		}
 +	} else {
-+		IOService::waitForService(
-+			IOService::resourceMatching("IORTC"), &t );
-+	}
+ // RTC is not present on this target
+ #ifndef BCM2837
+ 	IOService::waitForService(
+ 		IOService::resourceMatching("IORTC"), &t );
  #endif
++	}
  #if defined(__i386__) || defined(__x86_64__)
  	IOService::waitForService(
+ 		IOService::resourceMatching("IONVRAM"), &t );
