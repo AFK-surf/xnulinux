@@ -99,6 +99,20 @@ void fki_idle_until(fki_u64 deadline, fki_u64 max_ns, const volatile unsigned in
 void fki_yield(void) {}
 void fki_msleep(unsigned int ms) {}
 void fki_icache_flush(unsigned long va, unsigned long size) {}
+static unsigned int pac_rewrite_calls;
+void fki_pac_forget_user_page(const void *shadow) {}
+int fki_pac_user_instruction(const void *shadow, fki_u64 pc, unsigned int *insn) { return -2; }
+int fki_pac_prepare_user_page(const void *source, void *shadow, void *original) { return -95; }
+int fki_pac_emulate_user(struct fki_utcb_regs *regs, unsigned int insn, fki_u64 user_tcr, struct fki_pac_user_load *load) { return -95; }
+int fki_pac_pointer(fki_u64 value, fki_u64 modifier, unsigned int key, int authenticate, fki_u64 user_tcr, fki_u64 *result) { return -95; }
+int fki_pac_rewrite_text(void *text, unsigned long size, unsigned int va_bits, int ti, int td)
+{
+	if (!size || va_bits != 48 || ti || td)
+		return -22;
+	++pac_rewrite_calls;
+	*(unsigned int *)text = 0xd42d5800;
+	return 0;
+}
 int fki_fault_register(unsigned long lo, unsigned long hi, int (*h)(unsigned long, unsigned long, void *)) { return 0; }
 void fki_fault_unregister(void) {}
 unsigned long fki_regs_pc(void *regs) { return 0; }
@@ -1497,6 +1511,18 @@ static int c_kc(void)
 
 		CK(a == is, "macho_sym(\"%s\") is %#llx, not %#llx", syms[i].name, X(a), X(is));
 	}
+	pac_rewrite_calls = 0;
+	CK(rewrite_kernel_pac(&img) == 0 && pac_rewrite_calls == 3,
+	   "PAC loader selected the kernel text, stubs, and kext text");
+	CK(*(u32_t *)(kc_at + 4 * PG + 0x100) == 0xd42d5800 &&
+	   *(u32_t *)(kc_at + 4 * PG + 0x500) == 0xd42d5800 &&
+	   *(u32_t *)(kc_at + 5 * PG) == 0xd42d5800,
+	   "PAC loader passed the expected executable section addresses");
+	CK(*(u32_t *)(kc_at + 4 * PG + 0xfc) == BRK &&
+	   *(u32_t *)(kc_at + 4 * PG + 0x400) == BRK &&
+	   *(u32_t *)(kc_at + 6 * PG + 0x100) == BRK,
+	   "PAC loader skipped adjacent bytes, constants, and non-executable data");
+
 	return bad;
 }
 

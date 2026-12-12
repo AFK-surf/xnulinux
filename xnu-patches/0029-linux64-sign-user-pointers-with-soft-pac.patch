@@ -1,0 +1,20 @@
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -10638,7 +10638,7 @@
+ 		panic("attempt to sign user pointer without process independent key");
+ 	}
+ 
+-	if (linux64_el0) {
++	if (linux64_el0 || (linux64_el0_caps & LINUX64_EL0_CAP_SOFT_PAC)) {
+ 		struct linux64_user_pac_req req = {
+ 			.value = (uint64_t)(uintptr_t)value,
+ 			.discriminator = discriminator,
+@@ -10693,7 +10693,7 @@
+ 		panic("attempt to auth user pointer without process independent key");
+ 	}
+ 
+-	if (linux64_el0) {
++	if (linux64_el0 || (linux64_el0_caps & LINUX64_EL0_CAP_SOFT_PAC)) {
+ 		struct linux64_user_pac_req req = {
+ 			.value = (uint64_t)(uintptr_t)value,
+ 			.discriminator = discriminator,

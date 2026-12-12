@@ -43,6 +43,10 @@ enum linux64_call {
 	LINUX64_CALL_ICACHE_FLUSH   = 229,	/* EL0 host: a1 = va, a2 = size: cross-CPU icache flush */
 	LINUX64_CALL_USER_PAC_OP    = 230,	/* EL0 host: a1 = struct linux64_user_pac_req: user JOP key sign/auth */
 	LINUX64_CALL_UTCB_RUN       = 231,	/* EL0 host: run user context */
+	LINUX64_CALL_USER_PAC_INSN  = 232,	/* a1 = struct linux64_user_pac_insn: rewritten EL0 instruction */
+	LINUX64_CALL_USER_PAC_PAGE  = 233,	/* a1 = struct linux64_user_pac_page: prepare executable shadow */
+	LINUX64_CALL_USER_PAC_FORGET = 234,	/* a1 = unmapped executable shadow page */
+	LINUX64_CALL_USER_PAC_UNDEF = 235,	/* a1 = user instruction state, a2 = faulting opcode */
 	LINUX64_CALL_IDLE           = 810,	/* a1 = nanoseconds to XNU's next timer (0: one is due), a2 = this CPU's pending-IPI word
 					 * (the host does not sleep while it is set); the host runs Linux meanwhile */
 	LINUX64_CALL_PREEMPTED      = 811,	/* a host interrupt is pending: let Linux handle it; a1 = 1 from the kernel, 0 from EL0 */
@@ -88,6 +92,8 @@ enum linux64_call {
 
 /* EL0 host capability bits exported to XNU via linux64_el0_caps. */
 #define LINUX64_EL0_CAP_EXEC_ONLY (1U << 0)	/* host supports execute-only (--x) user mappings */
+#define LINUX64_EL0_CAP_SOFT_PAC (1U << 2)	/* hosted user text needs software PAC */
+#define LINUX64_SOFT_PAC_BRK 0x6ac0
 #define LINUX64_EL0_CAP_XO_COMPAT (1U << 1)	/* opt-in: relax --x to r-x when host lacks EXEC_ONLY */
 
 /* High-window overwrite transaction ops (LINUX64_CALL_KMAP_TXN, passed in linux64_map_req.prot). */
@@ -157,6 +163,24 @@ struct linux64_user_pac_req {
 	__UINT32_TYPE__ is_auth;	/* 0: sign, 1: auth */
 	__INT32_TYPE__ err;		/* 0 on success, negative Linux errno on PAC swap failure */
 	__UINT32_TYPE__ reserved;
+};
+
+#define LINUX64_PAC_USER_LOAD 1
+
+struct linux64_user_pac_insn {
+	__UINT64_TYPE__ x[31];
+	__UINT64_TYPE__ sp, pc, rop_pid, jop_pid;
+	const void *shadow;
+	__UINT32_TYPE__ disable_jop;
+	__INT32_TYPE__ err;
+	__UINT64_TYPE__ load_address;
+	__UINT32_TYPE__ load_rt, load_rn, load_writeback;
+};
+
+struct linux64_user_pac_page {
+	const void *source;
+	void *shadow, *original;
+	__INT32_TYPE__ count;
 };
 
 /* A buffer: bytes to send or room to receive into. */
