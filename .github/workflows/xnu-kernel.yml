@@ -26,6 +26,9 @@ on:
       - scripts/vm-xnu-rebuild.sh
       - scripts/free-kc/**
       - scripts/kclink/**
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   kernel:
     runs-on: ubuntu-24.04-arm
