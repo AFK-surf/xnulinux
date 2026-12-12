@@ -134,6 +134,8 @@ check '... the console level lets an alert (an XNU panic) through to the VM cons
 check "... Linux's device interrupts are off XNU's CPU (CPUS=1 of 4: mask e)" is "$R/proc/irq/default_smp_affinity" e
 check "... XNU's CPU is out of the deep idle states, the others are not" [ "$(cat "$R"/sys/devices/system/cpu/cpu[01]/cpuidle/state1/disable | tr -d '\n')" = 10 ]
 check '... and xnu.ko is given no console input file: its console reads channel 0' not called '^insmod xnu-ko/xnu.ko .*console_in='
+check '... and a disk with no NO_IOKIT_DAEMON in its configuration (macOS) gets no -no_iokit_daemon' \
+  not called '^insmod xnu-ko/xnu.ko .*-no_iokit_daemon'
 boot stop; s=$?
 check 'stop ends it: status 0, xnu.ko unloaded' [ $s = 0 -a ! -d "$R/sys/module/xnu" -a "$(grep -c '^hosted system stopped' "$T/out")" != 0 ]
 check '... after a sync typed into the hosted console (channel 0)' is "$R/dev/xnu-chan0" sync
@@ -141,6 +143,12 @@ check '... and gives the interrupts their CPUs back, each its own (f, f, 3)' \
   [ "$(cat "$R/proc/irq/default_smp_affinity" "$R/proc/irq/1/smp_affinity" "$R/proc/irq/2/smp_affinity" | tr '\n' ' ')" = "f f 3 " ]
 check '... and the idle states' is "$R/sys/devices/system/cpu/cpu0/cpuidle/state1/disable" 0
 check '... with nothing left in /run' [ ! -e "$R/run/xnu-irq-affinity" ]
+
+# ---- a disk without an IOKit daemon (mk-puredarwin-disk.sh's configuration)
+host; echo NO_IOKIT_DAEMON=1 >> "$R/var/tmp/mac.conf"; boot
+check 'NO_IOKIT_DAEMON=1 in the configuration: the boot arguments end with -no_iokit_daemon' \
+  called '^insmod xnu-ko/xnu.ko .*bootargs=.*amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10 -no_iokit_daemon'
+boot stop
 
 # ---- the disk's medium
 host; touch "$T/rotates"; boot; boot stop

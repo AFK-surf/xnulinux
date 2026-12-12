@@ -47,7 +47,9 @@ kernel has; and a kext's load tag.
    binary cache, https://hydra.lab004.dev, has its toolchain and what the fork did not change; the images there are
    upstream's).
 2. `scripts/mk-puredarwin-disk.sh root.tar.gz pd.img > pd.conf` (Linux, with `hfsprogs`, `gdisk` and the kernel's
-   `hfsplus` module, or a Mac) makes the HFS+ disk and prints its UUIDs.
+   `hfsplus` module, or a Mac) makes the HFS+ disk and prints its UUIDs and `NO_IOKIT_DAEMON=1`. PureDarwin has no
+   `kernelmanagerd`, and `xnulinux-boot.sh` passes that on as `-no_iokit_daemon` (`xnu-patches/0023`): a kernel waiting
+   for the daemon keeps the registry busy for the whole run, and `configd` then never names `en0`.
 3. In the VM, after `scripts/vm-xnu-rebuild.sh`: `scripts/free-kc/build.sh`, which writes `/lib/firmware/xnu/kc-free.bin`.
 4. Boot it: `MAC_CONF=pd.conf DISK=pd.img IMAGE=xnu/kc-free.bin TRUSTCACHE= GPU=off scripts/xnulinux-boot.sh`. The console
    (what root writes to `/dev/xnu-chan0`; its output is in the kernel log) is PureDarwin's zsh. Its `halt` and `reboot`
@@ -107,4 +109,11 @@ prelink info XNU's `OSKext` reads):
 
 - The kernel headers the kexts build against come from this kernel's `installhdrs`. PureDarwin's AMFI stub also needs
   PureDarwin's CoreEntitlements and TrustCache headers.
-- Tested in the krunkit VM with 1 and 2 hosted CPUs: console shell, `launchctl list`, writes to the root, `halt`.
+- Networking needs `configd`, its frameworks (`Security`, `SymptomReporter`, `SystemConfiguration`), which the
+  `image-arm64-virt-minimal` image does not have, and the entitlement IONetworkingFamily's `IONetworkStackUserClient`
+  requires, `com.apple.networking.ionetworkstack.user-client`, which PureDarwin's `configd` is not signed with. Without it
+  `configd`'s `IOServiceOpen` of `IONetworkStack` fails (`0xe00002c2`, "No network stack object") and `en0` stays unnamed.
+- Tested in the krunkit VM with 1 and 2 hosted CPUs: console shell, `launchctl list`, writes to the root, `halt`. Tested
+  on an EC2 Graviton4 instance (Ubuntu 24.04, its `-aws` Linux 7.0 kernel) with 2 hosted CPUs: five boots in a row to the
+  console shell; with an image that adds `configd`, its frameworks and `openssh`, and `configd` re-signed with that
+  entitlement, `en0` takes a DHCP lease from `xnu0` and `sshd` takes a login.
