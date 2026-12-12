@@ -290,6 +290,17 @@ void fki_shm_withdraw(void);
  */
 #define FKI_EVENT_CHAN(n) (1U << (n))
 unsigned int fki_events(void);
+
+/*
+ * Host suspend/resume (s2idle) coordination:
+ * fki_pm_register() hooks PM_SUSPEND_PREPARE / PM_POST_SUSPEND so the foreign kernel can
+ * quiesce all active CPUs into fki_pm_park_cpu() (a freezable Linux sleep with IRQs on)
+ * before freeze_processes() freezes the loading task and resume seamlessly after thaw.
+ */
+void fki_pm_register(int (*on_suspend)(void), void (*on_resume)(void));
+void fki_pm_unregister(void);
+void fki_pm_park_cpu(void);
+int fki_pm_parked_count(void);
 #ifdef __cplusplus
 }
 #endif
