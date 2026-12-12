@@ -78,6 +78,27 @@ check 'without kernel-slots.py in the tree: the script ends well, the slots unto
   [ $s = 0 -a ! -s "$D/k27/segaddrs.sh" -a "$(grep -c built "$D/k27/builds")" = 1 ]
 [ $FAILED = 0 ] || sed 's/^/    | /' "$T/out"
 
+# XNU_ASSERTIONS=0: the option's patch after the series; without it again, the file it changed is the tree's own
+mkdir -p "$P/xnu-patches/options"; printf 'int b;\n' > "$X/bsd/b.c"
+git -C "$X" add bsd/b.c && git -C "$X" -c user.name=t -c user.email=t@t commit -qm b
+cat > "$P/xnu-patches/options/no-assertions.patch" <<'EOF'
+--- a/bsd/b.c
++++ b/bsd/b.c
+@@ -1 +1 @@
+-int b;
++int b = 2;
+EOF
+XNU_ASSERTIONS=0 /bin/bash "$P/scripts/vm-xnu-rebuild.sh" > "$T/out" 2>&1; s=$?
+check 'XNU_ASSERTIONS=0: the script ends well, the series applied and the option after it' \
+  eval '[ "$s" = 0 ] && [ "$(grep "^applied " "$T/out" | tr "\n" " ")" = "applied 0001-a.patch applied no-assertions.patch " ]'
+check '... both in the tree' eval 'grep -qx "int a = 1;" "$X/bsd/a.c" && grep -qx "int b = 2;" "$X/bsd/b.c"'
+/bin/bash "$P/scripts/vm-xnu-rebuild.sh" > "$T/out" 2>&1; s=$?
+check "without it again: only the series is applied, and the file the option changed is as the tree has it" \
+  eval '[ "$s" = 0 ] && [ "$(grep -c "^applied " "$T/out")" = 1 ] && grep -qx "int b;" "$X/bsd/b.c" && grep -qx "int a = 1;" "$X/bsd/a.c"'
+XNU_ASSERTIONS=yes /bin/bash "$P/scripts/vm-xnu-rebuild.sh" > "$T/out" 2>&1; s=$?
+check 'XNU_ASSERTIONS with another value is an error that names it' eval '[ "$s" != 0 ] && grep -q "XNU_ASSERTIONS=yes: 0 or 1" "$T/out"'
+[ $FAILED = 0 ] || sed 's/^/    | /' "$T/out"
+
 rm -rf "$D/out/x12377" "$VM/lib/firmware/xnu"; echo kernelcache > "$D/out/kc/kc27.bin"
 /bin/bash "$P/scripts/vm-xnu-rebuild.sh" > "$T/out" 2>&1; s=$?
 check "with the kernelcache: the script ends well, the kexts are built" [ $s = 0 -a "$(built)" = "$kexts" ]

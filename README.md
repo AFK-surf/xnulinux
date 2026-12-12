@@ -117,6 +117,9 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower 
    (`/lib/firmware/xnu/kc.bin`) with Apple's kexts from macOS 27.2's kernelcache (`scripts/kclink`), when that is at
    `~/w/dvm/out/kc/kc27.bin`; without it no collection is linked. It comes from Apple's IPSW:
    `python3 scripts/apple-kc/im4p.py URL ~/w/dvm/out/kc/kc27.bin`, the URL in `~/w/dvm/configs/macos-27.2-26B123.json`.
+   `XNU_ASSERTIONS=0 scripts/vm-xnu-rebuild.sh` builds the kernel without `assert()`, read-write lock owner records and
+   proc reference backtraces (`xnu-patches/options/no-assertions.patch`): system calls, faults and process creation
+   cost less, and a kernel bug shows later and with less to go by.
    To link that collection without building anything, `scripts/apple-kc/link.sh`, on the machine that runs `xnu.ko`,
    takes a kit of the built kernel and kexts and macOS 27.2's kernelcache, read from Apple's IPSW
    ([docs/free-kc.md](docs/free-kc.md)).
