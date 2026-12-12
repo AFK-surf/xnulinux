@@ -229,7 +229,7 @@ new file mode 100644
 index 0000000..99276e9
 --- /dev/null
 +++ b/bsd/kern/linux64_host.c
-@@ -0,0 +1,313 @@
+@@ -0,0 +1,400 @@
 +/*
 + * Copyright (c) 2026 xnulinux contributors. All rights reserved.
 + *
@@ -424,6 +424,88 @@ index 0000000..99276e9
 +	}
 +}
 +
++static LCK_GRP_DECLARE(linux64_disk_grp, "linux64_disk");
++static LCK_MTX_DECLARE(linux64_disk_mtx, &linux64_disk_grp);
++static thread_call_t linux64_disk_call;
++static linux64_chan_handler_t linux64_disk_handler;
++static void *linux64_disk_arg;
++
++static void
++linux64_disk_event(__unused thread_call_param_t param0, __unused thread_call_param_t param1)
++{
++	linux64_chan_handler_t handler;
++	void *arg;
++
++	lck_mtx_lock(&linux64_disk_mtx);
++	handler = linux64_disk_handler;
++	arg = linux64_disk_arg;
++	lck_mtx_unlock(&linux64_disk_mtx);
++	if (handler != NULL) {
++		handler(arg);
++	}
++}
++
++/*
++ * Register (or clear with handler == NULL) the completion handler invoked in a thread call when the host raises
++ * LINUX64_EVENT_DISK after finishing an asynchronous disk operation.
++ */
++void linux64_disk_set_handler(linux64_chan_handler_t handler, void *arg);
++void
++linux64_disk_set_handler(linux64_chan_handler_t handler, void *arg)
++{
++	bool had;
++	thread_call_t call;
++
++	lck_mtx_lock(&linux64_disk_mtx);
++	if (handler != NULL && linux64_disk_call == NULL) {
++		os_atomic_store(&linux64_disk_call, thread_call_allocate_with_options(linux64_disk_event, NULL,
++		    THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE), release);
++	}
++	had = linux64_disk_handler != NULL;
++	linux64_disk_handler = handler;
++	linux64_disk_arg = handler != NULL ? arg : NULL;
++	call = linux64_disk_call;
++	lck_mtx_unlock(&linux64_disk_mtx);
++	if (handler == NULL && had && call != NULL) {
++		(void)thread_call_cancel_wait(call);
++	}
++}
++
++/* Queue an asynchronous disk read, write, or sync on a host worker thread. Returns 0 (slot in *slot_out) or -errno. */
++long linux64_disk_submit(unsigned int op, void *buffer, unsigned long length, unsigned long offset, unsigned int *slot_out);
++long
++linux64_disk_submit(unsigned int op, void *buffer, unsigned long length, unsigned long offset, unsigned int *slot_out)
++{
++	struct linux64_disk_op q = { .off = offset, .len = length, .buf = buffer, .result = -L64_ENXIO, .op = op, .slot = 0 };
++
++	if (linux64_hook != 0) {
++		linux64_call(LINUX64_CALL_DISK_SUBMIT, &q);
++	}
++	if (q.result == 0 && slot_out != NULL) {
++		*slot_out = q.slot;
++	}
++	return (long)q.result;
++}
++
++/* Reap a completed asynchronous disk operation: 0 (result in *res_out), -EAGAIN while pending, or -errno. */
++long linux64_disk_complete(unsigned int slot, void *buffer, unsigned long length, long *res_out);
++long
++linux64_disk_complete(unsigned int slot, void *buffer, unsigned long length, long *res_out)
++{
++	struct linux64_disk_op q = { .len = length, .buf = buffer, .result = -L64_ENXIO, .slot = slot };
++
++	if (linux64_hook != 0) {
++		linux64_call(LINUX64_CALL_DISK_COMPLETE, &q);
++	}
++	if (q.result == -11) {	/* Linux -EAGAIN: op still running on host worker */
++		return -11;
++	}
++	if (res_out != NULL) {
++		*res_out = (long)q.result;
++	}
++	return 0;
++}
++
 +/*
 + * The host's events, where a CPU takes its interrupts (linux64_ipi_take), interrupts off: each channel's goes to its
 + * thread call. One that is pending or running already runs once more, not once for every event. (Any CPU: the exchange.)
@@ -432,6 +514,7 @@ index 0000000..99276e9
 +linux64_host_events_take(void)
 +{
 +	unsigned int events = os_atomic_xchg(&linux64_host_events, 0, acquire);
++	thread_call_t disk_call;
 +
 +	for (unsigned int chan = 0; chan < LINUX64_CHANNELS; chan++) {
 +		thread_call_t call = os_atomic_load(&linux64_chans[chan].call, acquire);
@@ -439,6 +522,10 @@ index 0000000..99276e9
 +		if ((events & LINUX64_EVENT_CHAN(chan)) != 0 && call != NULL) {
 +			(void)thread_call_enter(call);
 +		}
++	}
++	disk_call = os_atomic_load(&linux64_disk_call, acquire);
++	if ((events & LINUX64_EVENT_DISK) != 0 && disk_call != NULL) {
++		(void)thread_call_enter(disk_call);
 +	}
 +}
 +
