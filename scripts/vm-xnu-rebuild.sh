@@ -18,14 +18,23 @@ T=out/k27/xnu
 # patches again. A file that comes out as it was keeps its old time, so the build recompiles only what changed (assert.h
 # and cpu_data.h are included everywhere: touching them rebuilds the whole kernel)
 P="$POC/xnu-patches"
-FILES=$(cat $T/.linux64-patched 2>/dev/null; grep -h '^+++ b/' "$P"/*.patch | sed 's|^+++ b/||')
+PATCHES=("$P"/*.patch)
+# XNU_ASSERTIONS=0: the kernel without assert(), read-write lock owner records and proc reference backtraces
+# (xnu-patches/options/no-assertions.patch, after the series). It changes the kernel's configuration: the whole kernel
+# is compiled again when the setting changes
+case ${XNU_ASSERTIONS:-1} in
+  1) ;;
+  0) PATCHES+=("$P/options/no-assertions.patch") ;;
+  *) echo "XNU_ASSERTIONS=$XNU_ASSERTIONS: 0 or 1" >&2; exit 1 ;;
+esac
+FILES=$(cat $T/.linux64-patched 2>/dev/null; grep -h '^+++ b/' "${PATCHES[@]}" | sed 's|^+++ b/||')
 SNAP=$(mktemp -d)
 for f in $FILES; do [ -e $T/$f ] && mkdir -p $SNAP/$(dirname $f) && cp -p $T/$f $SNAP/$f; done
 for f in $FILES; do git -C $T checkout -q -- $f 2>/dev/null || rm -f $T/$f; done
-for p in "$P"/*.patch; do git -C $T apply "$p"; echo "applied $(basename "$p")"; done
+for p in "${PATCHES[@]}"; do git -C $T apply "$p"; echo "applied $(basename "$p")"; done
 for f in $FILES; do [ -e $SNAP/$f ] && cmp -s $SNAP/$f $T/$f && touch -r $SNAP/$f $T/$f; done
 rm -rf $SNAP
-grep -h '^+++ b/' "$P"/*.patch | sed 's|^+++ b/||' > $T/.linux64-patched
+grep -h '^+++ b/' "${PATCHES[@]}" | sed 's|^+++ b/||' > $T/.linux64-patched
 # the machine layer's headers (shared with xnu.ko), where every component's sources find them
 mkdir -p $T/EXTERNAL_HEADERS/linux64
 for h in "$P"/include/*.h; do cmp -s "$h" $T/EXTERNAL_HEADERS/linux64/$(basename "$h") || cp "$h" $T/EXTERNAL_HEADERS/linux64/; done
