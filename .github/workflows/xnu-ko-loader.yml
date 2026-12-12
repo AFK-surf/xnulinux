@@ -8,6 +8,9 @@ on:
     paths: [.github/workflows/xnu-ko-loader.yml, xnu-ko/**, fki-ko/fki.h, xnu-patches/include/**]
   pull_request:
     paths: [.github/workflows/xnu-ko-loader.yml, xnu-ko/**, fki-ko/fki.h, xnu-patches/include/**]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   loader:
     runs-on: ubuntu-24.04
