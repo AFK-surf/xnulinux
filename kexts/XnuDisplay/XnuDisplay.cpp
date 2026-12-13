@@ -1646,8 +1646,13 @@ void XnuDisplay::underlayRow(UnderlayView &view, uint32_t *line, int64_t y)
                 break;
             if (alpha == 255)
                 continue;
+            // each channel saturates: the desktop's colour can be more than its alpha allows (additive layers, rounding)
             const uint32_t keep = 256 - alpha, under = video[i];
-            over[i] = 0xff000000u | ((over[i] & 0xffffff) + (((under & 0xff00ff) * keep >> 8 & 0xff00ff) | ((under & 0x00ff00) * keep >> 8 & 0x00ff00)));
+            uint32_t sides = (over[i] & 0xff00ff) + ((under & 0xff00ff) * keep >> 8 & 0xff00ff);
+            uint32_t green = (over[i] & 0x00ff00) + ((under & 0x00ff00) * keep >> 8 & 0x00ff00);
+            sides |= (sides >> 8 & 0x010001) * 0xff;
+            green |= (green >> 8 & 0x000100) * 0xff;
+            over[i] = 0xff000000u | (sides & 0xff00ff) | (green & 0x00ff00);
         }
     }
 }
