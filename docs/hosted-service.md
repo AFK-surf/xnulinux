@@ -34,7 +34,8 @@ None of it is Apple's, and every artifact comes with its source.
 
 The host Linux is a stock arm64 distribution kernel (Ubuntu 24.04 is tested) with 4K pages. The CPU needs PAC
 (`FEAT_PAuth`), and Linux must run at EL1, not as a bare-metal VHE kernel at EL2 (`kvm-arm.mode=nvhe` on a DGX Spark).
-`fki.ko` refuses to load otherwise.
+Linux must use 48-bit addresses (`arm64.nolva` on a kernel that would use `FEAT_LPA2`), and the CPU must not have stage 1
+permission indirection (`FEAT_S1PIE`), which Linux always turns on. `fki.ko` refuses to load otherwise.
 
 ### 2.2 The kernel kit
 

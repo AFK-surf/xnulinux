@@ -702,18 +702,36 @@ static void fki_free_alt_stacks(void)
 	}
 }
 
+#define FKI_TCR_DS	BIT_ULL(59)	/* TCR_EL1.DS: 52-bit output addresses with 4K pages (FEAT_LPA2) */
+#define FKI_TCR2_PIE	BIT_ULL(1)	/* TCR2_EL1.PIE: stage 1 permission indirection (FEAT_S1PIE) */
+
 int fki_arch_init(void)
 {
 	int cpu;
 
 	/*
-	 * Two hosts are refused here, before a foreign kernel can be started on them (docs/hosted-service.md, 2.1):
+	 * These hosts are refused here, before a foreign kernel can be started on them (docs/hosted-service.md, 2.1):
 	 * - Linux at EL2, a bare-metal kernel with VHE. The foreign kernel is entered at Linux's own exception level and is
 	 *   built for EL1. kvm-arm.mode=nvhe on the command line keeps Linux at EL1; a guest is always there.
 	 * - no pointer authentication. fki_enter() switches the keys whatever fki_caps() said: without FEAT_PAuth (or with
 	 *   it hidden from this kernel) those registers are an undefined instruction, taken in the kernel with interrupts
 	 *   off on the first entry.
+	 * - 52-bit addresses with 4K pages (FEAT_LPA2). Descriptor bits 9:8 are then output address bits 51:50, where the
+	 *   foreign kernel's descriptors keep their shareability, and with a 52-bit VA Linux's tables have five levels,
+	 *   where fki_window_l1() reads four. arm64.nolva on the command line keeps Linux at 48 bits.
+	 * - stage 1 permission indirection (FEAT_S1PIE), which Linux turns on wherever the CPU has it. PIR_EL1 then decides
+	 *   what the foreign kernel's descriptors allow, by Linux's encoding: the bootstrap window's blocks (UXN, no DBM)
+	 *   are Linux's read-only kernel text there, and the image copy into them faults.
 	 */
+	if (read_sysreg(tcr_el1) & FKI_TCR_DS) {
+		pr_err("fki: this kernel uses 52-bit addresses (FEAT_LPA2) and a foreign kernel's page tables have 48: boot with arm64.nolva\n");
+		return -ENODEV;
+	}
+	if (cpuid_feature_extract_unsigned_field(read_sysreg_s(SYS_ID_AA64MMFR3_EL1), ID_AA64MMFR3_EL1_TCRX_SHIFT) &&
+	    (read_sysreg_s(SYS_TCR2_EL1) & FKI_TCR2_PIE)) {
+		pr_err("fki: stage 1 permission indirection (FEAT_S1PIE) is on, and a foreign kernel's descriptors use the permission bits it reinterprets\n");
+		return -ENODEV;
+	}
 	if (is_kernel_in_hyp_mode()) {
 		pr_err("fki: Linux runs at EL2 (VHE) here and a foreign kernel needs it at EL1: boot with kvm-arm.mode=nvhe, or use a guest\n");
 		return -ENODEV;
