@@ -50,3 +50,6 @@ display shows macOS and its keyboards and pointers go to XnuInput. Ctrl-Alt-F<n>
 
 With NVIDIA's driver both outputs need `nvidia-drm` loaded with `modeset=1`. The hosted pointer's image is a layer of
 its own that is in neither the dump nor the surfaces: `xnu-vt` draws an arrow where it sent the pointer.
+A wheel scrolls by pixels through XnuInput's scroll service (40 pixels a notch, in the direction macOS's natural scrolling
+setting gives a mouse): macOS scales a HID wheel by how fast its reports come, which a pointer that sends many small steps
+turns into scrolling too fast to control.

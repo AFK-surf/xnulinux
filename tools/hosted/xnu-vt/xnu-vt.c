@@ -50,7 +50,7 @@ static void die(const char *fmt, ...)
 
 struct rec { uint16_t type, code; int32_t value; } __attribute__((packed));
 
-struct dev { int fd; char name[24]; int abs_min[2], abs_max[2]; };
+struct dev { int fd; char name[24]; int abs_min[2], abs_max[2], hires[2]; };
 
 static int tty = -1, drm = -1, input = -1, old_kbmode = K_UNICODE, vt_num;
 struct fb_tail { uint64_t seq; uint32_t width, height; };
@@ -159,6 +159,8 @@ static void open_devices(void)
         struct dev *v = &devs[ndev];
         v->fd = fd;
         strcpy(v->name, e->d_name);
+        v->hires[0] = BIT(rel, REL_WHEEL_HI_RES);
+        v->hires[1] = BIT(rel, REL_HWHEEL_HI_RES);
         for (int a = 0; a < 2 && tablet; a++) {
             struct input_absinfo info;
             if (ioctl(fd, EVIOCGABS(a), &info) || info.maximum <= info.minimum)
@@ -217,8 +219,13 @@ static int read_device(struct dev *v)
                 *p += e->value * (double)cell / scale;   /* the pointer's speed on the output is the same in every mode */
                 *p = *p < 0 ? 0 : *p > max ? max : *p;
                 pointer();
+            } else if (e->type == EV_REL && (e->code == REL_WHEEL_HI_RES || e->code == REL_HWHEEL_HI_RES)) {
+                put(EV_REL, e->code, e->value);
             } else if (e->type == EV_REL && (e->code == REL_WHEEL || e->code == REL_HWHEEL)) {
-                put(EV_REL, e->code, e->value > 127 ? 127 : e->value < -127 ? -127 : e->value);   /* XnuInput: one signed byte */
+                /* as XnuInput's scrolling by pixels (120 a notch): macOS scales a HID wheel by the rate of its reports */
+                int h = e->code == REL_HWHEEL;
+                if (!v->hires[h])
+                    put(EV_REL, h ? REL_HWHEEL_HI_RES : REL_WHEEL_HI_RES, e->value * 120);
             } else if (e->type == EV_ABS && (e->code == ABS_X || e->code == ABS_Y)) {
                 int a = e->code == ABS_Y;
                 double f = (double)(e->value - v->abs_min[a]) / (v->abs_max[a] - v->abs_min[a]);
