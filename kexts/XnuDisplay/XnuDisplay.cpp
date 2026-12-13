@@ -247,6 +247,7 @@ private:
     uint32_t fUnderlayMatrix, fUnderlayRefused;
     uint32_t fUnderlayBeat, fUnderlayHeld;   // the host's frame count at the last composite, and the wait for its next
     bool viewUnderlay(const Underlay &, UnderlayView &, uint64_t width, uint64_t height);
+    bool composites(IOSurface *, const Underlay &);
     void underlayRow(UnderlayView &, uint32_t *line, int64_t y);
     void copySurface(IOSurface *, bool refresh = false, const Underlay *under = nullptr);
     bool scanOut(IOSurface *);
@@ -1106,6 +1107,10 @@ void XnuDisplay::program_hardware_gated()
             surface = candidate;
         }
     }
+    if (!surface && (layers & 4) && fShown) {   // the video alone changed: the desktop on screen, over it
+        surface = fShown;
+        area = ioSurfaceWidth(surface) * ioSurfaceHeight(surface);
+    }
     if (shape != fLayerShape) {   // bring-up: each new combination of layers
         fLayerShape = shape;
         IOLog("XnuDisplay: swap layers %#x:", layers);
@@ -1243,10 +1248,11 @@ void XnuDisplay::copyLoop()
             if (!drawn)
                 fGpuLate++;
         }
+        const bool composite = under.surface && composites(surface, under);
         if ((refresh ? !framePending(surface) : awaitFrame(surface)) &&
-            (under.surface || (!scanOut(surface) && !(fPresenter && publish(surface))))) {
+            (composite || (!scanOut(surface) && !(fPresenter && publish(surface))))) {
             publishScanout(true);
-            copySurface(surface, refresh, under.surface ? &under : nullptr);
+            copySurface(surface, refresh, composite ? &under : nullptr);
             publishScanout(false);
         }
         reinterpret_cast<OSObject *>(surface)->release();
@@ -1589,6 +1595,23 @@ bool XnuDisplay::viewUnderlay(const Underlay &under, UnderlayView &view, uint64_
     view.width = width;
     view.row = -1;
     return view.left < view.right && view.top < view.bottom;
+}
+
+// False: the desktop is shown as without the video, by its own path.
+bool XnuDisplay::composites(IOSurface *desktop, const Underlay &under)
+{
+    const uint32_t format = ioSurfacePixelFormat(desktop);
+    if (format != kFormatBGRA &&
+        !(format == kFormatLosslessBGRA && ioSurfacePlaneCount(desktop) >= 1 && ioSurfacePlaneBytesPerElement(desktop, 0) == 4)) {
+        if (fUnderlayRefused != 6) {
+            fUnderlayRefused = 6;
+            IOLog("XnuDisplay: video layer not shown (6): under a desktop of format %#x\n", format);
+        }
+        return false;
+    }
+    const uint64_t width = ioSurfaceWidth(desktop), height = ioSurfaceHeight(desktop);
+    UnderlayView view;
+    return viewUnderlay(under, view, width < fVideo.v_width ? width : fVideo.v_width, height < fVideo.v_height ? height : fVideo.v_height);
 }
 
 static inline uint32_t byteOf(int32_t value)
