@@ -142,18 +142,41 @@ static const void *tc_data; static unsigned long tc_size; static void *tc_blob;
 /*
  * The display's framebuffer (boot_args Video, 32 bpp): reserved in the boot data like the RAM disk, so XNU never hands its pages
  * out; XnuDisplay (kexts/XnuDisplay) copies each frame WindowServer swaps into it. fb_width=0 boots without one. A host thread
- * writes it to fb_dump (raw BGRA, fb_width x fb_height) every fb_dump_ms milliseconds when both are set.
+ * writes it to fb_dump (raw BGRA rows of the display's mode) every fb_dump_ms milliseconds when both are set, unless a host
+ * program shows the frames itself: XnuDisplay copies none into the framebuffer then.
+ *
+ * Room is reserved for modes up to fb_max_width x fb_max_height. A mode written to fb_mode ("1920x1200", "3840x2400@2" for
+ * twice the density) reaches XnuDisplay through struct fb_ctl, before the pixels at fb_pa.
  */
 static int fb_width = 1280, fb_height = 800;
 module_param(fb_width, int, 0444);
 module_param(fb_height, int, 0444);
+static int fb_max_width, fb_max_height;
+module_param(fb_max_width, int, 0444);
+module_param(fb_max_height, int, 0444);
+static unsigned long fb_pa;
+module_param(fb_pa, ulong, 0400);
+static char fb_mode[16];
+module_param_string(fb_mode, fb_mode, sizeof(fb_mode), 0644);
+struct fb_ctl {			/* the start of XnuDisplay's FramebufferControl */
+	unsigned int magic;
+	unsigned int max_width, max_height;
+	unsigned int want_width, want_height, want_density;	/* the host's */
+	unsigned int width, height;				/* XnuDisplay's */
+	unsigned int present_beat;				/* counted by a host program that shows the frames */
+};
+#define FB_CTL_MAGIC 0x4d424658u	/* "XFBM" */
+#define FB_CTL_SIZE 0x40000ULL
+#define FB_MAX_WIDTH (fb_max_width > fb_width ? fb_max_width : fb_width)
+#define FB_MAX_HEIGHT (fb_max_height > fb_height ? fb_max_height : fb_height)
 static char *fb_dump;
 module_param(fb_dump, charp, 0444);
 static int fb_dump_ms = 1000;
 module_param(fb_dump_ms, int, 0444);
 static u64_t fb_off;	/* the framebuffer's offset in the contiguous region (its Linux address: img.region.va + fb_off) */
-#define FB_SIZE (fb_width > 0 && fb_height > 0 ? (u64_t)fb_width * fb_height * 4 : 0)
-#define BOOT_EXTRA (((rd_size + 0x3fff) & ~0x3fffULL) + ((TC_SEG_SIZE + 0x3fff) & ~0x3fffULL) + ((FB_SIZE + 0x3fff) & ~0x3fffULL))
+#define FB_SIZE (fb_width > 0 && fb_height > 0 ? (u64_t)FB_MAX_WIDTH * FB_MAX_HEIGHT * 4 : 0)
+#define FB_ROOM (FB_SIZE ? FB_CTL_SIZE + ((FB_SIZE + 0x3fff) & ~0x3fffULL) : 0)
+#define BOOT_EXTRA (((rd_size + 0x3fff) & ~0x3fffULL) + ((TC_SEG_SIZE + 0x3fff) & ~0x3fffULL) + FB_ROOM)
 /* A root disk backed by a host file (an HFS+ image): XNU's memdev md0 in host mode (LINUX64_CALL_RAMDISK_SIZE, _RW). */
 static char *hostdisk;
 static int hostdisk_rw;
@@ -1517,17 +1540,27 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 		logkv("xnu: static trust cache bytes", tc_size);
 	}
 	if (FB_SIZE) {
-		unsigned int *px = (unsigned int *)(base_va + off_fb);
+		struct fb_ctl *ctl = (struct fb_ctl *)(base_va + off_fb);
+		unsigned int *px = (unsigned int *)(base_va + off_fb + FB_CTL_SIZE);
+		for (u64_t i = 0; i < FB_CTL_SIZE / 8; i++)
+			((u64_t *)ctl)[i] = 0;
 		for (u64_t i = 0; i < FB_SIZE / 4; i++)
 			px[i] = 0xff000000;	/* opaque black until the first frame */
-		ba->Video.v_baseAddr = phys + off_fb;
+		ctl->magic = FB_CTL_MAGIC;
+		ctl->max_width = (unsigned int)FB_MAX_WIDTH;
+		ctl->max_height = (unsigned int)FB_MAX_HEIGHT;
+		ctl->want_width = ctl->width = (unsigned int)fb_width;
+		ctl->want_height = ctl->height = (unsigned int)fb_height;
+		ctl->want_density = 1;
+		ba->Video.v_baseAddr = phys + off_fb + FB_CTL_SIZE;
+		fb_pa = phys + off_fb;
 		ba->Video.v_display = 0;	/* no boot console drawn into it (the console is the serial line) */
 		ba->Video.v_rowBytes = (u64_t)fb_width * 4;
 		ba->Video.v_width = (u64_t)fb_width;
 		ba->Video.v_height = (u64_t)fb_height;
 		ba->Video.v_depth = 32;
-		ba->topOfKernelData = phys + ((off_fb + FB_SIZE + 0x3fff) & ~0x3fffULL);
-		fb_off = off_fb;
+		ba->topOfKernelData = phys + off_fb + FB_ROOM;
+		fb_off = off_fb + FB_CTL_SIZE;
 		logkv("xnu: framebuffer bytes", FB_SIZE);
 	}
 	ba->deviceTreeP = base_va + off_dt;
@@ -1719,25 +1752,71 @@ static int monitor_fn(void *arg)
 	return 0;
 }
 
-/* The framebuffer to fb_dump every fb_dump_ms (a host thread: plain Linux context, XNU keeps running on its CPU).
- * Writes an 8-byte little-endian sequence counter at offset FB_SIZE (odd while writing, even when complete) so a
- * reader mapping the file can reject half-written frames without breaking tools that read only 0..FB_SIZE. */
+static int fb_mode_asked(unsigned int v[3])
+{
+	unsigned int n = 0, i;
+
+	v[0] = v[1] = 0;
+	v[2] = 1;
+	for (i = 0; i < sizeof(fb_mode) && fb_mode[i] && fb_mode[i] != '\n'; i++) {
+		if (fb_mode[i] == 'x' && n == 0 && v[0]) { n = 1; continue; }
+		if (fb_mode[i] == '@' && n == 1 && v[1]) { n = 2; v[2] = 0; continue; }
+		if (fb_mode[i] < '0' || fb_mode[i] > '9' || v[n] > 99999)
+			return 0;
+		v[n] = v[n] * 10 + (unsigned int)(fb_mode[i] - '0');
+	}
+	return n && v[0] >= 640 && v[1] >= 480 && v[0] <= (unsigned int)FB_MAX_WIDTH && v[1] <= (unsigned int)FB_MAX_HEIGHT &&
+	    (v[2] == 1 || v[2] == 2);
+}
+
+/* The framebuffer to fb_dump every fb_dump_ms (a host thread): the mode's rows at 0 and struct fb_tail at FB_SIZE, its
+ * counter odd while the rows are written. fb_mode is taken when read twice running: a write to it is not atomic. */
+struct fb_tail { u64_t seq; unsigned int width, height; };
 static void *fb_thread;
 static int fb_fn(void *arg)
 {
 	void *f = fki_file_open(fb_dump, 1, 0);
-	u64_t seq = 0;
+	volatile struct fb_ctl *ctl = (volatile struct fb_ctl *)((unsigned char *)img.region.va + fb_off - FB_CTL_SIZE);
+	struct fb_tail tail = { 0, 0, 0 };
+	unsigned int seen[3] = { 0, 0, 0 }, beat = ctl->present_beat, quiet_ms = 500;
 	(void)arg;
 	if (!f) { logs("xnu: cannot open fb_dump (create the file first)"); return 0; }
 	while (!fki_thread_should_stop()) {
+		unsigned int asked[3], width, height;
+
 		fki_msleep(fb_dump_ms);
-		seq++;
-		fki_file_pwrite(f, &seq, sizeof(seq), FB_SIZE);
+		if (!fb_mode_asked(asked))
+			asked[0] = 0;
+		if (asked[0] && asked[0] == seen[0] && asked[1] == seen[1] && asked[2] == seen[2] &&
+		    (ctl->want_width != asked[0] || ctl->want_height != asked[1] || ctl->want_density != asked[2])) {
+			ctl->want_width = asked[0];
+			ctl->want_height = asked[1];
+			ctl->want_density = asked[2];
+			logkv("xnu: display mode asked, width", asked[0]);
+			logkv("xnu: display mode asked, height", asked[1]);
+		}
+		seen[0] = asked[0]; seen[1] = asked[1]; seen[2] = asked[2];
+		if (ctl->present_beat != beat) {
+			beat = ctl->present_beat;
+			quiet_ms = 0;
+		} else if (quiet_ms < 500) {
+			quiet_ms += (unsigned int)fb_dump_ms;
+		}
+		if (quiet_ms < 500)
+			continue;
+		width = ctl->width;
+		height = ctl->height;
+		if (!width || !height || width > (unsigned int)FB_MAX_WIDTH || height > (unsigned int)FB_MAX_HEIGHT)
+			continue;	/* between two modes */
+		tail.seq++;
+		tail.width = width;
+		tail.height = height;
+		fki_file_pwrite(f, &tail, sizeof(tail), FB_SIZE);
 		__sync_synchronize();
-		fki_file_pwrite(f, (unsigned char *)img.region.va + fb_off, FB_SIZE, 0);
+		fki_file_pwrite(f, (unsigned char *)img.region.va + fb_off, (u64_t)width * height * 4, 0);
 		__sync_synchronize();
-		seq++;
-		fki_file_pwrite(f, &seq, sizeof(seq), FB_SIZE);
+		tail.seq++;
+		fki_file_pwrite(f, &tail, sizeof(tail), FB_SIZE);
 	}
 	fki_file_close(f);
 	return 0;

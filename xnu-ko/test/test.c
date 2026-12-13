@@ -97,7 +97,8 @@ static unsigned int host_kicked_mask;
 void fki_kick_cpu(int cpu) { if (cpu >= 0 && cpu < 32) host_kicked_mask |= 1u << cpu; }
 void fki_idle_until(fki_u64 deadline, fki_u64 max_ns, const volatile unsigned int *wake) {}
 void fki_yield(void) {}
-void fki_msleep(unsigned int ms) {}
+static unsigned int *host_beat;	/* a word a host program counts in while a helper sleeps */
+void fki_msleep(unsigned int ms) { if (host_beat) ++*host_beat; }
 void fki_icache_flush(unsigned long va, unsigned long size) {}
 int fki_fault_register(unsigned long lo, unsigned long hi, int (*h)(unsigned long, unsigned long, void *)) { return 0; }
 void fki_fault_unregister(void) {}
@@ -110,7 +111,8 @@ void fki_regs_set_reg(void *regs, unsigned int n, unsigned long v) {}
 /* no helper thread runs, no network or host calls in a test; the rest as fki_arm64.c answers for an EL0 host's calls */
 void *fki_thread_start(int (*fn)(void *), void *arg, int cpu, const char *name) { return &held; }	/* made, and never run */
 void fki_thread_stop(void *thread) {}
-int fki_thread_should_stop(void) { return 1; }
+static int host_turns;	/* the turns a helper's loop makes when a case runs it itself */
+int fki_thread_should_stop(void) { return host_turns-- <= 0; }
 int fki_fatal_signal_pending(void) { return 0; }
 void fki_thread_wait(const volatile unsigned long *flag) {}
 void fki_thread_wake(void *thread) {}
@@ -131,7 +133,13 @@ long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 of
 	return (long)len;
 }
 long fki_file_sync(void *file) { host_syncs++; return host_sync; }
-long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off) { return -9; }
+static unsigned char *host_out; static unsigned long host_out_len;	/* what was written to a host file, when a case keeps it */
+long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off)
+{
+	if (!host_out || off > host_out_len || len > host_out_len - off) return -9;
+	memcpy(host_out + off, buf, len);
+	return (long)len;
+}
 void fki_file_close(void *file) {}
 long fki_net_send(const void *frame, unsigned long len) { return -19; }
 long fki_net_recv(void *buf, unsigned long len) { return 0; }
@@ -385,6 +393,7 @@ static struct {
 	int cpus; unsigned long ecpus;
 	const char *model, *soc, *gpu, *root_uuid, *boot_uuid, *preboot_uuid, *args;
 	int fb_w, fb_h, vm16k, md0;	/* md0: the root is a RAM disk or a host disk (rd=md0) */
+	int fb_max_w, fb_max_h;		/* the largest mode there is room for, when larger than fb_w x fb_h */
 	const char *serial, *dram_type, *dram_vendor, *disk_medium;
 	unsigned long ecid;
 } want = { 1, 0, "VirtualMac2,1", "Apple Virtual", 0, 0, 0, 0, 0, 1280, 800, 1, 0 };
@@ -670,16 +679,24 @@ static int boot_data(uint64_t image_end)
 	fb = xr_ba64(ba, XR_BA_V_BASEADDR);
 	c = n ? xr_lookup(n, "gpu") : 0;
 	if (want.fb_w > 0 && want.fb_h > 0) {
-		const uint64_t bytes = (uint64_t)want.fb_w * want.fb_h * 4;
+		const uint32_t max_w = want.fb_max_w > want.fb_w ? want.fb_max_w : want.fb_w, max_h = want.fb_max_h > want.fb_h ? want.fb_max_h : want.fb_h;
+		const uint64_t bytes = (uint64_t)max_w * max_h * 4, ctl_bytes = 0x40000;
 
 		CK(xr_ba64(ba, XR_BA_V_WIDTH) == (uint64_t)want.fb_w && xr_ba64(ba, XR_BA_V_HEIGHT) == (uint64_t)want.fb_h &&
 		    xr_ba64(ba, XR_BA_V_ROWBYTES) == (uint64_t)want.fb_w * 4 && xr_ba64(ba, XR_BA_V_DEPTH) == 32 && !xr_ba64(ba, XR_BA_V_DISPLAY),
 		    "Video is %llu x %llu, %llu bytes a row, depth %#llx, display %llu: not %d x %d at 32 bits", X(xr_ba64(ba, XR_BA_V_WIDTH)),
 		    X(xr_ba64(ba, XR_BA_V_HEIGHT)), X(xr_ba64(ba, XR_BA_V_ROWBYTES)), X(xr_ba64(ba, XR_BA_V_DEPTH)), X(xr_ba64(ba, XR_BA_V_DISPLAY)),
 		    want.fb_w, want.fb_h);
-		if (place("the framebuffer", fb, bytes, lo, top)) {
+		if (fb > ctl_bytes && place("the display's control words and framebuffer", fb - ctl_bytes, ctl_bytes + bytes, lo, top)) {
 			const unsigned char *px = virt + (fb - phys);
+			const uint32_t *ctl = (const uint32_t *)(px - ctl_bytes), is[8] = { 0x4d424658, max_w, max_h, want.fb_w, want.fb_h, 1, want.fb_w, want.fb_h };
 			uint64_t k;
+
+			CK(!memcmp(ctl, is, sizeof(is)), "the control words are %#x, %u x %u at most, %u x %u @%u asked, %u x %u: not \"XFBM\", %u x %u, %d x %d @1 twice",
+			    ctl[0], ctl[1], ctl[2], ctl[3], ctl[4], ctl[5], ctl[6], ctl[7], max_w, max_h, want.fb_w, want.fb_h);
+			for (k = 8; k < ctl_bytes / 4 && !ctl[k]; k++) ;
+			CK(k == ctl_bytes / 4, "the control words are not 0 after the mode, at word %llu", X(k));
+			CK(fb_pa == fb - ctl_bytes, "fb_pa is %#lx, not the control words' address %#llx", fb_pa, X(fb - ctl_bytes));
 
 			CK(!(fb & 0xfff), "the framebuffer's address %#llx is not on a page", X(fb));
 			for (k = 0; k < bytes && px[k] == ((k & 3) == 3 ? 0xff : 0); k++) ;
@@ -1272,6 +1289,57 @@ static int c_abi(void)
 static int c_fb_none(void) { small(); fb_height = want.fb_h = 0; return insmod(0, handed); }
 static int c_fb_odd(void) { small(); fb_width = want.fb_w = 1366; fb_height = want.fb_h = 767; return insmod(0, handed); }
 static int c_fb_neg(void) { small(); fb_width = want.fb_w = -1280; return insmod(0, handed); }
+static int c_fb_room(void)
+{
+	small(); fb_width = want.fb_w = 640; fb_height = want.fb_h = 480; fb_max_width = want.fb_max_w = 800; fb_max_height = want.fb_max_h = 600;
+	return insmod(0, handed);
+}
+static int c_fb_room_less(void) { small(); fb_max_width = 640; fb_max_height = 480; return insmod(0, handed); }
+
+/* the fb_dump thread's turns, run here: fb_mode to the control words, the mode's rows and their tail to the file */
+static int asks(const char *mode, unsigned w, unsigned h, unsigned density)
+{
+	const uint32_t *ctl = (const uint32_t *)((const char *)img.region.va + fb_off - 0x40000);
+
+	snprintf(fb_mode, sizeof(fb_mode), "%s", mode);
+	host_turns = 2; fb_fn(0);
+	if (ctl[3] == w && ctl[4] == h && ctl[5] == density) return 0;
+	printf("test: after fb_mode \"%s\" the mode asked for is %u x %u @%u, not %u x %u @%u\n", mode, ctl[3], ctl[4], ctl[5], w, h, density);
+	return 1;
+}
+static int dumped(void)
+{
+	enum { ROOM = 800 * 600 * 4 };
+	uint32_t *ctl = (uint32_t *)((char *)img.region.va + fb_off - 0x40000), *px = (uint32_t *)((char *)img.region.va + fb_off);
+	struct { uint64_t seq; uint32_t w, h; } tail;
+	int bad = handed();
+
+	host_out_len = ROOM + 16; host_out = calloc(1, host_out_len);
+	for (unsigned k = 0; k < ROOM / 4; k++) px[k] = k * 2654435761u;
+	host_turns = 1; fb_fn(0);
+	memcpy(&tail, host_out + ROOM, 16);
+	CK(tail.seq == 2 && tail.w == 640 && tail.h == 480 && !memcmp(host_out, px, 640 * 480 * 4) && !host_out[640 * 480 * 4],
+	    "the dump's tail is %llu, %u x %u, or its rows are not the 640 x 480 mode's alone", X(tail.seq), tail.w, tail.h);
+	bad |= asks("800x600@2\n", 800, 600, 2) | asks("800x601", 800, 600, 2) | asks("639x480", 800, 600, 2) | asks("800x600@3", 800, 600, 2) |
+	    asks("800", 800, 600, 2) | asks("x600", 800, 600, 2) | asks("", 800, 600, 2) | asks("640x480", 640, 480, 1);
+	memset(host_out + ROOM, 0, 16);
+	ctl[6] = 0; host_turns = 1; fb_fn(0);	/* XnuDisplay between two modes */
+	ctl[6] = 800; ctl[7] = 600; host_beat = &ctl[8]; host_turns = 2; fb_fn(0); host_beat = 0;	/* a host program shows the frames */
+	memcpy(&tail, host_out + ROOM, 16);
+	CK(!tail.seq, "the dump was written between two modes or while a host program shows the frames");
+	host_turns = 3; fb_fn(0);
+	memcpy(&tail, host_out + ROOM, 16);
+	CK(tail.seq == 6 && tail.w == 800 && tail.h == 600 && !memcmp(host_out, px, ROOM), "the dump's tail is %llu, %u x %u, or its rows are not the 800 x 600 mode's",
+	    X(tail.seq), tail.w, tail.h);
+	free(host_out); host_out = 0;
+	return bad;
+}
+static int c_fb_dump(void)
+{
+	small(); fb_width = want.fb_w = 640; fb_height = want.fb_h = 480; fb_max_width = want.fb_max_w = 800; fb_max_height = want.fb_max_h = 600;
+	fb_dump = "dump"; host_files = 1;
+	return insmod(0, dumped);
+}
 static int c_vm4k(void) { small(); vm16k = want.vm16k = 0; return insmod(0, handed); }
 static int c_hz(void) { small(); host_hz = 1000000000; return insmod(0, handed); }	/* Armv8.6's 1 GHz counter */
 static int c_args(void)
@@ -1351,7 +1419,8 @@ static int c_ram_56g_less(void)	/* 1 MB below it: over it with the image and the
  * Mode 3's boot data: build_boot as run_m2b and run_m2b_el0 call it, for an image at its link address in a window that
  * starts on the 2 MiB boundary below it, on memory with a physical address of its own. (Not through xnu_init: the window
  * is at the kernel's own addresses.) The memory behind it is what mode 3 asks the host for without ram_mb: the image, the
- * boot data's room and what the RAM disk, the trust cache and the framebuffer take, each in whole 16 KB pages.
+ * boot data's room and what the RAM disk, the trust cache, the display's control words and the framebuffer take, each in
+ * whole 16 KB pages.
  */
 static unsigned long pages16k(unsigned long n) { return (n + 0x3fff) & ~0x3fffUL; }
 static int c_mode3_data(void)
@@ -1362,7 +1431,7 @@ static int c_mode3_data(void)
 
 	blobs(3 * 4096, 777); cpus = want.cpus = 2;
 	rd_data = firmware[1].data; rd_size = firmware[1].size; tc_data = firmware[2].data; tc_size = firmware[2].size;	/* as xnu_init reads them */
-	head = image_off + image_size + 0x60000 + pages16k(rd_size) + pages16k(tc_size + 8) + pages16k(1280 * 800 * 4);
+	head = image_off + image_size + 0x60000 + pages16k(rd_size) + pages16k(tc_size + 8) + 0x40000 + pages16k(1280 * 800 * 4);
 	region.va = calloc(1, head); region.size = head + (2048UL << 20);
 	ba = build_boot(region.va, 0x8c0000000ULL, region.size, image_off, image_size);
 	entered.arg = (unsigned long)ba;
@@ -1643,6 +1712,9 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "fb_height=0: no framebuffer, no Video, no /arm-io/gpu", c_fb_none },
 	{ "fb_width=-1280: none either", c_fb_neg },
 	{ "a 1366 x 767 framebuffer", c_fb_odd },
+	{ "fb_max_width, fb_max_height: room for an 800 x 600 mode behind a 640 x 480 display", c_fb_room },
+	{ "a largest mode smaller than the display's: the display's", c_fb_room_less },
+	{ "fb_dump: the mode's rows and tail, fb_mode asked of XnuDisplay, nothing written while a host program shows the frames", c_fb_dump },
 	{ "vm16k=0: 4 KB VM pages on the command line", c_vm4k },
 	{ "a 1 GHz counter: timebase-frequency, and the 24 MHz timebase asked of XNU", c_hz },
 	{ "bootargs end the command line, and theirs replace the built-in debug= and serial=", c_args },
