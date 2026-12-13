@@ -61,7 +61,9 @@ static constexpr size_t kSwapInfoTime = 264;       // the swap info's time (noti
 // IOMobileFramebuffer (instance 144): set before power management in AppleParavirtDisplay's start_hardware block (0x...d8e90)
 static constexpr size_t kHardwareStarted = 140;
 // IOMFBSwapIORequest
-static constexpr size_t kSwapLayers = 984;         // bit 0: main surface, bit 1: cursor surface (program_hardware_gated 0x...db858)
+static constexpr size_t kSwapLayers = 984;         // bit i: layer i changes, to no surface: off (program_hardware_gated 0x...db858)
+static constexpr size_t kSwapSourceRects = 16;     // layer i's {x, y, width, height} in its surface at + 16 * i, 24.8 fixed point
+static constexpr size_t kSwapTargetRects = 80;     // and on the display
 static constexpr size_t kSwapDropReasons = 1004;    // programmed when nothing but bit 3 is set, else dropped (swap_begin_gated 0x...dbac0)
 static constexpr size_t kSwapInfoA = 912;         // swap info words 3 and 4 (notify_swap_done_gated 0x...d93f4)
 static constexpr size_t kSwapInfoB = 976;
@@ -231,7 +233,22 @@ private:
     uint32_t fCursorCropX, fCursorCropY;
     bool fCursorVisible;
     uint64_t fCursorUpdates, fCursorMoves;
-    void copySurface(IOSurface *, bool refresh = false);
+    // A video on layer 2 that the desktop's surface is transparent over: WindowServer leaves a protected one to the display.
+    struct Underlay {
+        IOSurface *surface;             // retained
+        int32_t source[4], target[4];   // x, y, width, height in the surface and on the display
+    };
+    struct UnderlayView;
+    Underlay fUnderlay, fCopyUnderlay;
+    uint32_t *fUnderlayRow;             // one row of the video as BGRA, then its luma and its chroma
+    uint32_t *fUnderlayScaled;          // and at the width it has on the display
+    uint64_t fUnderlayRowWidth;
+    int32_t fLuma[256], fCrRed[256], fCbGreen[256], fCrGreen[256], fCbBlue[256];   // times 256
+    uint32_t fUnderlayMatrix, fUnderlayRefused;
+    uint32_t fUnderlayBeat, fUnderlayHeld;   // the host's frame count at the last composite, and the wait for its next
+    bool viewUnderlay(const Underlay &, UnderlayView &, uint64_t width, uint64_t height);
+    void underlayRow(UnderlayView &, uint32_t *line, int64_t y);
+    void copySurface(IOSurface *, bool refresh = false, const Underlay *under = nullptr);
     bool scanOut(IOSurface *);
     struct ScanoutResource;
     ScanoutResource *scanoutResource(IOSurface *, uint32_t format);
@@ -504,12 +521,21 @@ void XnuDisplay::stop(IOService *provider)
         IOFree(fRow, fRowBytes);
     if (fLine)
         IOFree(fLine, fMaxWidth * 4ULL);
+    if (fUnderlayRow)
+        IOFree(fUnderlayRow, fUnderlayRowWidth * 8);
+    if (fUnderlayScaled)
+        IOFree(fUnderlayScaled, fMaxWidth * 4ULL);
+    fUnderlayScaled = nullptr;
     fHalfToByte = nullptr;
     fRow = nullptr;
     fLine = nullptr;
+    fUnderlayRow = nullptr;
     if (fShown)
         reinterpret_cast<OSObject *>(fShown)->release();
     fShown = nullptr;
+    if (fUnderlay.surface)
+        reinterpret_cast<OSObject *>(fUnderlay.surface)->release();
+    fUnderlay = {};
     if (fCursorResource) {
         DroidVMVirtioGpu::cursor(0, 0, 0, 0, 0, true);
         DroidVMVirtioGpu::unref(fCursorResource);
@@ -605,6 +631,7 @@ void XnuDisplay::pollMode()
 // 8-bit BGRA, 16-bit half-float RGBA, and 'b3a8': two planes, 10-bit extended-range BGR in 32 bits and 8-bit alpha (QuartzCore's
 // four_cc_to_mtl_format: Metal's format 550), what WindowServer draws with a deep framebuffer (CADeviceUseCIF10).
 static constexpr uint32_t kFormatBGRA = 'BGRA', kFormatRGhA = 'RGhA', kFormatB3A8 = 'b3a8', kFormatLosslessBGRA = '&BGA';
+static constexpr uint32_t kFormat420v = '420v';   // 8-bit Y, then CbCr at half size, video range
 
 // A host program shows the frames while its count of them moves.
 void XnuDisplay::pollPresenter()
@@ -1052,6 +1079,20 @@ void XnuDisplay::program_hardware_gated()
     uint8_t layers = at<uint8_t>(swap, kSwapLayers);
     if (layers & 2)
         updateCursor(at<IOSurface *>(swap, kSwapMainSurface + 8), at<int32_t>(swap, 97), at<int32_t>(swap, 101));
+    if (layers & 4) {
+        IOSurface *video = at<IOSurface *>(swap, kSwapMainSurface + 16);
+        if (video && ioSurfacePixelFormat(video) != kFormat420v)
+            video = nullptr;
+        if (video)
+            reinterpret_cast<OSObject *>(video)->retain();
+        if (fUnderlay.surface)
+            reinterpret_cast<OSObject *>(fUnderlay.surface)->release();
+        fUnderlay.surface = video;
+        for (unsigned i = 0; i < 4; i++) {
+            fUnderlay.source[i] = at<int32_t>(swap, kSwapSourceRects + 32 + 4 * i) >> 8;
+            fUnderlay.target[i] = at<int32_t>(swap, kSwapTargetRects + 32 + 4 * i) >> 8;
+        }
+    }
     IOSurface *surface = nullptr;
     uint64_t area = 0, shape = layers;
     for (unsigned layer = 0; layer < kSwapLayerCount; layer++) {
@@ -1060,7 +1101,7 @@ void XnuDisplay::program_hardware_gated()
             continue;
         uint64_t width = ioSurfaceWidth(candidate), height = ioSurfaceHeight(candidate);
         shape = shape * 31 + width * 65537 + height;
-        if (width * height > area) {
+        if (width * height > area && ioSurfacePixelFormat(candidate) != kFormat420v) {
             area = width * height;
             surface = candidate;
         }
@@ -1131,6 +1172,10 @@ void XnuDisplay::requestCopy(IOSurface *surface, bool refresh, uint64_t work)
         reinterpret_cast<OSObject *>(surface)->release();
         return;
     }
+    IOSurface *skippedUnder = fCopyUnderlay.surface;
+    fCopyUnderlay = fUnderlay;
+    if (fUnderlay.surface)
+        reinterpret_cast<OSObject *>(fUnderlay.surface)->retain();
     fCopyNext = surface;
     fCopyRefresh = refresh;
     fCopyWork = work;
@@ -1142,6 +1187,8 @@ void XnuDisplay::requestCopy(IOSurface *surface, bool refresh, uint64_t work)
         fCopiesSkipped++;
         reinterpret_cast<OSObject *>(skipped)->release();
     }
+    if (skippedUnder)
+        reinterpret_cast<OSObject *>(skippedUnder)->release();
 }
 
 void XnuDisplay::copyThreadMain(void *owner, wait_result_t)
@@ -1159,9 +1206,22 @@ void XnuDisplay::copyLoop()
             IOLockSleep(fCopyLock, &fCopyNext, THREAD_UNINT);
             continue;
         }
+        // WindowServer swaps several times for a frame the host shows once: composite the newest swap, once a frame of the host
+        if (fCopyUnderlay.surface && fPresenter && fControl && fControl->presentBeat == fUnderlayBeat && fUnderlayHeld < 50) {
+            fUnderlayHeld++;
+            AbsoluteTime deadline;
+            clock_interval_to_deadline(1, kMillisecondScale, &deadline);
+            IOLockSleepDeadline(fCopyLock, &fUnderlayBeat, deadline, THREAD_UNINT);
+            continue;
+        }
+        fUnderlayHeld = 0;
+        if (fControl)
+            fUnderlayBeat = fControl->presentBeat;
         bool refresh = fCopyRefresh;
         const uint64_t work = fCopyWork;
+        const Underlay under = fCopyUnderlay;
         fCopyNext = nullptr;
+        fCopyUnderlay = {};
         fCopying = true;
         uint64_t waited = 0;
         absolutetime_to_nanoseconds(mach_absolute_time() - fCopyRequestTime, &waited);
@@ -1183,12 +1243,15 @@ void XnuDisplay::copyLoop()
             if (!drawn)
                 fGpuLate++;
         }
-        if ((refresh ? !framePending(surface) : awaitFrame(surface)) && !scanOut(surface) && !(fPresenter && publish(surface))) {
+        if ((refresh ? !framePending(surface) : awaitFrame(surface)) &&
+            (under.surface || (!scanOut(surface) && !(fPresenter && publish(surface))))) {
             publishScanout(true);
-            copySurface(surface, refresh);
+            copySurface(surface, refresh, under.surface ? &under : nullptr);
             publishScanout(false);
         }
         reinterpret_cast<OSObject *>(surface)->release();
+        if (under.surface)
+            reinterpret_cast<OSObject *>(under.surface)->release();
         IOLockLock(fCopyLock);
         fCopying = false;
         if (fControl && !(fCopyNext && !fCopyRefresh))
@@ -1284,11 +1347,14 @@ void XnuDisplay::stopCopies()
     IOLockWakeup(fCopyLock, &fCopyNext, true);
     while (!fCopyThreadDone)
         IOLockSleep(fCopyLock, &fCopyThreadDone, THREAD_UNINT);
-    IOSurface *left = fCopyNext;
+    IOSurface *left = fCopyNext, *leftUnder = fCopyUnderlay.surface;
     fCopyNext = nullptr;
+    fCopyUnderlay = {};
     IOLockUnlock(fCopyLock);
     if (left)
         reinterpret_cast<OSObject *>(left)->release();
+    if (leftUnder)
+        reinterpret_cast<OSObject *>(leftUnder)->release();
     IOLockFree(fCopyLock);
     fCopyLock = nullptr;
 }
@@ -1433,7 +1499,160 @@ bool XnuDisplay::scanOut(IOSurface *surface)
     return true;
 }
 
-void XnuDisplay::copySurface(IOSurface *surface, bool refresh)
+struct XnuDisplay::UnderlayView {
+    const uint8_t *luma, *chroma;
+    uint64_t lumaRow, chromaRow;
+    int64_t left, right, top, bottom;     // on the display, within the copy
+    int64_t sourceX, sourceY, targetX, targetY, stepX, stepY;   // steps in 16.16
+    int64_t width;
+    int64_t row;                          // the video's row in fUnderlayRow
+    const uint32_t *scaled;               // that row's pixels for left..right
+};
+
+// False: the video is not shown, and the log says why once.
+bool XnuDisplay::viewUnderlay(const Underlay &under, UnderlayView &view, uint64_t copyWidth, uint64_t copyHeight)
+{
+    IOSurface *surface = under.surface;
+    IOMemoryDescriptor *memory = ioSurfaceMemory(surface);
+    const int64_t width = static_cast<int64_t>(ioSurfaceWidth(surface)), height = static_cast<int64_t>(ioSurfaceHeight(surface));
+    const int32_t *source = under.source, *target = under.target;
+    uint32_t refused = 0;
+    uint64_t lumaOffset = 0, chromaOffset = 0;
+    if (!memory || ioSurfacePlaneCount(surface) != 2 || ioSurfacePlaneBytesPerElement(surface, 0) != 1 ||
+        ioSurfacePlaneBytesPerElement(surface, 1) != 2) {
+        refused = 1;
+    } else {
+        view.lumaRow = ioSurfacePlaneBytesPerRow(surface, 0);
+        view.chromaRow = ioSurfacePlaneBytesPerRow(surface, 1);
+        lumaOffset = ioSurfacePlaneOffset(surface, 0);
+        chromaOffset = ioSurfacePlaneOffset(surface, 1);
+        const uint64_t length = memory->getLength();
+        if (width <= 0 || height <= 0 || view.lumaRow < static_cast<uint64_t>(width) || view.chromaRow < static_cast<uint64_t>(width + 1) / 2 * 2 ||
+            lumaOffset + view.lumaRow * height > length || chromaOffset + view.chromaRow * ((height + 1) / 2) > length)
+            refused = 2;
+        else if (source[0] < 0 || source[1] < 0 || source[2] <= 0 || source[3] <= 0 || source[0] + source[2] > width ||
+                 source[1] + source[3] > height || target[2] <= 0 || target[3] <= 0)
+            refused = 3;
+    }
+    if (!refused && fUnderlayRowWidth < static_cast<uint64_t>(width)) {
+        if (fUnderlayRow)
+            IOFree(fUnderlayRow, fUnderlayRowWidth * 8);
+        fUnderlayRow = static_cast<uint32_t *>(IOMalloc(width * 8ULL));
+        fUnderlayRowWidth = fUnderlayRow ? width : 0;
+        if (!fUnderlayRow)
+            refused = 4;
+    }
+    if (!refused && !fUnderlayScaled && !(fUnderlayScaled = static_cast<uint32_t *>(IOMalloc(fMaxWidth * 4ULL))))
+        refused = 4;
+    const uint8_t *bytes = refused ? nullptr : surfaceBytes(surface, memory);
+    if (!refused && !bytes)
+        refused = 5;
+    if (refused != fUnderlayRefused) {
+        fUnderlayRefused = refused;
+        if (refused)
+            IOLog("XnuDisplay: video layer not shown (%u): %lldx%lld, %d,%d %dx%d to %d,%d %dx%d\n", refused, width, height, source[0],
+                  source[1], source[2], source[3], target[0], target[1], target[2], target[3]);
+    }
+    if (refused)
+        return false;
+    // BT.709 unless the surface says BT.601; both in video range
+    uint32_t unused = 0, matrix = 709;
+    OSObject *value = ioSurfaceCopyValue(surface, "IOSurfaceYCbCrMatrix", &unused);
+    OSString *name = OSDynamicCast(OSString, value);
+    if (name && name->isEqualTo("ITU_R_601_4"))
+        matrix = 601;
+    OSSafeReleaseNULL(value);
+    if (matrix != fUnderlayMatrix) {
+        fUnderlayMatrix = matrix;
+        const int32_t crRed = matrix == 601 ? 409 : 459, cbGreen = matrix == 601 ? -100 : -55, crGreen = matrix == 601 ? -208 : -136,
+                      cbBlue = matrix == 601 ? 516 : 541;
+        for (int32_t i = 0; i < 256; i++) {
+            fLuma[i] = 298 * (i - 16) + 128;
+            fCrRed[i] = crRed * (i - 128);
+            fCbGreen[i] = cbGreen * (i - 128);
+            fCrGreen[i] = crGreen * (i - 128);
+            fCbBlue[i] = cbBlue * (i - 128);
+        }
+    }
+    view.luma = bytes + lumaOffset;
+    view.chroma = bytes + chromaOffset;
+    view.sourceX = source[0];
+    view.sourceY = source[1];
+    view.targetX = target[0];
+    view.targetY = target[1];
+    view.stepX = (static_cast<int64_t>(source[2]) << 16) / target[2];
+    view.stepY = (static_cast<int64_t>(source[3]) << 16) / target[3];
+    view.left = target[0] < 0 ? 0 : target[0];
+    view.top = target[1] < 0 ? 0 : target[1];
+    view.right = target[0] + target[2] < static_cast<int64_t>(copyWidth) ? target[0] + target[2] : static_cast<int64_t>(copyWidth);
+    view.bottom = target[1] + target[3] < static_cast<int64_t>(copyHeight) ? target[1] + target[3] : static_cast<int64_t>(copyHeight);
+    view.width = width;
+    view.row = -1;
+    return view.left < view.right && view.top < view.bottom;
+}
+
+static inline uint32_t byteOf(int32_t value)
+{
+    return value < 0 ? 0 : value > 255 ? 255 : static_cast<uint32_t>(value);
+}
+
+// A row of the display: the video where the desktop's pixels (premultiplied) let it through.
+void XnuDisplay::underlayRow(UnderlayView &view, uint32_t *line, int64_t y)
+{
+    const int64_t row = view.sourceY + ((y - view.targetY) * view.stepY >> 16), count = view.right - view.left;
+    if (row != view.row) {   // the rows of the display a row of the video scales to share its conversion
+        int64_t position = (view.left - view.targetX) * view.stepX;
+        const int64_t first = view.sourceX + (position >> 16);
+        const int64_t last = view.sourceX + ((view.right - 1 - view.targetX) * view.stepX >> 16);
+        // read at once, as the desktop's rows are
+        uint8_t *luma = reinterpret_cast<uint8_t *>(fUnderlayRow + fUnderlayRowWidth), *chroma = luma + fUnderlayRowWidth * 2;
+        memcpy(luma + first, view.luma + row * view.lumaRow + first, last - first + 1);
+        memcpy(chroma + (first & ~1LL), view.chroma + (row / 2) * view.chromaRow + (first & ~1LL), (last | 1) - (first & ~1LL) + 1);
+        for (int64_t x = first & ~1LL; x <= last; x += 2) {   // two pixels share their chroma
+            const uint8_t cb = chroma[x], cr = chroma[x + 1];
+            const int32_t red = fCrRed[cr], green = fCbGreen[cb] + fCrGreen[cr], blue = fCbBlue[cb];
+            int32_t l = fLuma[luma[x]];
+            fUnderlayRow[x] = 0xff000000u | byteOf((l + red) >> 8) << 16 | byteOf((l + green) >> 8) << 8 | byteOf((l + blue) >> 8);
+            if (x + 1 < view.width) {
+                l = fLuma[luma[x + 1]];
+                fUnderlayRow[x + 1] = 0xff000000u | byteOf((l + red) >> 8) << 16 | byteOf((l + green) >> 8) << 8 | byteOf((l + blue) >> 8);
+            }
+        }
+        if (view.stepX == 1 << 16) {
+            view.scaled = fUnderlayRow + first;
+        } else {
+            for (int64_t i = 0; i < count; i++, position += view.stepX)
+                fUnderlayScaled[i] = fUnderlayRow[view.sourceX + (position >> 16)];
+            view.scaled = fUnderlayScaled;
+        }
+        view.row = row;
+    }
+    uint32_t *over = line + view.left;
+    const uint32_t *video = view.scaled;
+    const uint64_t alphas = 0xff000000ff000000ULL;
+    uint64_t pair;
+    for (int64_t i = 0; i < count;) {
+        const int64_t clear = i;   // a run of transparent pixels is the video's
+        for (; i + 2 <= count && (memcpy(&pair, over + i, 8), !(pair & alphas)); i += 2) {}
+        for (; i < count && !(over[i] >> 24); i++) {}
+        memcpy(over + clear, video + clear, (i - clear) * 4);
+        for (; i < count; i++) {
+            if (i + 2 <= count && (memcpy(&pair, over + i, 8), (pair & alphas) == alphas)) {
+                i++;
+                continue;
+            }
+            const uint32_t alpha = over[i] >> 24;
+            if (!alpha)
+                break;
+            if (alpha == 255)
+                continue;
+            const uint32_t keep = 256 - alpha, under = video[i];
+            over[i] = 0xff000000u | ((over[i] & 0xffffff) + (((under & 0xff00ff) * keep >> 8 & 0xff00ff) | ((under & 0x00ff00) * keep >> 8 & 0x00ff00)));
+        }
+    }
+}
+
+void XnuDisplay::copySurface(IOSurface *surface, bool refresh, const Underlay *under)
 {
     uint64_t width = ioSurfaceWidth(surface), height = ioSurfaceHeight(surface), rowBytes = ioSurfaceBytesPerRow(surface);
     uint64_t base = ioSurfaceBaseOffset(surface);
@@ -1503,6 +1722,9 @@ void XnuDisplay::copySurface(IOSurface *surface, bool refresh)
     lap(fPrepareNs);
     if (!bytes)
         return;
+    UnderlayView view;
+    if (under && (format != kFormatBGRA || !viewUnderlay(*under, view, copyWidth, copyHeight)))
+        under = nullptr;
     uint64_t lit = 0, raw = 0, center = 0;
     bool sample = !refresh;   // bring-up: the first frames and every 50th are logged, the last one goes into the periodic report
     for (uint64_t y = 0; y < copyHeight; y++) {
@@ -1511,6 +1733,10 @@ void XnuDisplay::copySurface(IOSurface *surface, bool refresh)
         if (format == kFormatBGRA) {
             memcpy(fLine, source, copyWidth * 4);
             lap(fReadNs);
+            if (under && static_cast<int64_t>(y) >= view.top && static_cast<int64_t>(y) < view.bottom) {
+                underlayRow(view, fLine, static_cast<int64_t>(y));
+                lap(fConvertNs);
+            }
             memcpy(line, fLine, copyWidth * 4);
             lap(fWriteNs);
             continue;

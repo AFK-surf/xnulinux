@@ -3010,7 +3010,7 @@ static id xcmDev_newTexture(id self, SEL, MTLTextureDescriptor *desc) {
 }
 // The buffer over a surface's pages, kept for a second after its last use: a window server makes a texture of the same
 // surface again and again, and each import is a round trip to the host.
-struct XcmSurfaceBacking { XcmBuffer *buffer; IOSurfaceRef surface; uint8_t *root; size_t size; uint64_t used; };
+struct XcmSurfaceBacking { XcmBuffer *buffer; IOSurfaceRef surface; uint8_t *root; size_t size; uint64_t used; bool mapped; uint64_t offset; };
 static const uint64_t kSurfaceBackingKeepNs = 1000000000ull;
 static std::mutex gSurfaceBackingLock;
 static std::unordered_map<uint32_t, XcmSurfaceBacking> gSurfaceBackings;
@@ -3032,22 +3032,72 @@ static void xcmSweepSurfaceBackings() {
     for (auto &g : gone) CFRelease(g.surface);
 }
 
-// nil where the device does not import the pages
-static XcmBuffer *xcmSurfaceBacking(id self, IOSurfaceRef surface, uint8_t *root, size_t size) {
+static io_connect_t xcmBridgeConnection() {
+    static io_connect_t conn;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        io_service_t sv = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("XnuCpuMetalAccelerator"));
+        kern_return_t kr = sv ? IOServiceOpen(sv, mach_task_self(), 0x584e4452 /* 'XNDR' */, &conn) : KERN_FAILURE;
+        if (sv) IOObjectRelease(sv);
+        if (kr != KERN_SUCCESS) os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: the bridge's user client did not open (%#x)", kr);
+    });
+    return conn;
+}
+
+static void xcmSurfacePagesUnmap(void *ptr, uint64_t, void *) {
+    uint64_t address = (uint64_t)ptr;
+    IOConnectCallScalarMethod(xcmBridgeConnection(), 6, &address, 1, nullptr, nullptr);
+}
+
+// nil where the device does not import the pages. No root: IOSurface gives the process no address for the surface (a
+// protected one), the kernel maps its pages (kexts/XnuDrm) and *offset is where its first plane starts in them.
+static XcmBuffer *xcmSurfaceBacking(id self, IOSurfaceRef surface, uint8_t *root, size_t size, uint64_t *offset) {
     std::lock_guard<std::mutex> lk(gSurfaceBackingLock);
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    bool mapped = !root;
     auto it = gSurfaceBackings.find(IOSurfaceGetID(surface));
     if (it != gSurfaceBackings.end()) {
-        if (it->second.root == root && it->second.size == size) { it->second.used = now; return it->second.buffer; }
+        if (it->second.size == size && (mapped ? it->second.mapped : it->second.root == root)) {
+            it->second.used = now;
+            if (mapped) *offset = it->second.offset;
+            return it->second.buffer;
+        }
         CFRelease(it->second.surface);
         gSurfaceBackings.erase(it);
     }
-    Xm2vBuffer *bh = xm2v_buffer_new_no_copy(gXm2vDevice, root, size, MTLResourceStorageModeShared);
-    if (!bh) return nil;
-    if (!xm2v_buffer_imported(bh)) { xm2v_buffer_release(bh); return nil; }
+    if (mapped) {
+        uint64_t sid = IOSurfaceGetID(surface), pages[3] = {};
+        uint32_t count = 3;
+        kern_return_t kr = IOConnectCallScalarMethod(xcmBridgeConnection(), 5, &sid, 1, pages, &count);
+        if (kr != KERN_SUCCESS) {
+            os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: surface %u has no address and the kernel did not map it (%#x)", (unsigned)sid, kr);
+            return nil;
+        }
+        root = (uint8_t *)pages[0];
+        *offset = pages[2];
+        if (pages[1] < size) {
+            os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: surface %u maps %llu bytes of %zu", (unsigned)sid, pages[1], size);
+            xcmSurfacePagesUnmap(root, 0, nullptr);
+            return nil;
+        }
+    }
+    Xm2vBuffer *bh = xm2v_buffer_new_no_copy_dealloc(gXm2vDevice, root, size, MTLResourceStorageModeShared,
+                                                     mapped ? xcmSurfacePagesUnmap : nullptr, nullptr);
+    if (!bh) {
+        if (mapped) {
+            os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: no buffer over the mapped pages of surface %u: %{public}s", IOSurfaceGetID(surface), xm2v_last_error() ?: "?");
+            xcmSurfacePagesUnmap(root, 0, nullptr);   // a refused buffer runs no deallocator
+        }
+        return nil;
+    }
+    if (!xm2v_buffer_imported(bh)) {
+        if (mapped) os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: the device does not use the mapped pages of surface %u", IOSurfaceGetID(surface));
+        xm2v_buffer_release(bh);
+        return nil;
+    }
     XcmBuffer *buffer = [[XcmBuffer alloc] initWithHandle:bh device:self options:MTLResourceStorageModeShared];
     CFRetain(surface);
-    gSurfaceBackings[IOSurfaceGetID(surface)] = { buffer, surface, root, size, now };
+    gSurfaceBackings[IOSurfaceGetID(surface)] = { buffer, surface, root, size, now, mapped, mapped ? *offset : 0 };
     if (!gSurfaceBackingSweep) {
         gSurfaceBackingSweep = true;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)kSurfaceBackingKeepNs), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ xcmSweepSurfaceBackings(); });
@@ -3064,16 +3114,22 @@ static XcmTexture *xcmNewTextureOverIOSurface(id self, MTLTextureDescriptor *des
     uint8_t *base = planes ? (uint8_t *)IOSurfaceGetBaseAddressOfPlane(surface, plane) : root;
     size_t bpr = planes ? IOSurfaceGetBytesPerRowOfPlane(surface, plane) : IOSurfaceGetBytesPerRow(surface);
     IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
-    if (!root || !alloc || ((uintptr_t)root & (page - 1)) || (planes && plane >= planes) || base < root) return nil;
-    XcmBuffer *backing = xcmSurfaceBacking(self, surface, root, (alloc + page - 1) & ~(page - 1));
+    if (!alloc || ((uintptr_t)root & (page - 1)) || (planes && plane >= planes) || base < root) return nil;
+    if (!root && plane) {
+        os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: surface %u has no address: no texture of its plane %lu", IOSurfaceGetID(surface), (unsigned long)plane);
+        return nil;
+    }
+    uint64_t offset = (uint64_t)(base - root);
+    XcmBuffer *backing = xcmSurfaceBacking(self, surface, root, (alloc + page - 1) & ~(page - 1), &offset);
     if (!backing) return nil;
     Xm2vBuffer *bh = backing->_handle;
     MTLTextureDescriptor *copy = [desc copy];
     copy.storageMode = MTLStorageModeShared;
     Xm2vTextureDesc td;
     xcmFillTextureDesc(copy, td);
-    Xm2vTexture *t = xm2v_buffer_new_texture_with_iosurface_plane(bh, &td, (uint64_t)(base - root), bpr, planes > 1);
+    Xm2vTexture *t = xm2v_buffer_new_texture_with_iosurface_plane(bh, &td, offset, bpr, planes > 1);
     if (!t) {
+        if (!root) os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: no texture over the mapped pages of surface %u: %{public}s", IOSurfaceGetID(surface), xm2v_last_error() ?: "?");
         if (xcmTraceOn()) fprintf(stderr, "XCM newTextureIOSurface: not over the surface's pages: %s\n", xm2v_last_error() ?: "?");
         return nil;
     }

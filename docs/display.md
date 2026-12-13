@@ -32,6 +32,12 @@ System Settings offers the current mode only.
   the layout and says when a reader has a whole frame. Surfaces that are not 8-bit BGRA of the mode's size (a deep
   framebuffer) are still copied, and named as the framebuffer.
 
+While protected video plays (Widevine in a browser), WindowServer does not draw the video into the desktop: it swaps
+the video's own surface ('420v') as a layer under a desktop surface that is transparent there, and its framebuffers
+are protected surfaces. XnuDisplay converts and scales the video into the framebuffer under the desktop's pixels, for
+the dump and for a host program alike (about 10 ms a frame for a full-screen video at 3840x2160). A process gets no
+address for a protected surface from IOSurface; the Metal device takes its pages from the kernel (`kexts/XnuDrm`).
+
 ## On a virtual terminal: `tools/hosted/xnu-vt`
 
 `xnu-vt` gives the hosted system one of the host's virtual terminals: while that VT is the active one, the host's
