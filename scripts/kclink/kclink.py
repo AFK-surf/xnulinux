@@ -23,6 +23,7 @@ directory kclink runs in), start, stop, libraries, personalities, plist (more In
 kernel or kept kext uses, first fit. Its symbols, as linked, are written to OUTPUT with suffix .natives.json."""
 import argparse
 import base64
+import bisect
 import json
 import os
 import plistlib
@@ -269,6 +270,31 @@ def main():
             fail(f'--rebind {r}: no {sym} in the kernel')
         rebinds[int(a, 0) - old_hdr] = ksyms[sym]
     old_fixups = kc_read_fixups(bbuf, old_hdr, None)
+    old_sym_addrs = sorted(old_ksyms)          # a pointer into the middle of a kernel object: the object starts below
+
+    def kernel_rebind(target):
+        """The address a pointer at BASE's `target` goes to in KERNEL, by the symbol there, and that symbol's name
+        (None: it has none).
+
+        A kept kext's obfuscated code can store a kernel pointer with a bias it takes off itself at runtime
+        (FairPlayIOKit's does, +4): the pointer lands inside the symbol's own 8-byte slot, whose lower half the
+        symbol at that slot's start names. Only that far: farther into a nameless place is not known to be the
+        same object in the kernel this links."""
+        names = old_ksyms.get(target, [])
+        new = next((kexports[n] for n in names if n in kexports), None)
+        if new is None:
+            new = next((ksyms[n] for n in names if n in ksyms), None)
+        if new is None:
+            i = bisect.bisect_right(old_sym_addrs, target)
+            if i:
+                addr, delta = old_sym_addrs[i - 1], target - old_sym_addrs[i - 1]
+                if 0 < delta < 8:
+                    names = old_ksyms[addr]
+                    new = next((kexports[n] + delta for n in names if n in kexports), None)
+                    if new is None:
+                        new = next((ksyms[n] + delta for n in names if n in ksyms), None)
+        return new, (names[0] if names else "?")
+
     unbound, n_kept, to_kernel = {}, 0, 0
     for loc, f in old_fixups.items():
         owner = kept_owner(old_hdr + loc)
@@ -282,12 +308,9 @@ def main():
             fixups[loc] = Fixup(u64(f.target + slide), f.key, f.div, f.addr_div)
             continue
         if in_old_kernel(f.target):
-            names = old_ksyms.get(f.target, [])
-            new = next((kexports[n] for n in names if n in kexports), None)
+            new, name = kernel_rebind(f.target)
             if new is None:
-                new = next((ksyms[n] for n in names if n in ksyms), None)
-            if new is None:
-                unbound.setdefault(owner, set()).add(f'{names[0] if names else "?"} ({f.target:#x})')
+                unbound.setdefault(owner, set()).add(f'{name} ({f.target:#x})')
                 continue
             to_kernel += 1
             fixups[loc] = Fixup(new, f.key, f.div, f.addr_div)

@@ -1481,7 +1481,7 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 	}
 	adt_node(&a, 1, 0);				/* /defaults: XNU looks these up without checking */
 	adt_prop_str(&a, "name", "defaults");
-	adt_node(&a, 5 + (soc_name && soc_name[0] ? 1 : 0), 0);	/* /product */
+	adt_node(&a, 6 + (soc_name && soc_name[0] ? 1 : 0), 0);	/* /product */
 	adt_prop_str(&a, "name", "product");
 	/*
 	 * MobileGestalt's product type in sandboxed processes: their profiles let them read only these two /product
@@ -1494,6 +1494,17 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 	adt_prop_u32(&a, "udid-version", 2);
 	if (soc_name && soc_name[0])
 		adt_prop_str(&a, "product-soc-name", soc_name);
+	/*
+	 * The product's identity, 20 bytes as on a Mac: FairPlayIOKit's GetProductID reads this property with exactly
+	 * this size (it compares it with one product's, J42d's, to special-case that device). Without the property its
+	 * callers get an unexpected status where they expect FairPlay's "unprovisioned", and fairplayd cannot generate
+	 * its seed: FairPlay content then never receives its keys.
+	 */
+	{
+		static const unsigned char product_id[20] = {0x5e, 0x5d, 0x0e, 0xf2, 0xa9, 0xfc, 0x5e, 0x6a, 0x81, 0xe2,
+		    0x1f, 0x8a, 0x37, 0xc1, 0x73, 0x27, 0x11, 0xb8, 0x83, 0x5f};
+		adt_prop(&a, "product-id", product_id, sizeof(product_id));
+	}
 	/* /sgx: System Information describes the GPU from the first child of the service of this name (kexts/XnuCpuMetal) */
 	adt_node(&a, 3 + (gpu_model && gpu_model[0] ? 1 : 0), 0);
 	adt_prop_str(&a, "name", "sgx");

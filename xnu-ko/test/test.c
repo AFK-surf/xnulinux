@@ -661,6 +661,8 @@ static int boot_data(uint64_t image_end)
 	CK(xr_is_str(prop(n, "/product", "product-name", 0)), "/product \"product-name\" is not a string");
 	u32(n, "/product", "udid-version", 2);
 	if (want.soc) str(n, "/product", "product-soc-name", want.soc); else none(n, "/product", "product-soc-name");
+	/* FairPlayIOKit's GetProductID: 20 bytes, or its callers see an unexpected status where they expect "unprovisioned" */
+	prop(n, "/product", "product-id", 20);
 	/* /sgx: kexts/XnuCpuMetal matches "xnulinux,gpu" and takes a "model" of up to 64 bytes with its terminator */
 	n = at("/sgx");
 	str(n, "/sgx", "compatible", "xnulinux,gpu");

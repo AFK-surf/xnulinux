@@ -37,3 +37,7 @@ com.apple.iokit.IOAVFamily
 com.apple.driver.AppleVirtualPlatform
 com.apple.driver.AppleVPCredentialManager
 com.apple.driver.AppleVPKeyStore
+# FairPlay's kernel service: fairplayd (CoreFP.framework) opens its user client. It has no SEP dependency (the AES it
+# does is the kernel's own aes_* KPI, over the free corecrypto provider); its seed generation calls IOAESAccelerator,
+# where the hosted stand-in serves it (xnu-patches/0002)
+com.apple.driver.FairPlayIOKit
