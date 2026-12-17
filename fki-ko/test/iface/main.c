@@ -621,6 +621,79 @@ static void t_chan(void)
 	CHECK(c.state1 == FKI_CHAN_OPEN && c.closed == -EBADF, "the state then: %#x; after fki_chan_close(1), fki_chan_read() = %ld", c.state1, c.closed);
 }
 
+/* ---- shared memory ---- */
+
+/*
+ * 64 KiB of the foreign kernel's contiguous memory, published as xnu.ko publishes XNU's (inside fki_enter()) while a
+ * process (shmpeer.c) waits in poll() on /dev/xnu-shm: it maps them, reads what is at their start and end and writes
+ * into their second page. The withdrawal leaves the memory as it is, and a publication can follow it.
+ */
+#define SHM_LEN 65536UL
+static const char shm_msg[] = "from the foreign kernel", shm_reply[] = "from Linux";
+struct shm_run { fki_u64 pa, other; int odd, none, big, notmine, pub, busy, atomic; };
+
+static long shm_fn(void *p)
+{
+	struct shm_run *s = p;
+
+	s->odd = fki_shm_publish(s->pa + 1, PAGE_SIZE);
+	s->none = fki_shm_publish(s->pa, 0);
+	s->big = fki_shm_publish(s->pa, FKI_SHM_MAX + PAGE_SIZE);
+	s->notmine = fki_shm_publish(s->other, PAGE_SIZE);
+	s->pub = fki_shm_publish(s->pa, SHM_LEN);
+	s->busy = fki_shm_publish(s->pa + SHM_LEN, PAGE_SIZE);
+	s->atomic = in_atomic_foreign();
+	return 0;
+}
+
+static long shm_again_fn(void *p)
+{
+	struct shm_run *s = p;
+
+	return fki_shm_publish(s->pa, SHM_LEN);
+}
+
+static void t_shm(void)
+{
+	struct fki_region c = {};
+	struct shm_run s = {};
+	unsigned long own = __get_free_page(GFP_KERNEL);
+	int err = own ? fki_contig_alloc(2 << 20, &c) : -ENOMEM, ms;
+	char *m = c.va;
+	long again;
+
+	if (err) {
+		CHECK(0, "fki_contig_alloc(2 MiB) = %d", err);
+		goto out;
+	}
+	memcpy(m, shm_msg, sizeof(shm_msg));
+	memcpy(m + SHM_LEN - 8, "the end", 8);
+	s.pa = c.pa;
+	s.other = virt_to_phys((void *)own);
+	in_foreign(shm_fn, &s, NULL);
+	CHECK(s.odd == -EINVAL && s.none == -EINVAL && s.big == -EINVAL,
+	      "fki_shm_publish() of a run that starts inside a page = %d, of no bytes = %d, of more than FKI_SHM_MAX = %d", s.odd, s.none, s.big);
+	CHECK(s.notmine == -EFAULT, "of a page of Linux's own = %d", s.notmine);
+	CHECK(!s.pub && s.busy == -EBUSY && s.atomic, "of 64 KiB of the foreign kernel's memory = %d, of more while they are published = %d; interrupts and preemption %s after it",
+	      s.pub, s.busy, s.atomic ? "off again" : "NOT off again");
+	if (s.pub)
+		goto out;
+	for (ms = 0; ms < 5000 && !READ_ONCE(m[PAGE_SIZE + sizeof(shm_reply) - 2]); ms += 10)
+		msleep(10);
+	CHECK(!memcmp(m + PAGE_SIZE, shm_reply, sizeof(shm_reply)), "a process asleep in poll() maps them and writes into their second page: \"%.10s\" there after %d ms",
+	      m + PAGE_SIZE, ms);
+	fki_shm_withdraw();
+	CHECK(!memcmp(m, shm_msg, sizeof(shm_msg)) && !memcmp(m + PAGE_SIZE, shm_reply, sizeof(shm_reply)), "after fki_shm_withdraw(): the memory is as it was");
+	again = in_foreign(shm_again_fn, &s, NULL);
+	CHECK(!again, "fki_shm_publish() after the withdrawal = %ld", again);
+	fki_shm_withdraw();
+	fki_shm_withdraw();	/* (nothing published: nothing happens) */
+out:
+	if (!err)
+		fki_contig_free(&c);
+	free_page(own);
+}
+
 /* ---- files ---- */
 
 static long kread(const char *name, void *buf, unsigned long len, loff_t off, loff_t *size)
@@ -941,7 +1014,7 @@ static void t_fp(void)
 
 static const struct { const char *name; void (*fn)(void); } tests[] = {
 	{ "enter", t_enter }, { "clock", t_clock }, { "idle", t_idle }, { "cpus", t_cpus }, { "net", t_net }, { "netwake", t_netwake },
-	{ "chan", t_chan },
+	{ "chan", t_chan }, { "shm", t_shm },
 	{ "file", t_file }, { "blob", t_blob }, { "mem", t_mem }, { "carve", t_carve }, { "fault", t_fault }, { "undef", t_undef }, { "fp", t_fp },
 };
 

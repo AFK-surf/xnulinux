@@ -1042,6 +1042,11 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
 		if (q) q->result = xnu_chan(q);
 		return 0;
 	}
+	if (call == LINUX64_CALL_SHM) {			/* XNU's memory for the host's processes: q->result = 0 or -errno */
+		struct linux64_shm_req *q = (struct linux64_shm_req *)a1;
+		if (q) q->result = fki_shm_publish(q->pa, (unsigned long)q->len);
+		return 0;
+	}
 	if (call == LINUX64_CALL_INPUT_READ) {		/* input events: whole 8-byte records of input_in, into q->buf */
 		struct linux64_buf_req *q = (struct linux64_buf_req *)a1;
 		if (!q) return 0;
@@ -2501,6 +2506,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 	xnu_host_events = 0;
 	xnu_ipi_pending = 0;
 	xnu_chans_close();
+	fki_shm_withdraw();	/* before XNU's memory goes: no process of the host maps it any more */
 	if (!el0_mode)
 		fki_fault_unregister();
 	logkv("xnu: kernel faults forwarded to XNU", kfaults);
@@ -2670,6 +2676,7 @@ static void xnu_cleanup(void)
 	xnu_host_events = 0;
 	xnu_ipi_pending = 0;
 	xnu_chans_close();
+	fki_shm_withdraw();	/* before XNU's memory goes: no process of the host maps it any more */
 	if (console_open) { fki_chan_close(CONSOLE_CHAN); console_open = 0; }
 	if (in_file) { fki_file_close(in_file); in_file = 0; }
 }

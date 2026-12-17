@@ -150,6 +150,16 @@ void fki_file_close(void *file) {}
 long fki_net_send(const void *frame, unsigned long len) { return -19; }
 long fki_net_recv(void *buf, unsigned long len) { return 0; }
 long fki_hostcall(const void *req, unsigned long len, void *reply, unsigned long max) { return -19; }
+/* The host's shared memory, answering as fki_shm.c does (fki.h): what is published, and the withdrawals. */
+static fki_u64 host_shm_pa; static unsigned long host_shm_len; static int host_shm_withdrawn;
+int fki_shm_publish(fki_u64 pa, unsigned long len)
+{
+	if (!len || ((pa | len) & 4095) || len > FKI_SHM_MAX) return -22;
+	if (host_shm_len) return -16;
+	host_shm_pa = pa; host_shm_len = len;
+	return 0;
+}
+void fki_shm_withdraw(void) { host_shm_len = 0; host_shm_withdrawn++; }
 /*
  * The host's byte channels, answering as fki_chan.c does (fki.h). A channel's device is open or not (dev), has written
  * in[] (in_len bytes of it not read yet) and has room for what is written to it in out[] (out_len bytes taken so far).
@@ -1286,6 +1296,38 @@ static int c_chan(void)
 }
 
 /*
+ * XNU's shared memory (LINUX64_CALL_SHM): the host's answer is the call's result, and what is published when the module
+ * goes is withdrawn.
+ */
+static long shm_op(unsigned long long pa, unsigned long long len)
+{
+	struct linux64_shm_req q = { .pa = pa, .len = len, .result = 1 };
+
+	xnu_hook_body(0, LINUX64_CALL_SHM, (unsigned long)&q, 0);
+	return (long)q.result;
+}
+static int shm_ops(void)
+{
+	long n;
+	int bad = 0;
+
+	CK((n = shm_op(0x80001000ULL, 100)) == -22 && !host_shm_len, "100 bytes: %ld, not -EINVAL", n);
+	CK((n = shm_op(0x80004000ULL, 65536)) == 0 && host_shm_pa == 0x80004000ULL && host_shm_len == 65536, "64 KiB: %ld, the host has %lu bytes at %#llx",
+	    n, host_shm_len, X(host_shm_pa));
+	CK((n = shm_op(0x80020000ULL, 4096)) == -16 && host_shm_pa == 0x80004000ULL, "a second publication: %ld, not -EBUSY", n);
+	host_shm_withdrawn = 0;
+	return bad;
+}
+static int c_shm(void)
+{
+	int bad;
+
+	small(); bad = insmod(0, shm_ops);
+	if (host_shm_len || !host_shm_withdrawn) { printf("test: what XNU published is still there after the unload\n"); bad = 1; }
+	return bad;
+}
+
+/*
  * The host's events (fki_events()) reach XNU at the return of a call on its CPU 0, while it runs: the events of the
  * channels XNU has open, in its linux64_host_events, with that CPU's linux64_ipi_pending word, after whatever call it
  * was. Nothing is written where there is no event, or none of XNU's. The run over, XNU's channels are closed.
@@ -1864,6 +1906,7 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "no input_in: -ENODEV, so XnuInput stops polling", c_input_none },
 	{ "the console's input is what the host wrote to channel 0, which is not XNU's to open", c_console },
 	{ "XNU's channel: bytes each way, a ring that takes part of a write or none, the device closing and opening again", c_chan },
+	{ "XNU's shared memory: published as the host answers, withdrawn with the module", c_shm },
 	{ "the host's events: XNU's channels' only, to XNU's memory at the return of any call on its CPU 0", c_events },
 	{ "a kernel without linux64_host_events is refused, and said", c_no_events },
 	{ "panic sets stop_run, commits stop, kicks other CPUs, and ends subsequent upcalls", c_panic_stops_all },

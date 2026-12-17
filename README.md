@@ -68,6 +68,10 @@ in the boot configuration to provide a custom brand string.
   Linux side (`fki-ko/fki_chan.c`). What is written to `/dev/xnu-chan0` is typed into the hosted console.
   `/dev/xnu-chan1` is the other end of the hosted system's `/dev/xnuchan1` (`kexts/XnuChan`), for one process on
   each side: a ring of bytes each way, and nothing polls either end (the side that waits is woken by the other).
+- **Shared memory**: a driver of the hosted system hands Linux a run of its own memory, and Linux processes map the
+  same pages from `/dev/xnu-shm` (`fki-ko/fki_shm.c`). `kexts/XnuShm` shares 64 KiB that way with the hosted system's
+  sound device, which a player on the host reads ([docs/sound.md](docs/sound.md)): neither kernel is in the path of
+  what the two processes write there.
 - **GPU**: Metal in the hosted macOS runs on `gpu/xnu-cpu-metal` (metal2vulkan over Vulkan). Vulkan reaches the Linux
   host's GPU through the DRM bridge (`kexts/XnuDrm` → host call → `gpu/xnu-drm/xnudrmd` → the Linux render node), using
   Mesa's Venus driver; without a supported DRM bridge backend it falls back to Mesa lavapipe on the CPU.

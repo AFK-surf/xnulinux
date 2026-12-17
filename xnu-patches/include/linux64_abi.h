@@ -58,6 +58,7 @@ enum linux64_call {
 	LINUX64_CALL_DISK_SYNC      = 823,	/* a1 = i64 *: what was written to the system disk to stable storage; 0 or a
 					 * negative errno into *a1 */
 	LINUX64_CALL_CHAN           = 824,	/* a1 = struct linux64_chan_req: one of the byte channels to the host's processes */
+	LINUX64_CALL_SHM            = 825,	/* a1 = struct linux64_shm_req: memory of XNU's for the host's processes to map */
 	LINUX64_CALL_HOSTCALL       = 830,	/* a1 = struct linux64_hostcall_req: a message to a Linux service and its reply */
 	LINUX64_CALL_CPU_START      = 840,	/* a1 = a CPU's MPIDR, a2 = its cpu_data_t: the host enters linux64_cpu_entry(a2) there */
 	LINUX64_CALL_IPI            = 841,	/* a1 = the target CPU's MPIDR: its linux64_ipi_pending slot is set; make it look */
@@ -215,6 +216,18 @@ struct linux64_chan_req {
 	void *buf;
 	__UINT64_TYPE__ len;
 	__UINT64_TYPE__ in, out;
+	__INT64_TYPE__ result;
+};
+
+/*
+ * Shared memory (LINUX64_CALL_SHM): len bytes of XNU's own memory at physical address pa (whole pages, wired and in one
+ * run) that processes of the host map from a device of the host's. One publication in a run, kept until the run ends;
+ * XNU does not free the memory. result: 0, -EINVAL (not whole pages, none, or more than the host takes), -EFAULT (not
+ * XNU's memory), -EBUSY (one is published).
+ */
+struct linux64_shm_req {
+	__UINT64_TYPE__ pa;
+	__UINT64_TYPE__ len;
 	__INT64_TYPE__ result;
 };
 
