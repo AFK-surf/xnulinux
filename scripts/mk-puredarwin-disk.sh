@@ -10,7 +10,7 @@
 # -uw for launchctl's remount, so /sbin/fsck (which launchctl runs first, on a read-only root) remounts it read-write as
 # PureDarwin's HFS images do. Nothing checks the disk, here or before a boot (xnulinux-boot.sh runs no fsck.hfsplus).
 #   mk-puredarwin-disk.sh ROOT.tar.gz OUT.img [SIZE (1g)]   prints the disk's configuration for xnulinux-boot.sh (MAC_CONF):
-#   ROOT_UUID and BOOT_UUID, the partition's GUID
+#   ROOT_UUID and BOOT_UUID, the partition's GUID, and NO_IOKIT_DAEMON=1: PureDarwin has no kernelmanagerd
 set -euo pipefail
 ROOT=$1 OUT=$2 SIZE=${3:-1g}
 M=$(mktemp -d); D="$OUT.dmg"
@@ -56,4 +56,4 @@ else
   sync; hdiutil detach "$M" >/dev/null; trap - EXIT; rmdir "$M"
 fi
 mv "$D" "$OUT"
-printf 'ROOT_UUID=%s\nBOOT_UUID=%s\n' "$uuid" "$uuid"
+printf 'ROOT_UUID=%s\nBOOT_UUID=%s\nNO_IOKIT_DAEMON=1\n' "$uuid" "$uuid"
