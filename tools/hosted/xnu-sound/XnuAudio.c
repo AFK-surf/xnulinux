@@ -30,11 +30,17 @@ static struct xnu_sound *gShared;
 static void hostOpen(void)   // XnuShm's memory, which the host's player maps too
 {
     io_service_t sv = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("XnuShm"));
-    io_connect_t c = 0; mach_vm_address_t at = 0; mach_vm_size_t size = 0;
+    io_connect_t c = IO_OBJECT_NULL; mach_vm_address_t at = 0; mach_vm_size_t size = 0;
     kern_return_t r = sv ? IOServiceOpen(sv, mach_task_self(), 0, &c) : kIOReturnNotFound;
+    if (sv) IOObjectRelease(sv);
     if (!r) r = IOConnectMapMemory64(c, 0, mach_task_self(), &at, &size, kIOMapAnywhere);
-    if (r || size < XNU_SOUND_BYTES) { os_log_error(OS_LOG_DEFAULT, "XnuAudio: no shared memory (%#x): the device is silent", r); return; }
-    gShared = (struct xnu_sound *)at;
+    if (!r && size < XNU_SOUND_BYTES) r = kIOReturnNoSpace;
+    if (r) {
+        if (c) IOServiceClose(c);   // (which takes a mapping with it)
+        os_log_error(OS_LOG_DEFAULT, "XnuAudio: no shared memory (%#x): the device is silent", r);
+        return;
+    }
+    gShared = (struct xnu_sound *)at;   // the connection stays open: the mapping lives with it
     atomic_store(&gShared->magic, XNU_SOUND_MAGIC);
 }
 
