@@ -1,0 +1,41 @@
+diff --git a/libkern/c++/OSKext.cpp b/libkern/c++/OSKext.cpp
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -75,6 +75,9 @@
+ 
+ #include <libkern/OSKextLibPrivate.h>
+ #include <libkern/c++/OSKext.h>
++#if defined(__x86_64__)
++#include <linux64/linux64.h>
++#endif
+ #include <libkern/c++/OSLib.h>
+ 
+ #include <IOKit/IOLib.h>
+@@ -1624,6 +1627,13 @@
+ bool
+ OSKext::iokitDaemonAvailable(void)
+ {
++#if defined(__x86_64__)
++	// The hosted x86 collection prelinks its drivers and has no kernelmanagerd.
++	if (linux64_hook) {
++		return false;
++	}
++#endif
++
+ #if XNU_TARGET_OS_XR || XNU_TARGET_OS_BRIDGE
+ 	int notused;
+ 	if (PE_parse_boot_argn("-restore", &notused, sizeof(notused))) {
+diff --git a/iokit/Kernel/IOService.cpp b/iokit/Kernel/IOService.cpp
+--- a/iokit/Kernel/IOService.cpp
++++ b/iokit/Kernel/IOService.cpp
+@@ -1655,6 +1655,10 @@
+ #if NO_KEXTD
+ 	// Publish IOUserResources now since there is no IOKit daemon.
+ 	publishUserResource(gIOResourceIOKitKey);
++#elif defined(__x86_64__)
++	if (linux64_hook && !OSKext::iokitDaemonAvailable()) {
++		publishUserResource(gIOResourceIOKitKey);
++	}
+ #endif
+ 	IOServicePH::init(getPMRootDomain());
+ }

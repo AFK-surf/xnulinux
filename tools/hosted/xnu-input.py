@@ -14,10 +14,9 @@
       sleep SECONDS
 Several commands can follow one another: xnu-input.py click 640 400 type hello key return
 """
-import struct, sys, time
+import sys, time
 
-EV_SYN, EV_KEY, EV_REL, EV_ABS = 0, 1, 2, 3
-BTN = {'left': 0x110, 'right': 0x111, 'middle': 0x112}
+from input_events import BTN, EVENT, EV_ABS, EV_KEY, EV_REL, EV_SYN
 KEYS = {  # Linux key codes (input-event-codes.h)
     'esc': 1, 'escape': 1, 'backspace': 14, 'delete': 14, 'tab': 15, 'return': 28, 'enter': 28, 'ctrl': 29, 'control': 29,
     'shift': 42, 'rshift': 54, 'alt': 56, 'option': 56, 'space': 57, 'capslock': 58, 'cmd': 125, 'command': 125,
@@ -52,7 +51,7 @@ class Input:
         self.out, self.w, self.h = open(path, 'ab', buffering=0), width, height
 
     def ev(self, t, c, v):
-        self.out.write(struct.pack('<HHi', t, c, v))
+        self.out.write(EVENT.pack(t, c, v))
 
     def syn(self):
         self.ev(EV_SYN, 0, 0)

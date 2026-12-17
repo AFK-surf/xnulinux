@@ -16,7 +16,7 @@ index 7a2a873..710273d 100644
  bsd/net/if_vlan.c			optional vlan bound-checks
  bsd/net/if_fake.c			optional if_fake bound-checks
 diff --git a/bsd/dev/memdev.c b/bsd/dev/memdev.c
-index d24535d..386e6ad 100644
+index d24535d..5b05e26 100644
 --- a/bsd/dev/memdev.c
 +++ b/bsd/dev/memdev.c
 @@ -76,6 +76,7 @@
@@ -43,7 +43,7 @@ index d24535d..386e6ad 100644
  
  int mdevBMajor = -1;
  int mdevCMajor = -1;
-@@ -180,6 +183,38 @@ static int      mdevioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct
+@@ -180,6 +183,24 @@ static int      mdevioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct
  dev_t           mdevadd(int devid, uint64_t base, unsigned int size, int phys);
  dev_t           mdevlookup(int devid);
  void            mdevremoveall(void);
@@ -53,26 +53,12 @@ index d24535d..386e6ad 100644
 + * LINUX64 (xnulinux): a hosted XNU's disk backed by a host file. Stage 995 returns its size in bytes (0: none),
 + * stage 994 moves bytes between it and a wired kernel buffer (returns the count or -errno).
 + */
-+struct mdev_host_req { uint64_t write, off, len; void *buf; long result; };	/* the hook itself must return 0 */
-+
-+static long
-+mdev_host_call(unsigned long stage, unsigned long arg)
-+{
-+	register unsigned long x0 __asm__("x0") = stage;
-+	register unsigned long x1 __asm__("x1") = arg;
-+	register unsigned long x2 __asm__("x2") = 0;
-+	__asm__ volatile ("blr %3" : "+r"(x0), "+r"(x1), "+r"(x2) : "r"(linux64_hook)
-+	    : "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
-+	    "x14", "x15", "x16", "x17", "x30", "cc", "memory");
-+	return (long)x0;
-+}
-+
 +static int
 +mdev_host_io(int write, uint64_t off, void *buf, uint64_t len)
 +{
-+	struct mdev_host_req q = { .write = (uint64_t)write, .off = off, .len = len, .buf = buf, .result = -EIO };
++	struct linux64_rw_req q = { .write = (uint64_t)write, .off = off, .len = len, .buf = buf, .result = -EIO };
 +	long r;
-+	mdev_host_call(994, (unsigned long)&q);
++	linux64_call(LINUX64_CALL_RAMDISK_RW, &q);
 +	r = q.result;
 +	if (r < 0) {
 +		return (int)-r;
@@ -82,7 +68,7 @@ index d24535d..386e6ad 100644
  int             mdevgetrange(int devid, uint64_t *base, uint64_t *size);
  
  static  int
-@@ -228,6 +263,32 @@ mdevrw(dev_t dev, struct uio *uio, __unused int ioflag)
+@@ -228,6 +249,32 @@ mdevrw(dev_t dev, struct uio *uio, __unused int ioflag)
  	if (uio_resid(uio) < 0) {
  		return EINVAL;
  	}
@@ -115,7 +101,7 @@ index d24535d..386e6ad 100644
  	mdata = ((addr64_t)mdev[devid].mdBase << 12) + uio->uio_offset; /* Point to the area in "file" */
  
  	saveflag = uio->uio_segflg;                                                     /* Remember what the request is */
-@@ -242,10 +303,10 @@ mdevrw(dev_t dev, struct uio *uio, __unused int ioflag)
+@@ -242,10 +289,10 @@ mdevrw(dev_t dev, struct uio *uio, __unused int ioflag)
  		}
  	}
  
@@ -128,7 +114,7 @@ index d24535d..386e6ad 100644
  	}
  
  	status = uiomove64(mdata, count, uio);     /* Move the data */
-@@ -280,16 +341,16 @@ mdevstrategy(struct buf *bp)
+@@ -280,16 +327,16 @@ mdevstrategy(struct buf *bp)
   *	we just return with resid == count.
   */
  
@@ -149,7 +135,7 @@ index d24535d..386e6ad 100644
  	}
  	/*
  	 * make sure the buffer's data area is
-@@ -299,6 +360,18 @@ mdevstrategy(struct buf *bp)
+@@ -299,6 +346,18 @@ mdevstrategy(struct buf *bp)
  		panic("ramstrategy: buf_map failed");
  	}
  
@@ -168,7 +154,7 @@ index d24535d..386e6ad 100644
  	fvaddr = (mdev[devid].mdBase << 12) + blkoff;           /* Point to offset into ram disk */
  
  	if (buf_flags(bp) & B_READ) {                                   /* Is this a read? */
-@@ -434,7 +507,7 @@ mdevioctl(dev_t dev, u_long cmd, caddr_t data, __unused int flag,
+@@ -434,7 +493,7 @@ mdevioctl(dev_t dev, u_long cmd, caddr_t data, __unused int flag,
  		if (!(mdev[devid].mdFlags & mdInited)) {
  			return ENXIO;
  		}
@@ -177,7 +163,7 @@ index d24535d..386e6ad 100644
  		break;
  
  	/*
-@@ -708,6 +781,37 @@ mdevadd(int devid, uint64_t base, unsigned int size, int phys)
+@@ -708,6 +767,37 @@ mdevadd(int devid, uint64_t base, unsigned int size, int phys)
  }
  
  
@@ -193,7 +179,7 @@ index d24535d..386e6ad 100644
 +	if (!linux64_hook) {
 +		return -1;
 +	}
-+	mdev_host_call(995, (unsigned long)&size);
++	linux64_call(LINUX64_CALL_RAMDISK_SIZE, &size);
 +	bytes = (long)size;
 +	if (bytes < 4096) {
 +		return -1;
@@ -215,7 +201,13 @@ index d24535d..386e6ad 100644
  dev_t
  mdevlookup(int devid)
  {
-@@ -760,7 +864,7 @@ mdevgetrange(int devid, uint64_t *base, uint64_t *size)
+@@ -755,12 +845,12 @@ mdevgetrange(int devid, uint64_t *base, uint64_t *size)
+ 	}
+ 
+ 	/* filter non-initialized memory devices */
+-	if ((mdev[devid].mdFlags & mdInited) == 0) {
++	if ((mdev[devid].mdFlags & (mdInited | mdHost)) != mdInited) {
+ 		return -1;
  	}
  
  	*base = mdev[devid].mdBase << 12;
