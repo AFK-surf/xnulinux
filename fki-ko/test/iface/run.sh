@@ -3,7 +3,7 @@
 # fki's interface on a real kernel: a small module (main.c, asm.S) calls what fki exports the way xnu.ko calls it, from
 # inside fki_enter() where xnu.ko does, and holds every answer against fki.h and against the kernel's own; netpeer.c is
 # Linux's end of the link xnu0, chanpeer.c its end of byte channel 1, shmpeer.c the process that maps the shared memory
-# and fpload.c the process whose FP/SIMD registers a foreign entry must not touch.
+# (and loads the module for that group) and fpload.c the process whose FP/SIMD registers a foreign entry must not touch.
 # On an arm64 Linux host of the project: root (sudo), fki.ko built in ../.. and not in use (no hosted system: the test
 # loads and unloads fki.ko itself, with the parameters each group of checks needs, and at the end loads it again with
 # those it found), the kernel's headers, cc, ip, losetup.
@@ -131,12 +131,10 @@ for t in $all; do
     cv=$(for w in $was; do case $w in (carve_base=*|carve_mb=*) printf '%s ' "$w";; esac; done)
     [ -n "$cv" ] || { echo "  skipped: fki.ko was not loaded with a carve-out (only its memory is the foreign kernel's to publish)"; continue; }
     load $cv
-    $S "$W/shmpeer" /dev/xnu-shm > "$W/peer.out" 2>&1 &
-    peer=$!
-    for _ in $(seq 1 50); do grep -q '^open$' "$W/peer.out" 2>/dev/null && break; sleep 0.1; done
-    mod shm
-    wait "$peer" || fail; peer=
-    grep -v '^open$' "$W/peer.out" | sed 's/^/  Linux: /';;
+    mark shm
+    $S "$W/shmpeer" /dev/xnu-shm "$W/ifacetest.ko" 2>&1 | sed 's/^/  Linux: /'; r=${PIPESTATUS[0]}
+    out=$(since | grep '^ifacetest: '); echo "$out" | sed 's/^ifacetest: /  /'
+    [ "$r" = 0 ] && echo "$out" | grep -q '^ifacetest: shm: ok$' || fail;;
   unload)	# frames still in the link's queue when fki.ko is unloaded: freed (no longer charged to the socket that sent them)
     cur=none; load; up
     $S "$W/netpeer" xnu0 hold 500 15 > "$W/peer.out" 2>&1 &

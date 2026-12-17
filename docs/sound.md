@@ -12,11 +12,12 @@ memory the two share. No packet and no kernel is between them.
 
 ## Setting it up
 
-On a Mac, build the device and put it in the hosted system (`/Library/Audio/Plug-Ins/HAL/`, owned by root), then start
-coreaudiod again there:
+In the hosted system (with its command line developer tools), build the device, put it where coreaudiod looks for
+plug-ins and start coreaudiod again:
 
     tools/hosted/xnu-sound/build-darwin.sh
-    sudo launchctl kickstart -k system/com.apple.audio.coreaudiod    # in the hosted system
+    sudo cp -R tools/hosted/xnu-sound/XnuAudio.driver /Library/Audio/Plug-Ins/HAL/
+    sudo launchctl kickstart -k system/com.apple.audio.coreaudiod
 
 On the host, with the hosted system running, pipe the player into any program that plays raw frames, PipeWire's here:
 

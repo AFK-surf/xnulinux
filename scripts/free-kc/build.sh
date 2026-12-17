@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
 # In the VM, after scripts/vm-xnu-rebuild.sh: a kernel collection with none of Apple's kexts. The hosted kernel and xnulinux's
-# own kexts (XnuCPU, XnuDisk, XnuDrm, XnuChan, XnuEthernet), plus the kexts a Darwin userland needs, built from open-source
+# own kexts (XnuCPU, XnuDisk, XnuDrm, XnuChan, XnuShm, XnuEthernet), plus the kexts a Darwin userland needs, built from open-source
 # Apple / PureDarwin sources as arm64e with this kernel's compile flags (except the ISA target flags in
 # scripts/darwin-target-flags.txt) and headers (scripts/free-kc/kcc.py): a permissive
 # AMFI, pthread, IOStorageFamily, HFSEncodings, hfs, IONetworkingFamily, triggers and nfs; and xnulinux's own corecrypto kext
@@ -73,7 +73,7 @@ python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); d.pop("patch_per
 	"$POC/kexts/XnuEthernet/XnuEthernet.json" "$O/specs/XnuEthernet.json"
 
 N=(); for k in corecrypto amfi pthread IOStorageFamily HFSEncodings hfs IONetworkingFamily triggers nfs; do N+=("$O/specs/$k.json"); done
-for k in XnuCPU XnuDisk XnuDrm XnuChan; do N+=("$POC/kexts/$k/$k.json"); done
+for k in XnuCPU XnuDisk XnuDrm XnuChan XnuShm; do N+=("$POC/kexts/$k/$k.json"); done
 N+=("$O/specs/XnuEthernet.json")
 # the collection is linked into an empty one made from layout numbers and XNU's own pseudo-extensions (mk-template.py):
 # nothing of Apple's kernelcache is read

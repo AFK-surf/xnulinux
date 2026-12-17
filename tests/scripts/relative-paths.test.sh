@@ -117,7 +117,7 @@ chmod +x dvm/toolchains/linux/toolchain/bin/migcom
 for r in iokit/DEVELOPMENT/IOPlatformExpert.cpo.json bsd/DEVELOPMENT/bsd_init.o.json; do
   echo '{"directory": "/", "file": "x.c", "arguments": ["cc", "-c", "x.c", "-o", "x.o"]}' > "$O/build/xnu/k27-obj/DEVELOPMENT_ARM64_BCM2837/$r"
 done
-for k in XnuCPU XnuDisk XnuDrm XnuChan XnuEthernet; do mkdir -p $O/native-kexts/$k; echo '[]' > $O/native-kexts/$k/objects.json; done	# vm-xnu-rebuild.sh's
+for k in XnuCPU XnuDisk XnuDrm XnuChan XnuShm XnuEthernet; do mkdir -p $O/native-kexts/$k; echo '[]' > $O/native-kexts/$k/objects.json; done	# vm-xnu-rebuild.sh's
 echo 'Darwin Kernel Version 27.2.0: a stand-in' > $X/kernel-k27.macho
 # run with a space in both names, beside directories named as the part before it: a path split at the space would be
 # another directory, which fetch would remove (rm -rf) and the build would write into
@@ -128,7 +128,7 @@ check "free-kc/build.sh with DVM='the dvm' FREE_KC_WORK='free kc': the collectio
 check "... and the directories 'free' and 'the' beside them are left as they were" \
   eval '[ "$(ls -A free) $(ls -A the) $(cat free/sentinel the/sentinel)" = "sentinel sentinel keep
 keep" ]'
-check "... of its nine open-source kexts and xnulinux's five (XnuCPU, XnuDisk, XnuDrm, XnuChan, XnuEthernet): 14" grep -qx 'wrote .* with 14 kexts' "$T/out"
+check "... of its nine open-source kexts and xnulinux's six (XnuCPU, XnuDisk, XnuDrm, XnuChan, XnuShm, XnuEthernet): 15" grep -qx 'wrote .* with 15 kexts' "$T/out"
 check '... resolves $(PRODUCT_BUNDLE_IDENTIFIER) for IONetworkingFamily, triggers, nfs and strips XnuEthernet patch_personalities' \
   python3 -c '
 import json

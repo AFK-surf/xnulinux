@@ -14,7 +14,7 @@ their install names change (otherwise their first page fails validation in every
 
 | Kext | From | Built as |
 |---|---|---|
-| XNU, `XnuCPU`, `XnuDisk`, `XnuDrm`, `XnuChan`, `XnuEthernet` | this repository | as for macOS (`vm-xnu-rebuild.sh`) |
+| XNU, `XnuCPU`, `XnuDisk`, `XnuDrm`, `XnuChan`, `XnuShm`, `XnuEthernet` | this repository | as for macOS (`vm-xnu-rebuild.sh`) |
 | `com.apple.kec.corecrypto` | xnulinux (`kexts/free/corecrypto`: Mbed TLS behind the corecrypto interface, `docs/corecrypto.md`) | |
 | `com.apple.kec.amfi` | PureDarwin's permissive AMFI stub | |
 | `com.apple.kec.pthread` | PureDarwin (Apple's libpthread kext) | |

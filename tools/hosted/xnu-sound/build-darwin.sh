@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
-# On a Mac: build XnuAudio.driver, the hosted system's sound device (docs/sound.md), next to this script.
+# In the hosted system: build XnuAudio.driver, the hosted system's sound device (docs/sound.md), next to this script.
 set -euo pipefail
 cd "$(dirname "$0")"
 rm -rf XnuAudio.driver

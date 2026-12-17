@@ -3,8 +3,9 @@
  * Memory of the foreign kernel's that Linux processes map (fki.h): /dev/xnu-shm.
  *
  * A publication is the pages the foreign kernel named, each held with a reference, and a number (shm_gen) no other
- * publication has. A file of the device maps one publication, the one there at its first mmap(). A page goes into a
- * mapping when it is first touched. The withdrawal takes every mapping's pages out again: a page touched after it is a
+ * publication has. A file of the device maps one publication, the one there at its first mmap(). Every file's mappings
+ * are in one inode's address space (shm_inode's), whichever node it was opened through. A page goes into a mapping when
+ * it is first touched. The withdrawal takes every mapping's pages out again: a page touched after it is a
  * page of zeros of the mapping's own, so a process that has not yet looked reads nothing where the foreign kernel's
  * memory was, and never what that memory holds next.
  *
@@ -16,7 +17,6 @@
 #include "fki_internal.h"
 #include <linux/fs.h>
 #include <linux/gfp.h>
-#include <linux/list.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -30,13 +30,11 @@ static struct page *shm_pages[FKI_SHM_MAX >> PAGE_SHIFT];
 static unsigned long shm_n;		/* pages published (0: none) */
 static u64 shm_gen;			/* publications so far */
 static DEFINE_RAW_SPINLOCK(shm_lock);	/* shm_n, shm_gen */
-static DEFINE_MUTEX(shm_map);		/* shm_files, and pages going into or out of mappings */
-static LIST_HEAD(shm_files);
+static DEFINE_MUTEX(shm_map);		/* shm_inode, and pages going into or out of mappings */
+static struct inode *shm_inode;		/* the node of the first open(), held until the module goes */
 static DECLARE_WAIT_QUEUE_HEAD(shm_wait);
 
 struct shm_file {
-	struct list_head link;
-	struct file *file;
 	u64 gen;			/* the publication it maps (0: none yet); written under shm_map */
 };
 
@@ -141,22 +139,20 @@ static int shm_dev_open(struct inode *i, struct file *f)
 
 	if (!sf)
 		return -ENOMEM;
-	sf->file = f;
 	f->private_data = sf;
 	mutex_lock(&shm_map);
-	list_add(&sf->link, &shm_files);
+	if (!shm_inode) {
+		ihold(i);
+		shm_inode = i;
+	}
+	f->f_mapping = shm_inode->i_mapping;
 	mutex_unlock(&shm_map);
 	return 0;
 }
 
 static int shm_dev_release(struct inode *i, struct file *f)
 {
-	struct shm_file *sf = f->private_data;
-
-	mutex_lock(&shm_map);
-	list_del(&sf->link);
-	mutex_unlock(&shm_map);
-	kfree(sf);
+	kfree(f->private_data);
 	return 0;
 }
 
@@ -222,7 +218,6 @@ EXPORT_SYMBOL(fki_shm_publish);
 
 void fki_shm_withdraw(void)
 {
-	struct shm_file *sf;
 	unsigned long n, i, flags;
 
 	mutex_lock(&shm_map);
@@ -231,8 +226,8 @@ void fki_shm_withdraw(void)
 	shm_n = 0;
 	raw_spin_unlock_irqrestore(&shm_lock, flags);
 	if (n) {
-		list_for_each_entry(sf, &shm_files, link)
-			unmap_mapping_range(sf->file->f_mapping, 0, 0, 1);
+		if (shm_inode)
+			unmap_mapping_range(shm_inode->i_mapping, 0, 0, 1);
 		for (i = 0; i < n; i++)
 			put_page(shm_pages[i]);
 	}
@@ -252,4 +247,5 @@ int fki_shm_init(void)
 void fki_shm_exit(void)
 {
 	misc_deregister(&shm_dev);
+	iput(shm_inode);
 }
