@@ -37,3 +37,6 @@ com.apple.iokit.IOAVFamily
 com.apple.driver.AppleVirtualPlatform
 com.apple.driver.AppleVPCredentialManager
 com.apple.driver.AppleVPKeyStore
+# FairPlay's kernel side, which fairplayd needs: without it fairplayd exits and launchd starts it again every ten seconds,
+# and the Apple Account's iCloud sign-in has no Absinthe (NAC) signature
+com.apple.driver.FairPlayIOKit
