@@ -1,0 +1,48 @@
+From: xnulinux
+Subject: [PATCH] linux64: work_interval_instance_start() succeeds
+
+macOS 27's libsystem_kernel starts a work interval instance (work_interval_instance_start()) with work_interval_ctl
+operation 6 and the instance's 96-byte record. xnu-12377 has no such operation and answers ENOTSUP. AppKit's
+concurrent scrolling thread (NSScrollingConcurrentVBLMonitor) starts an instance on every frame of a trackpad scroll
+and aborts when that fails (assertion failure: "!rv"). An app linked against the macOS 26 SDK or later scrolls through
+AppKit's update cycle and never gets there, but one built with an older SDK dies on its first two-finger scroll.
+
+An instance only tells the performance controller how the work goes, and this kernel has no performance controller,
+so accept the operation and do nothing with it. The instance keeps id zero, and libsystem makes no system call for
+work_interval_instance_update() or _finish() of such an instance, so their operations (7 and 8) never arrive.
+---
+diff --git a/bsd/kern/sys_work_interval.c b/bsd/kern/sys_work_interval.c
+index 662bb00..1adbbed 100644
+--- a/bsd/kern/sys_work_interval.c
++++ b/bsd/kern/sys_work_interval.c
+@@ -54,6 +54,10 @@ native_wi_note(const char *what, int error, int kret, uint32_t flags)
+ 	    native_wi_count, proc_selfpid(), name, what, error, kret, flags, (int)task_is_app(current_task()));
+ }
+ 
++/* work_interval_instance_start() of macOS 27's libsystem_kernel: its operation and the size of its record */
++#define WORK_INTERVAL_OPERATION_INSTANCE_START  0x00000006
++#define WORK_INTERVAL_INSTANCE_SIZE             96
++
+ int
+ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+     __unused int32_t *retval)
+@@ -283,6 +287,19 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
+ 
+ 		break;
+ 
++	case WORK_INTERVAL_OPERATION_INSTANCE_START:
++		/*
++		 * An instance tells the performance controller how the work goes, and this kernel has none: take it
++		 * and do nothing. The instance keeps id zero, and libsystem makes no system call for
++		 * work_interval_instance_update() or _finish() of an instance with id zero.
++		 */
++		if (uap->arg == USER_ADDR_NULL || uap->work_interval_id == 0 ||
++		    uap->len < WORK_INTERVAL_INSTANCE_SIZE) {
++			return EINVAL;
++		}
++
++		break;
++
+ 	default:
+ 		return ENOTSUP;
+ 	}
