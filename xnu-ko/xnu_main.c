@@ -1803,14 +1803,16 @@ static int fb_mode_asked(unsigned int v[3])
  * counter odd while the rows are written. fb_mode is taken when read twice running: a write to it is not atomic. */
 struct fb_tail { u64_t seq; unsigned int width, height; };
 static void *fb_thread;
+/* opened in insmod's context and closed by fb_stop(): a kernel thread resolves paths from the initial rootfs, which is
+ * empty after an initramfs switch_root (Arch's mkinitcpio), so an open from the thread itself fails with ENOENT */
+static void *fb_file;
 static int fb_fn(void *arg)
 {
-	void *f = fki_file_open(fb_dump, 1, 0);
+	void *f = fb_file;
 	volatile struct fb_ctl *ctl = (volatile struct fb_ctl *)((unsigned char *)img.region.va + fb_off - FB_CTL_SIZE);
 	struct fb_tail tail = { 0, 0, 0 };
 	unsigned int seen[3] = { 0, 0, 0 }, beat = ctl->present_beat, quiet_ms = 500;
 	(void)arg;
-	if (!f) { logs("xnu: cannot open fb_dump (create the file first)"); return 0; }
 	while (!fki_thread_should_stop()) {
 		unsigned int asked[3], width, height;
 
@@ -1848,8 +1850,16 @@ static int fb_fn(void *arg)
 		tail.seq++;
 		fki_file_pwrite(f, &tail, sizeof(tail), FB_SIZE);
 	}
-	fki_file_close(f);
 	return 0;
+}
+
+static void fb_stop(void)
+{
+	fki_thread_stop(fb_thread);
+	fb_thread = 0;
+	if (fb_file)
+		fki_file_close(fb_file);
+	fb_file = 0;
 }
 
 /*
@@ -2423,8 +2433,13 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 			monitor_cpu = host_cpu;
 		if (xnu_dbg && monitor_cpu >= 0)
 			monitor = fki_thread_start(monitor_fn, 0, monitor_cpu, "xnu-monitor");
-		if (fb_off && fb_dump && fb_dump_ms > 0 && img.region.va)
-			fb_thread = fki_thread_start(fb_fn, 0, monitor_cpu >= 0 ? monitor_cpu : host_cpu, "xnu-fb");
+		if (fb_off && fb_dump && fb_dump_ms > 0 && img.region.va) {
+			fb_file = fki_file_open(fb_dump, 1, 0);
+			if (!fb_file)
+				logs("xnu: cannot open fb_dump (create the file first)");
+			else if (!(fb_thread = fki_thread_start(fb_fn, 0, monitor_cpu >= 0 ? monitor_cpu : host_cpu, "xnu-fb")))
+				fb_stop();
+		}
 	}
 	{
 		u64_t a_kf = macho_sym(&img, "_linux64_kernel_fault");
@@ -2451,7 +2466,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 		if (ferr) {
 			logkv("xnu: the host cannot forward XNU's kernel faults: not starting, err", (u64_t)ferr);
 			fki_thread_stop(monitor); monitor = 0;
-			fki_thread_stop(fb_thread); fb_thread = 0;
+			fb_stop();
 			return ferr;
 		}
 		logs("xnu: kernel faults on XNU addresses go to XNU's vm_fault");
@@ -2512,8 +2527,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 	logkv("xnu: kernel faults forwarded to XNU", kfaults);
 	fki_thread_stop(monitor);
 	monitor = 0;
-	fki_thread_stop(fb_thread);
-	fb_thread = 0;
+	fb_stop();
 	logkv(r ? "xnu: run ended by stage hook, r =" : "xnu: arm_init returned (unexpected), r =", (u64_t)r);
 	return 0;
 }
