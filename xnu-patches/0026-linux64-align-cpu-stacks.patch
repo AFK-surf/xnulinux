@@ -1,0 +1,26 @@
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index 53f9ce5..504def2 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -769,16 +769,17 @@ cpu_stack_alloc(cpu_data_t *cpu_data_ptr)
+ 	vm_offset_t irq_stack = 0;
+ 	vm_offset_t exc_stack = 0;
+ 
+-	kmem_alloc(kernel_map, &irq_stack,
+-	    INTSTACK_SIZE + ptoa(2), KMA_NOFAIL | KMA_PERMANENT | KMA_ZERO |
++	/* Linux checks bit 14 of the exception frame SP. Align the first usable page to 32 KiB. */
++	kernel_memory_allocate(kernel_map, &irq_stack,
++	    INTSTACK_SIZE + ptoa(2), linux64_hook ? 0x7fff : 0, KMA_NOFAIL | KMA_PERMANENT | KMA_ZERO |
+ 	    KMA_GUARD_FIRST | KMA_GUARD_LAST | KMA_KSTACK | KMA_KOBJECT,
+ 	    VM_KERN_MEMORY_STACK);
+ 
+ 	cpu_data_ptr->intstack_top = irq_stack + PAGE_SIZE + INTSTACK_SIZE;
+ 	cpu_data_ptr->istackptr = (void *)cpu_data_ptr->intstack_top;
+ 
+-	kmem_alloc(kernel_map, &exc_stack,
+-	    EXCEPSTACK_SIZE + ptoa(2), KMA_NOFAIL | KMA_PERMANENT | KMA_ZERO |
++	kernel_memory_allocate(kernel_map, &exc_stack,
++	    EXCEPSTACK_SIZE + ptoa(2), linux64_hook ? 0x7fff : 0, KMA_NOFAIL | KMA_PERMANENT | KMA_ZERO |
+ 	    KMA_GUARD_FIRST | KMA_GUARD_LAST | KMA_KSTACK | KMA_KOBJECT,
+ 	    VM_KERN_MEMORY_STACK);
+ 
