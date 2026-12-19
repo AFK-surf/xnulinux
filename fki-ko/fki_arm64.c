@@ -14,10 +14,12 @@
 #include <linux/kprobes.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/pgtable.h>
 #include <linux/preempt.h>
 #include <linux/percpu.h>
 #include <linux/printk.h>
 #include <linux/sched.h>
+#include <linux/sizes.h>
 #include <linux/smp.h>
 #include <linux/uaccess.h>
 #include <linux/delay.h>
@@ -30,6 +32,7 @@
 #include <asm/barrier.h>
 #include <asm/cpufeature.h>
 #include <asm/neon.h>
+#include <asm/pgtable-hwdef.h>
 #include <asm/simd.h>
 #include <asm/stacktrace.h>
 #include <asm/sysreg.h>
@@ -65,6 +68,7 @@ EXPORT_SYMBOL(fki_cpu_id);
 typedef int (*set_memory_fn)(unsigned long addr, int numpages);
 typedef struct page *(*alloc_contig_fn)(unsigned long nr_pages, gfp_t gfp, int nid, nodemask_t *nodemask);
 typedef void (*free_contig_fn)(unsigned long pfn, unsigned long nr_pages);
+typedef int (*pud_alloc_fn)(struct mm_struct *mm, p4d_t *p4d, unsigned long address);
 static alloc_contig_fn p_alloc_contig;
 static free_contig_fn p_free_contig;
 struct cma;
@@ -74,6 +78,9 @@ static bool (*p_cma_release)(struct cma *, const struct page *, unsigned long);
 static set_memory_fn p_set_memory_x, p_set_memory_nx;
 static unsigned long p_stext, p_end;
 static u64 *p_kimage_voffset;
+static struct mm_struct *p_init_mm;
+static pgd_t *p_swapper_pg_dir;
+static pud_alloc_fn p_pud_alloc;
 static int (*p_efi_mem_type)(unsigned long);	/* the firmware's memory map: is the carve-out RAM at all */
 
 static int fki_resolve(void)
@@ -101,6 +108,9 @@ static int fki_resolve(void)
 	p_stext = lookup("_stext");
 	p_end = lookup("_end");
 	p_kimage_voffset = (u64 *)lookup("kimage_voffset");
+	p_init_mm = (struct mm_struct *)lookup("init_mm");
+	p_swapper_pg_dir = (pgd_t *)lookup("swapper_pg_dir");
+	p_pud_alloc = (pud_alloc_fn)lookup("__pud_alloc");
 	p_efi_mem_type = (void *)lookup("efi_mem_type");
 	return p_set_memory_x && p_set_memory_nx ? 0 : -ENOENT;
 }
@@ -858,16 +868,89 @@ void fki_contig_free(struct fki_region *r)
 }
 EXPORT_SYMBOL(fki_contig_free);
 
+/* ---- top foreign window ---- */
+
+static bool fki_window_format_supported(void)
+{
+	u64 tcr;
+
+	if (PAGE_SIZE != SZ_4K)
+		return false;
+	tcr = read_sysreg(tcr_el1);
+	if ((tcr & TCR_TG1_MASK) != TCR_TG1_4K)
+		return false;
+	if ((tcr & TCR_T1SZ_MASK) != TCR_T1SZ(48))
+		return false;
+	if (tcr & BIT_ULL(59))	/* TCR_EL1.DS: 52-bit output addresses with 4K pages (FEAT_LPA2) */
+		return false;
+	return true;
+}
+
 int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa)
 {
-	u64 ttbr1 = read_sysreg(ttbr1_el1) & GENMASK_ULL(47, 1);
-	u64 *l0 = phys_to_virt(ttbr1 & ~0xfffULL);
-	u64 e = READ_ONCE(l0[(va >> 39) & 511]);
+	u64 ttbr1, l0_pa, e;
+	u64 *l0;
+	pgd_t *pgdp;
+	p4d_t *p4dp;
+	unsigned int idx;
+	int err;
 
-	if ((e & 3) != 3)
-		return -ENOENT;
+	if (!l1_va || !l1_pa)
+		return -EINVAL;
+	if (!fki_window_format_supported()) {
+		pr_err("fki: unsupported TTBR1 page-table format (need 4K pages, 4-level 48-bit VA, no LPA2)\n");
+		return -EOPNOTSUPP;
+	}
+	if ((va >> 48) != 0xffffUL)
+		return -EINVAL;
+
+	ttbr1 = read_sysreg(ttbr1_el1) & GENMASK_ULL(47, 1);
+	l0_pa = ttbr1 & ~0xfffULL;
+	l0 = phys_to_virt(l0_pa);
+	idx = (va >> 39) & 511;
+
+	e = READ_ONCE(l0[idx]);
+	if ((e & P4D_TYPE_MASK) == P4D_TYPE_TABLE) {
+		*l1_pa = e & GENMASK_ULL(47, 12);
+		*l1_va = phys_to_virt(*l1_pa);
+		return 0;
+	}
+	if (e != 0)
+		return -EBUSY;
+	if (idx != 511) {
+		pr_err("fki: refusing to allocate TTBR1 L1 table outside top L0 slot (L0[%u])\n", idx);
+		return -EOPNOTSUPP;
+	}
+
+	err = fki_resolve();
+	if (err)
+		return err;
+	if (!p_init_mm || !p_swapper_pg_dir || !p_pud_alloc || !p_kimage_voffset) {
+		pr_err("fki: cannot allocate TTBR1 L1 table: missing init_mm/swapper_pg_dir/__pud_alloc\n");
+		return -EOPNOTSUPP;
+	}
+	if (p_init_mm->pgd != p_swapper_pg_dir ||
+	    ((unsigned long)p_swapper_pg_dir - *p_kimage_voffset) != l0_pa) {
+		pr_err("fki: TTBR1 root %#llx does not match swapper_pg_dir\n", l0_pa);
+		return -EOPNOTSUPP;
+	}
+
+	pgdp = pgd_offset(p_init_mm, va);
+	p4dp = p4d_offset(pgdp, va);
+	if ((unsigned long)p4dp != (unsigned long)p_swapper_pg_dir + idx * sizeof(u64)) {
+		pr_err("fki: swapper_pg_dir p4d offset mismatch for L0[%u]\n", idx);
+		return -EOPNOTSUPP;
+	}
+	err = p_pud_alloc(p_init_mm, p4dp, va);
+	if (err)
+		return err;
+
+	e = READ_ONCE(l0[idx]);
+	if ((e & P4D_TYPE_MASK) != P4D_TYPE_TABLE)
+		return e ? -EBUSY : -EIO;
 	*l1_pa = e & GENMASK_ULL(47, 12);
 	*l1_va = phys_to_virt(*l1_pa);
+	pr_info("fki: Linux allocated L1 table at phys %#llx for TTBR1 L0[%u]\n", *l1_pa, idx);
 	return 0;
 }
 EXPORT_SYMBOL(fki_window_l1);
@@ -1027,16 +1110,36 @@ static void fki_free_alt_stacks(void)
 	}
 }
 
+#define FKI_TCR_DS	BIT_ULL(59)	/* TCR_EL1.DS: 52-bit output addresses with 4K pages (FEAT_LPA2) */
+#define FKI_TCR2_PIE	BIT_ULL(1)	/* TCR2_EL1.PIE: stage 1 permission indirection (FEAT_S1PIE) */
+
 int fki_arch_init(void)
 {
 	int cpu;
 
 	/*
-	 * Two hosts are refused here, before a foreign kernel can be started on them (docs/hosted-service.md, 2.1):
+	 * These hosts are refused here, before a foreign kernel can be started on them (docs/hosted-service.md, 2.1):
 	 * - Linux at EL2, a bare-metal kernel with VHE. The foreign kernel is entered at Linux's own exception level and is
 	 *   built for EL1. kvm-arm.mode=nvhe on the command line keeps Linux at EL1; a guest is always there.
-	 * - no pointer authentication unless software key storage was explicitly selected for rewritten guest code.
+	 * - no pointer authentication unless software key storage was explicitly selected for rewritten guest code. With
+	 *   hardware keys fki_enter() switches them whatever fki_caps() said: without FEAT_PAuth (or with it hidden from this
+	 *   kernel) those registers are an undefined instruction, taken in the kernel with interrupts off on the first entry.
+	 * - 52-bit addresses with 4K pages (FEAT_LPA2). Descriptor bits 9:8 are then output address bits 51:50, where the
+	 *   foreign kernel's descriptors keep their shareability, and with a 52-bit VA Linux's tables have five levels,
+	 *   where fki_window_l1() reads four. arm64.nolva on the command line keeps Linux at 48 bits.
+	 * - stage 1 permission indirection (FEAT_S1PIE), when Linux has turned it on (TCR2_EL1.PIE). PIR_EL1 then decides
+	 *   what the foreign kernel's descriptors allow, by Linux's encoding: the bootstrap window's blocks (UXN, no DBM)
+	 *   are Linux's read-only kernel text there, and the image copy into them faults.
 	 */
+	if (read_sysreg(tcr_el1) & FKI_TCR_DS) {
+		pr_err("fki: this kernel uses 52-bit addresses (FEAT_LPA2) and a foreign kernel's page tables have 48: boot with arm64.nolva\n");
+		return -ENODEV;
+	}
+	if (cpuid_feature_extract_unsigned_field(read_sysreg_s(SYS_ID_AA64MMFR3_EL1), ID_AA64MMFR3_EL1_TCRX_SHIFT) &&
+	    (read_sysreg_s(SYS_TCR2_EL1) & FKI_TCR2_PIE)) {
+		pr_err("fki: stage 1 permission indirection (FEAT_S1PIE) is on, and a foreign kernel's descriptors use the permission bits it reinterprets\n");
+		return -ENODEV;
+	}
 	if (is_kernel_in_hyp_mode()) {
 		pr_err("fki: Linux runs at EL2 (VHE) here and a foreign kernel needs it at EL1: boot with kvm-arm.mode=nvhe, or use a guest\n");
 		return -ENODEV;

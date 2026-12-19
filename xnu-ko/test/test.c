@@ -97,7 +97,8 @@ static unsigned int host_kicked_mask;
 void fki_kick_cpu(int cpu) { if (cpu >= 0 && cpu < 32) host_kicked_mask |= 1u << cpu; }
 void fki_idle_until(fki_u64 deadline, fki_u64 max_ns, const volatile unsigned int *wake) {}
 void fki_yield(void) {}
-void fki_msleep(unsigned int ms) {}
+static unsigned int *host_beat;	/* a word a host program counts in while a helper sleeps */
+void fki_msleep(unsigned int ms) { if (host_beat) ++*host_beat; }
 void fki_icache_flush(unsigned long va, unsigned long size) {}
 static unsigned int pac_rewrite_calls;
 void fki_pac_forget_user_page(const void *shadow) {}
@@ -122,12 +123,19 @@ unsigned long fki_regs_reg(void *regs, unsigned int n) { return 0; }
 void fki_regs_set_pc(void *regs, unsigned long pc) {}
 void fki_regs_set_reg(void *regs, unsigned int n, unsigned long v) {}
 /* no helper thread runs, no network or host calls in a test; the rest as fki_arm64.c answers for an EL0 host's calls */
-void *fki_thread_start(int (*fn)(void *), void *arg, int cpu, const char *name) { return &held; }	/* made, and never run */
+static unsigned int host_woken_mask;
+void *fki_thread_start(int (*fn)(void *), void *arg, int cpu, const char *name) { return (void *)(unsigned long)(cpu + 1); }	/* made, and never run */
 void fki_thread_stop(void *thread) {}
-int fki_thread_should_stop(void) { return 1; }
+static int host_turns;	/* the turns a helper's loop makes when a case runs it itself */
+int fki_thread_should_stop(void) { return host_turns-- <= 0; }
 int fki_fatal_signal_pending(void) { return 0; }
 void fki_thread_wait(const volatile unsigned long *flag) {}
-void fki_thread_wake(void *thread) {}
+void fki_thread_wake(void *thread)
+{
+	unsigned long id = (unsigned long)thread;
+	if (id >= 1 && id <= 32)
+		host_woken_mask |= 1u << (id - 1);
+}
 /*
  * A host file is 1 MB long when opened. Read past that (what was appended after the load, as input_in's records are):
  * host_in, or host_in_err when it is not 0. fki_file_sync answers host_sync and counts the calls.
@@ -145,11 +153,27 @@ long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 of
 	return (long)len;
 }
 long fki_file_sync(void *file) { host_syncs++; return host_sync; }
-long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off) { return -9; }
+static unsigned char *host_out; static unsigned long host_out_len;	/* what was written to a host file, when a case keeps it */
+long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off)
+{
+	if (!host_out || off > host_out_len || len > host_out_len - off) return -9;
+	memcpy(host_out + off, buf, len);
+	return (long)len;
+}
 void fki_file_close(void *file) {}
 long fki_net_send(const void *frame, unsigned long len) { return -19; }
 long fki_net_recv(void *buf, unsigned long len) { return 0; }
 long fki_hostcall(const void *req, unsigned long len, void *reply, unsigned long max) { return -19; }
+/* The host's shared memory, answering as fki_shm.c does (fki.h): what is published, and the withdrawals. */
+static fki_u64 host_shm_pa; static unsigned long host_shm_len; static int host_shm_withdrawn;
+int fki_shm_publish(fki_u64 pa, unsigned long len)
+{
+	if (!len || ((pa | len) & 4095) || len > FKI_SHM_MAX) return -22;
+	if (host_shm_len) return -16;
+	host_shm_pa = pa; host_shm_len = len;
+	return 0;
+}
+void fki_shm_withdraw(void) { host_shm_len = 0; host_shm_withdrawn++; }
 /*
  * The host's byte channels, answering as fki_chan.c does (fki.h). A channel's device is open or not (dev), has written
  * in[] (in_len bytes of it not read yet) and has room for what is written to it in out[] (out_len bytes taken so far).
@@ -234,10 +258,31 @@ unsigned int fki_chan_state(unsigned int n, unsigned long *in, unsigned long *ou
 	return (c->dev ? FKI_CHAN_OPEN : 0) | (c->hup ? FKI_CHAN_HUP : 0);
 }
 unsigned int fki_events(void) { unsigned int e = host_events; host_events = 0; return e; }
-int fki_contig_alloc(unsigned long size, struct fki_region *r) { asked = size; return -12; }
-void fki_contig_free(struct fki_region *r) {}
-int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa) { return -95; }
-void fki_window_set(unsigned long long *slot, fki_u64 desc) {}
+static int contig_ok, contig_frees;
+static unsigned long long *win_l1_ret;
+static int win_l1_err = -95;
+static int win_set_calls;
+int fki_contig_alloc(unsigned long size, struct fki_region *r)
+{
+	asked = size;
+	if (!contig_ok) return -12;
+	/* Only the 4 KB L2 table page is dereferenced by these tests. */
+	void *p = calloc(1, 4096);
+	if (!p) return -12;
+	r->va = p;
+	r->pa = size == 4096 ? 0x40001000ULL : 0x40000000ULL;
+	r->size = size == 4096 ? 4096 : (size + 0x1fffffULL) & ~0x1fffffULL;
+	r->handle = p;
+	return 0;
+}
+void fki_contig_free(struct fki_region *r) { contig_frees++; free(r->handle); }
+int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa)
+{
+	(void)va;
+	if (win_l1_ret) { *l1_va = win_l1_ret; *l1_pa = 0x50000000ULL; return 0; }
+	return win_l1_err;
+}
+void fki_window_set(unsigned long long *slot, fki_u64 desc) { *slot = desc; win_set_calls++; }
 int fki_kmem_alloc(unsigned long size, unsigned long high_va, fki_u64 pa_base, struct fki_region *r) { asked = size; return -12; }
 int fki_kmem_alias(struct fki_region *r, unsigned long va, unsigned long size) { return -95; }
 void fki_kmem_free(struct fki_region *r) {}
@@ -339,19 +384,21 @@ static void sym(const char *name, u64_t value)
 #define FIXUP (2 * PG + 0x100)
 #define EVENTS (2 * PG + 32)		/* linux64_host_events */
 #define PENDING (2 * PG + 0x400)	/* linux64_ipi_pending[LINUX64_CPU_SLOTS] */
+#define KERNEL_DATA_PAGES 5		/* room for linux64_ipi_pending[4096] (16 KB) plus metadata */
+#define KERNEL_SIZE ((2 + KERNEL_DATA_PAGES) * PG)
 #define TARGET (KV + PG)
 static void kernel(u64_t ts_addr, u32_t fixup)
 {
 	const u64_t ptr = 0xffULL << 43 | (TARGET & 0x7ffffffffffULL);	/* a rebase of TARGET, the chain's last */
-	const u32_t ts[4] = { 0, fixup, 3 * PG - 8, 0xffffffff };	/* 4-byte stride; the fixups; the end */
+	const u32_t ts[4] = { 0, fixup, KERNEL_SIZE - 8, 0xffffffff };	/* 4-byte stride; the fixups; the end */
 	struct seg64 *text;
 
 	header(0, 2);	/* MH_EXECUTE */
 	text = seg("__TEXT", 0, 2 * PG, 5);
 	sect(text, "__text", KV + PG, PG, S_ATTR_PURE_INSTRUCTIONS);
 	sect(text, "__thread_starts", ts_addr, sizeof(ts), 0);
-	seg("__DATA", 2 * PG, PG, 3);
-	symtab(3 * PG);
+	seg("__DATA", 2 * PG, KERNEL_DATA_PAGES * PG, 3);
+	symtab(KERNEL_SIZE);
 	sym("_arm_init", TARGET);
 	sym("_linux64_abi_version", KV + PG + 0x100);
 	sym("_linux64_hook", KV + 2 * PG);
@@ -364,7 +411,7 @@ static void kernel(u64_t ts_addr, u32_t fixup)
 	memcpy(file + 0x1000, ts, sizeof(ts));
 	*(u32_t *)(file + PG + 0x100) = LINUX64_ABI_VERSION;
 	*(u64_t *)(file + FIXUP) = ptr | 2ULL << 51;	/* the next one two strides on */
-	*(u64_t *)(file + FIXUP + 8) = *(u64_t *)(file + 3 * PG - 8) = ptr;
+	*(u64_t *)(file + FIXUP + 8) = *(u64_t *)(file + KERNEL_SIZE - 8) = ptr;
 	firmware[0].name = image; firmware[0].data = file; firmware[0].size = st->stroff + st->strsize;
 }
 
@@ -399,6 +446,7 @@ static struct {
 	int cpus; unsigned long ecpus;
 	const char *model, *soc, *gpu, *root_uuid, *boot_uuid, *preboot_uuid, *args;
 	int fb_w, fb_h, vm16k, md0;	/* md0: the root is a RAM disk or a host disk (rd=md0) */
+	int fb_max_w, fb_max_h;		/* the largest mode there is room for, when larger than fb_w x fb_h */
 	const char *serial, *dram_type, *dram_vendor, *disk_medium;
 	unsigned long ecid;
 } want = { 1, 0, "VirtualMac2,1", "Apple Virtual", 0, 0, 0, 0, 0, 1280, 800, 1, 0 };
@@ -635,19 +683,19 @@ static int boot_data(uint64_t image_end)
 	/* /cpus: ml_parse_cpu_topology, pe_identify_machine, kexts/XnuCPU */
 	n = at("/cpus");
 	if (n) {
-		unsigned running = 0, slots[256] = { 0 };
+		unsigned running = 0, slots[LINUX64_CPU_SLOTS] = { 0 };
 
 		CK((int)n->nchildren == want.cpus && want.cpus <= 32, "/cpus has %u CPUs, not %d (XNU's tables hold 32)", n->nchildren, want.cpus);
 		for (c = n->child, i = 0; c; c = c->next, i++) {
-			uint32_t reg = (uint32_t)((host_mpidr ? host_mpidr(i) : (fki_u64)i) & 0xffff);
+			uint32_t reg = (uint32_t)((host_mpidr ? host_mpidr(i) : (fki_u64)i) & LINUX64_MPIDR_AFF_MASK);
 
 			snprintf(path, sizeof(path), "/cpus/cpu%d", i);
 			str(c, path, "name", path + 6);
 			str(c, path, "compatible", "xnulinux,cpu");	/* XnuCPU's IONameMatch */
 			str(c, path, "state", i ? "waiting" : "running");	/* ml_is_boot_cpu: one boot CPU */
 			running += xr_str_eq(xr_prop(c, "state"), "running");
-			u32(c, path, "reg", reg);			/* its MPIDR's Aff1:Aff0: ml_get_cpu_number; XnuCPU reads 4 bytes */
-			CK(!slots[(reg & 0xf) | (reg >> 4 & 0xf0)]++, "%s: its slot in XNU's per-CPU arrays (LINUX64_CPU_SLOT) is another CPU's too", path);
+			u32(c, path, "reg", reg);			/* its MPIDR's Aff2:Aff1:Aff0: ml_get_cpu_number; XnuCPU reads 4 bytes */
+			CK(!slots[LINUX64_CPU_SLOT(reg)]++, "%s: its slot in XNU's per-CPU arrays (LINUX64_CPU_SLOT) is another CPU's too", path);
 			u64(c, path, "timebase-frequency", host_hz);	/* pe_identify_machine: 8 bytes, or 4 */
 			u32(c, path, "cluster-type", want.ecpus >> i & 1 ? 'E' : 'P');
 			p = xr_prop(c, "device_type");
@@ -684,16 +732,24 @@ static int boot_data(uint64_t image_end)
 	fb = xr_ba64(ba, XR_BA_V_BASEADDR);
 	c = n ? xr_lookup(n, "gpu") : 0;
 	if (want.fb_w > 0 && want.fb_h > 0) {
-		const uint64_t bytes = (uint64_t)want.fb_w * want.fb_h * 4;
+		const uint32_t max_w = want.fb_max_w > want.fb_w ? want.fb_max_w : want.fb_w, max_h = want.fb_max_h > want.fb_h ? want.fb_max_h : want.fb_h;
+		const uint64_t bytes = (uint64_t)max_w * max_h * 4, ctl_bytes = 0x40000;
 
 		CK(xr_ba64(ba, XR_BA_V_WIDTH) == (uint64_t)want.fb_w && xr_ba64(ba, XR_BA_V_HEIGHT) == (uint64_t)want.fb_h &&
 		    xr_ba64(ba, XR_BA_V_ROWBYTES) == (uint64_t)want.fb_w * 4 && xr_ba64(ba, XR_BA_V_DEPTH) == 32 && !xr_ba64(ba, XR_BA_V_DISPLAY),
 		    "Video is %llu x %llu, %llu bytes a row, depth %#llx, display %llu: not %d x %d at 32 bits", X(xr_ba64(ba, XR_BA_V_WIDTH)),
 		    X(xr_ba64(ba, XR_BA_V_HEIGHT)), X(xr_ba64(ba, XR_BA_V_ROWBYTES)), X(xr_ba64(ba, XR_BA_V_DEPTH)), X(xr_ba64(ba, XR_BA_V_DISPLAY)),
 		    want.fb_w, want.fb_h);
-		if (place("the framebuffer", fb, bytes, lo, top)) {
+		if (fb > ctl_bytes && place("the display's control words and framebuffer", fb - ctl_bytes, ctl_bytes + bytes, lo, top)) {
 			const unsigned char *px = virt + (fb - phys);
+			const uint32_t *ctl = (const uint32_t *)(px - ctl_bytes), is[8] = { 0x4d424658, max_w, max_h, want.fb_w, want.fb_h, 1, want.fb_w, want.fb_h };
 			uint64_t k;
+
+			CK(!memcmp(ctl, is, sizeof(is)), "the control words are %#x, %u x %u at most, %u x %u @%u asked, %u x %u: not \"XFBM\", %u x %u, %d x %d @1 twice",
+			    ctl[0], ctl[1], ctl[2], ctl[3], ctl[4], ctl[5], ctl[6], ctl[7], max_w, max_h, want.fb_w, want.fb_h);
+			for (k = 8; k < ctl_bytes / 4 && !ctl[k]; k++) ;
+			CK(k == ctl_bytes / 4, "the control words are not 0 after the mode, at word %llu", X(k));
+			CK(fb_pa == fb - ctl_bytes, "fb_pa is %#lx, not the control words' address %#llx", fb_pa, X(fb - ctl_bytes));
 
 			CK(!(fb & 0xfff), "the framebuffer's address %#llx is not on a page", X(fb));
 			for (k = 0; k < bytes && px[k] == ((k & 3) == 3 ? 0xff : 0); k++) ;
@@ -750,7 +806,7 @@ static int insmod(int want, int (*loaded)(void))
 static int rebased(void)
 {
 	const u64_t *d = (const u64_t *)((const char *)img.region.va + FIXUP), want = TARGET + img.slide;
-	int bad = d[0] != want || d[1] != want || d[(PG - 0x100) / 8 - 1] != want;
+	int bad = d[0] != want || d[1] != want || d[(KERNEL_DATA_PAGES * PG - 0x100) / 8 - 1] != want;
 
 	if (bad) printf("test: the three pointers are not TARGET's address in the region\n");
 	return bad;
@@ -776,7 +832,7 @@ static int c_wrap(void)		/* 16 EiB of framebuffer and 16 GiB of RAM: the sum is 
 /* A bare kernel's threaded fixups stay inside the image: -ENOEXEC otherwise */
 static int c_fixup(void)	/* at the region's end: the image, the boot data's room, 1 MB */
 {
-	kernel(KV + 0x1000, 3 * PG + 0x60000 + (1 << 20)); ram_mb = 1; fb_width = 0;
+	kernel(KV + 0x1000, KERNEL_SIZE + 0x60000 + (1 << 20)); ram_mb = 1; fb_width = 0;
 	return insmod(-8, 0);
 }
 static int c_starts(void) { kernel(0x4141414141414000ULL, FIXUP); return insmod(-8, 0); }
@@ -857,7 +913,7 @@ static int entered_right(void)
 	unsigned char hdr[sizeof(struct mh64) + 1024];
 	const struct mh64 *h = (const void *)hdr;
 	struct lc *l = (void *)(hdr + sizeof(*h));
-	int r = boot_data(3 * PG);
+	int r = boot_data(KERNEL_SIZE);
 	const uint64_t *v64 = (const void *)(at + 2 * PG);	/* the kernel's linux64_hook and linux64_slide, */
 	const uint32_t *v32 = (const void *)(at + 2 * PG + 16);	/* its linux64_host_abi_version, linux64_el0 and linux64_el0_caps */
 
@@ -919,6 +975,75 @@ static int c_cpus_max(void)
 }
 static fki_u64 mpidr_dup(int cpu) { return cpu == 2 ? 0x11 : (fki_u64)cpu; }	/* Aff0 17: CPU 1's slot (the low 4 bits) */
 static int c_cpus_slot(void) { small(); host_mpidr = mpidr_dup; cpus = 4; want.cpus = 2; return insmod(0, handed); }
+/* 3x4 multi-cluster SoC with MT=1: Aff2 = cluster (0..2), Aff1 = core (0..3), Aff0 = 0 (old 8-bit slot collided to 4) */
+static fki_u64 mpidr_3x4(int cpu) { return 0x81000000ULL | ((fki_u64)(cpu / 4) << 16) | ((fki_u64)(cpu % 4) << 8); }
+static int cpus_3x4_in_run_bad;
+static void cpus_3x4_in_run(void)
+{
+	int bad = 0;
+
+	/* CPU_START and IPI resolve Aff2 CPUs to the right Linux CPU and reject aliased Aff2 (>= 16) */
+	host_woken_mask = 0;
+	host_kicked_mask = 0;
+	xnu_hook_body(0, LINUX64_CALL_CPU_START, 0x20300ULL, 0xdeadbeefUL);	/* cluster 2, core 3 -> Linux CPU 11 */
+	CK(host_woken_mask == (1u << 11) && cpu_start_arg[11] == 0xdeadbeefUL,
+	    "CPU_START 0x20300 woke mask %#x (arg %#lx), not CPU 11", host_woken_mask, cpu_start_arg[11]);
+	xnu_hook_body(0, LINUX64_CALL_IPI, 0x10200ULL, 0);			/* cluster 1, core 2 -> Linux CPU 6 */
+	CK(host_kicked_mask == (1u << 6), "IPI 0x10200 kicked mask %#x, not CPU 6", host_kicked_mask);
+	/* Aff2=0x11 aliases slot of Aff2=0x01, but cpu_mpidr mismatch must be rejected */
+	host_woken_mask = 0;
+	host_kicked_mask = 0;
+	xnu_hook_body(0, LINUX64_CALL_CPU_START, 0x110200ULL, 0xcafebabeUL);
+	xnu_hook_body(0, LINUX64_CALL_IPI, 0x110200ULL, 0);
+	CK(host_woken_mask == 0 && host_kicked_mask == 0,
+	    "aliased MPIDR 0x110200 woke %#x / kicked %#x, expected neither", host_woken_mask, host_kicked_mask);
+	cpus_3x4_in_run_bad = bad;
+}
+static int cpus_3x4_ops(void)
+{
+	int bad = handed() | cpus_3x4_in_run_bad;
+
+	/* verify every slot round-trips through linux64_mpidr_from_slot and 3x4 gets 12 distinct slots */
+	for (unsigned s = 0; s < LINUX64_CPU_SLOTS; s++) {
+		u64_t m = linux64_mpidr_from_slot(s);
+		CK(LINUX64_CPU_SLOT(m) == s, "slot %#x round-tripped to %#x via MPIDR %#llx", s, LINUX64_CPU_SLOT(m), X(m));
+		if (LINUX64_CPU_SLOT(m) != s) break;
+	}
+	return bad;
+}
+static int c_cpus_3x4(void)
+{
+	small();
+	sym("_linux64_cpu_entry", TARGET);
+	firmware[0].size = st->stroff + st->strsize;
+	host_cpus = 12; host_mpidr = mpidr_3x4; cpus = 12; want.cpus = 12;
+	in_run = cpus_3x4_in_run;
+	return insmod(0, cpus_3x4_ops);
+}
+static fki_u64 mpidr_aff2_edge(int cpu)
+{
+	static const fki_u64 m[4] = { 0x80000000ULL, 0x800f0f0fULL, 0x800a0503ULL, 0x80010000ULL };
+	return m[cpu];
+}
+static int c_cpus_aff2_edge(void) { small(); host_mpidr = mpidr_aff2_edge; cpus = want.cpus = 4; return insmod(0, handed); }
+static fki_u64 mpidr_aff2_dup(int cpu) { return cpu == 2 ? 0x80100000ULL : (0x80000000ULL | ((fki_u64)cpu << 16)); }	/* Aff2=16 wraps to slot 0 */
+static int c_cpus_aff2_dup(void) { small(); host_mpidr = mpidr_aff2_dup; cpus = 4; want.cpus = 2; return insmod(0, handed); }
+static fki_u64 mpidr_el0_non_roundtrip_sec(int cpu)
+{
+	static const fki_u64 m[4] = { 0x80000000ULL, 0x80010200ULL, 0x80001000ULL, 0x80020000ULL };	/* CPU 2: Aff1=16 */
+	return m[cpu];
+}
+static int c_el0_mpidr_non_roundtrip_sec(void)
+{
+	small(); host_caps = FKI_CAP_EL0 | FKI_CAP_PAC; host_mpidr = mpidr_el0_non_roundtrip_sec; cpus = 4; want.cpus = 2;
+	return insmod(0, handed);
+}
+static fki_u64 mpidr_el0_non_roundtrip_boot(int cpu) { (void)cpu; return 0x80000010ULL; }	/* CPU 0: Aff0=16 */
+static int c_el0_mpidr_non_roundtrip_boot(void)
+{
+	small(); host_caps = FKI_CAP_EL0 | FKI_CAP_PAC; host_mpidr = mpidr_el0_non_roundtrip_boot; cpus = 1;
+	return insmod(-22, 0) || strcmp(last_log, "xnu: no usable boot CPU MPIDR") != 0;
+}
 
 /* the names: the model (the product type), the chip's and the GPU's for System Information */
 static int c_names(void)
@@ -997,10 +1122,10 @@ static int synced(void)
 	long long r = 1;
 	int bad = 0;
 
-	xnu_hook_body(LINUX64_CALL_DISK_SYNC, (unsigned long)&r, 0);
+	xnu_hook_body(0, LINUX64_CALL_DISK_SYNC, (unsigned long)&r, 0);
 	CK(r == 0 && host_syncs == 1, "a flush: %lld after %d fsyncs, not 0 after 1", r, host_syncs);
 	host_sync = -5;
-	xnu_hook_body(LINUX64_CALL_DISK_SYNC, (unsigned long)&r, 0);
+	xnu_hook_body(0, LINUX64_CALL_DISK_SYNC, (unsigned long)&r, 0);
 	CK(r == -5 && host_syncs == 2, "a flush whose fsync fails with -EIO: %lld after %d fsyncs", r, host_syncs);
 	return bad;
 }
@@ -1010,7 +1135,7 @@ static int not_synced(void)
 	long long r = 1;
 	int bad = 0;
 
-	xnu_hook_body(LINUX64_CALL_DISK_SYNC, (unsigned long)&r, 0);
+	xnu_hook_body(0, LINUX64_CALL_DISK_SYNC, (unsigned long)&r, 0);
 	CK(r == -6 && host_syncs == 0, "a flush without a disk: %lld after %d fsyncs, not -6 after 0", r, host_syncs);
 	return bad;
 }
@@ -1022,7 +1147,7 @@ static long input_read(void *buf, unsigned long len)
 {
 	struct linux64_buf_req q = { .buf = buf, .len = len, .result = 1 };
 
-	xnu_hook_body(LINUX64_CALL_INPUT_READ, (unsigned long)&q, 0);
+	xnu_hook_body(0, LINUX64_CALL_INPUT_READ, (unsigned long)&q, 0);
 	return (long)q.result;
 }
 static int input_events(void)
@@ -1073,7 +1198,7 @@ static long chan_op(unsigned int chan, unsigned int op, void *buf, unsigned long
 {
 	struct linux64_chan_req q = { .chan = chan, .op = op, .buf = buf, .len = len, .result = 1 };
 
-	xnu_hook_body(LINUX64_CALL_CHAN, (unsigned long)&q, 0);
+	xnu_hook_body(0, LINUX64_CALL_CHAN, (unsigned long)&q, 0);
 	if (state) *state = q;
 	return (long)q.result;
 }
@@ -1081,7 +1206,7 @@ static long console_read(void *buf, unsigned long len)
 {
 	struct linux64_buf_req q = { .buf = buf, .len = len, .result = 1 };
 
-	xnu_hook_body(LINUX64_CALL_CONSOLE_READ, (unsigned long)&q, 0);
+	xnu_hook_body(0, LINUX64_CALL_CONSOLE_READ, (unsigned long)&q, 0);
 	return (long)q.result;
 }
 static int console_typed(void)
@@ -1181,6 +1306,38 @@ static int c_chan(void)
 
 	small(); bad = insmod(0, chan_ops);
 	if (host_chan[1].foreign) { printf("test: the channel XNU left open is still open after the unload\n"); bad = 1; }
+	return bad;
+}
+
+/*
+ * XNU's shared memory (LINUX64_CALL_SHM): the host's answer is the call's result, and what is published when the module
+ * goes is withdrawn.
+ */
+static long shm_op(unsigned long long pa, unsigned long long len)
+{
+	struct linux64_shm_req q = { .pa = pa, .len = len, .result = 1 };
+
+	xnu_hook_body(0, LINUX64_CALL_SHM, (unsigned long)&q, 0);
+	return (long)q.result;
+}
+static int shm_ops(void)
+{
+	long n;
+	int bad = 0;
+
+	CK((n = shm_op(0x80001000ULL, 100)) == -22 && !host_shm_len, "100 bytes: %ld, not -EINVAL", n);
+	CK((n = shm_op(0x80004000ULL, 65536)) == 0 && host_shm_pa == 0x80004000ULL && host_shm_len == 65536, "64 KiB: %ld, the host has %lu bytes at %#llx",
+	    n, host_shm_len, X(host_shm_pa));
+	CK((n = shm_op(0x80020000ULL, 4096)) == -16 && host_shm_pa == 0x80004000ULL, "a second publication: %ld, not -EBUSY", n);
+	host_shm_withdrawn = 0;
+	return bad;
+}
+static int c_shm(void)
+{
+	int bad;
+
+	small(); bad = insmod(0, shm_ops);
+	if (host_shm_len || !host_shm_withdrawn) { printf("test: what XNU published is still there after the unload\n"); bad = 1; }
 	return bad;
 }
 
@@ -1286,6 +1443,57 @@ static int c_abi(void)
 static int c_fb_none(void) { small(); fb_height = want.fb_h = 0; return insmod(0, handed); }
 static int c_fb_odd(void) { small(); fb_width = want.fb_w = 1366; fb_height = want.fb_h = 767; return insmod(0, handed); }
 static int c_fb_neg(void) { small(); fb_width = want.fb_w = -1280; return insmod(0, handed); }
+static int c_fb_room(void)
+{
+	small(); fb_width = want.fb_w = 640; fb_height = want.fb_h = 480; fb_max_width = want.fb_max_w = 800; fb_max_height = want.fb_max_h = 600;
+	return insmod(0, handed);
+}
+static int c_fb_room_less(void) { small(); fb_max_width = 640; fb_max_height = 480; return insmod(0, handed); }
+
+/* the fb_dump thread's turns, run here: fb_mode to the control words, the mode's rows and their tail to the file */
+static int asks(const char *mode, unsigned w, unsigned h, unsigned density)
+{
+	const uint32_t *ctl = (const uint32_t *)((const char *)img.region.va + fb_off - 0x40000);
+
+	snprintf(fb_mode, sizeof(fb_mode), "%s", mode);
+	host_turns = 2; fb_fn(0);
+	if (ctl[3] == w && ctl[4] == h && ctl[5] == density) return 0;
+	printf("test: after fb_mode \"%s\" the mode asked for is %u x %u @%u, not %u x %u @%u\n", mode, ctl[3], ctl[4], ctl[5], w, h, density);
+	return 1;
+}
+static int dumped(void)
+{
+	enum { ROOM = 800 * 600 * 4 };
+	uint32_t *ctl = (uint32_t *)((char *)img.region.va + fb_off - 0x40000), *px = (uint32_t *)((char *)img.region.va + fb_off);
+	struct { uint64_t seq; uint32_t w, h; } tail;
+	int bad = handed();
+
+	host_out_len = ROOM + 16; host_out = calloc(1, host_out_len);
+	for (unsigned k = 0; k < ROOM / 4; k++) px[k] = k * 2654435761u;
+	host_turns = 1; fb_fn(0);
+	memcpy(&tail, host_out + ROOM, 16);
+	CK(tail.seq == 2 && tail.w == 640 && tail.h == 480 && !memcmp(host_out, px, 640 * 480 * 4) && !host_out[640 * 480 * 4],
+	    "the dump's tail is %llu, %u x %u, or its rows are not the 640 x 480 mode's alone", X(tail.seq), tail.w, tail.h);
+	bad |= asks("800x600@2\n", 800, 600, 2) | asks("800x601", 800, 600, 2) | asks("639x480", 800, 600, 2) | asks("800x600@3", 800, 600, 2) |
+	    asks("800", 800, 600, 2) | asks("x600", 800, 600, 2) | asks("", 800, 600, 2) | asks("640x480", 640, 480, 1);
+	memset(host_out + ROOM, 0, 16);
+	ctl[6] = 0; host_turns = 1; fb_fn(0);	/* XnuDisplay between two modes */
+	ctl[6] = 800; ctl[7] = 600; host_beat = &ctl[8]; host_turns = 2; fb_fn(0); host_beat = 0;	/* a host program shows the frames */
+	memcpy(&tail, host_out + ROOM, 16);
+	CK(!tail.seq, "the dump was written between two modes or while a host program shows the frames");
+	host_turns = 3; fb_fn(0);
+	memcpy(&tail, host_out + ROOM, 16);
+	CK(tail.seq == 6 && tail.w == 800 && tail.h == 600 && !memcmp(host_out, px, ROOM), "the dump's tail is %llu, %u x %u, or its rows are not the 800 x 600 mode's",
+	    X(tail.seq), tail.w, tail.h);
+	free(host_out); host_out = 0;
+	return bad;
+}
+static int c_fb_dump(void)
+{
+	small(); fb_width = want.fb_w = 640; fb_height = want.fb_h = 480; fb_max_width = want.fb_max_w = 800; fb_max_height = want.fb_max_h = 600;
+	fb_dump = "dump"; host_files = 1;
+	return insmod(0, dumped);
+}
 static int c_vm4k(void) { small(); vm16k = want.vm16k = 0; return insmod(0, handed); }
 static int c_hz(void) { small(); host_hz = 1000000000; return insmod(0, handed); }	/* Armv8.6's 1 GHz counter */
 static int c_args(void)
@@ -1365,7 +1573,8 @@ static int c_ram_56g_less(void)	/* 1 MB below it: over it with the image and the
  * Mode 3's boot data: build_boot as run_m2b and run_m2b_el0 call it, for an image at its link address in a window that
  * starts on the 2 MiB boundary below it, on memory with a physical address of its own. (Not through xnu_init: the window
  * is at the kernel's own addresses.) The memory behind it is what mode 3 asks the host for without ram_mb: the image, the
- * boot data's room and what the RAM disk, the trust cache and the framebuffer take, each in whole 16 KB pages.
+ * boot data's room and what the RAM disk, the trust cache, the display's control words and the framebuffer take, each in
+ * whole 16 KB pages.
  */
 static unsigned long pages16k(unsigned long n) { return (n + 0x3fff) & ~0x3fffUL; }
 static int c_mode3_data(void)
@@ -1376,7 +1585,7 @@ static int c_mode3_data(void)
 
 	blobs(3 * 4096, 777); cpus = want.cpus = 2;
 	rd_data = firmware[1].data; rd_size = firmware[1].size; tc_data = firmware[2].data; tc_size = firmware[2].size;	/* as xnu_init reads them */
-	head = image_off + image_size + 0x60000 + pages16k(rd_size) + pages16k(tc_size + 8) + pages16k(1280 * 800 * 4);
+	head = image_off + image_size + 0x60000 + pages16k(rd_size) + pages16k(tc_size + 8) + 0x40000 + pages16k(1280 * 800 * 4);
 	region.va = calloc(1, head); region.size = head + (2048UL << 20);
 	ba = build_boot(region.va, 0x8c0000000ULL, region.size, image_off, image_size);
 	entered.arg = (unsigned long)ba;
@@ -1402,6 +1611,61 @@ static int c_mode3_ask_el0(void) { return mode3(1, 4096, -12, M3_HEAD + (4096ULL
 static int c_mode3_56g(void) { return mode3(0, 56 << 10, -22, 0) || said_ram(); }
 static int c_mode3_56g_el0(void) { return mode3(1, 56 << 10, -22, 0) || said_ram(); }
 static int c_mode3_55g(void) { return mode3(0, 55 << 10, -12, M3_HEAD + (55ULL << 30)); }
+static int c_mode3_win_fail(void)
+{
+	unsigned long n = collection();
+
+	firmware[0].name = image; firmware[0].data = file; firmware[0].size = n;
+	mode = 3; ram_mb = 64; fb_width = 0;
+	contig_ok = 1; win_l1_ret = 0; win_l1_err = -95;
+	if (insmod(-95, 0)) return 1;
+	if (win_set_calls != 0 || contig_frees != 2) {
+		printf("test: mode 3 win fail: set=%d frees=%d\n", win_set_calls, contig_frees);
+		return 1;
+	}
+	if (!strstr(last_log, "top window L1 failed, err")) {
+		printf("test: did not report window L1 error: \"%s\"\n", last_log);
+		return 1;
+	}
+	return 0;
+}
+static int c_mode3_win_busy(void)
+{
+	static unsigned long long fake_l1[512];
+	unsigned long n = collection();
+	unsigned idx = ((KV & ~0x1fffffULL) >> 30) & 511;
+
+	firmware[0].name = image; firmware[0].data = file; firmware[0].size = n;
+	mode = 3; ram_mb = 64; fb_width = 0;
+	contig_ok = 1; win_l1_ret = fake_l1;
+	fake_l1[idx] = 0xdeadbeef0003ULL;	/* already used by Linux */
+	if (insmod(-16, 0)) return 1;
+	if (fake_l1[idx] != 0xdeadbeef0003ULL || win_set_calls != 0 || contig_frees != 2) {
+		printf("test: mode 3 win busy: slot=%#llx set=%d frees=%d\n",
+		       fake_l1[idx], win_set_calls, contig_frees);
+		return 1;
+	}
+	return 0;
+}
+static int c_mode3_win_cleanup(void)
+{
+	static unsigned long long fake_l1[512];
+	unsigned idx = ((KV & ~0x1fffffULL) >> 30) & 511;
+
+	fake_l1[idx] = 0x40001000ULL | 3;
+	fake_l1[idx + 1] = 0x60000000ULL | 3;	/* Linux entry we do not own */
+	window_l1 = fake_l1;
+	window_slot = &fake_l1[idx];
+	window_owned[idx] = 1;
+	xnu_cleanup();
+	if (fake_l1[idx] != 0 || fake_l1[idx + 1] != (0x60000000ULL | 3) ||
+	    win_set_calls != 1 || window_l1 != 0 || window_slot != 0) {
+		printf("test: mode 3 cleanup: owned=%#llx linux=%#llx set=%d\n",
+		       fake_l1[idx], fake_l1[idx + 1], win_set_calls);
+		return 1;
+	}
+	return 0;
+}
 
 /* ---- a kernel collection: its entries, its symbols, where it is placed, and what an EL0 host patches in it ---- */
 
@@ -1641,6 +1905,11 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "CPUs told apart by MPIDR affinity 1: each node's reg is its CPU's", c_cpus_aff1 },
 	{ "cpus=64 on a host of 64: the 32 XNU's tables hold", c_cpus_max },
 	{ "a host CPU whose MPIDR has another's slot: the CPUs below it", c_cpus_slot },
+	{ "3x4 multi-cluster MPIDR (Aff2 clusters): 12 distinct slots, CPU_START, IPI and alias rejection", c_cpus_3x4 },
+	{ "MPIDR Aff2 boundary values (up to 0x0f0f0f -> slot 4095): distinct slots and reg values", c_cpus_aff2_edge },
+	{ "a host CPU whose MPIDR Aff2 wraps to an existing slot (Aff2=16): the CPUs below it", c_cpus_aff2_dup },
+	{ "EL0 host: a secondary CPU whose MPIDR does not round-trip through 4+4+4 slot is cut", c_el0_mpidr_non_roundtrip_sec },
+	{ "EL0 host: a boot CPU whose MPIDR does not round-trip through 4+4+4 slot is refused", c_el0_mpidr_non_roundtrip_boot },
 	{ "model, soc_name and gpu_model: in the root, /product and /sgx", c_names },
 	{ "soc_name and gpu_model given empty: no property", c_names_empty },
 	{ "serial, ecid, dram_type, dram_vendor and disk_medium: in the root and /chosen", c_hardware },
@@ -1663,12 +1932,16 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "no input_in: -ENODEV, so XnuInput stops polling", c_input_none },
 	{ "the console's input is what the host wrote to channel 0, which is not XNU's to open", c_console },
 	{ "XNU's channel: bytes each way, a ring that takes part of a write or none, the device closing and opening again", c_chan },
+	{ "XNU's shared memory: published as the host answers, withdrawn with the module", c_shm },
 	{ "the host's events: XNU's channels' only, to XNU's memory at the return of any call on its CPU 0", c_events },
 	{ "a kernel without linux64_host_events is refused, and said", c_no_events },
 	{ "panic sets stop_run, commits stop, kicks other CPUs, and ends subsequent upcalls", c_panic_stops_all },
 	{ "fb_height=0: no framebuffer, no Video, no /arm-io/gpu", c_fb_none },
 	{ "fb_width=-1280: none either", c_fb_neg },
 	{ "a 1366 x 767 framebuffer", c_fb_odd },
+	{ "fb_max_width, fb_max_height: room for an 800 x 600 mode behind a 640 x 480 display", c_fb_room },
+	{ "a largest mode smaller than the display's: the display's", c_fb_room_less },
+	{ "fb_dump: the mode's rows and tail, fb_mode asked of XnuDisplay, nothing written while a host program shows the frames", c_fb_dump },
 	{ "vm16k=0: 4 KB VM pages on the command line", c_vm4k },
 	{ "a 1 GHz counter: timebase-frequency, and the 24 MHz timebase asked of XNU", c_hz },
 	{ "bootargs end the command line, and theirs replace the built-in debug= and serial=", c_args },
@@ -1685,6 +1958,9 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "mode 3, ram_mb of 55 GiB: asked of the host", c_mode3_55g },
 	{ "mode 3, ram_mb of 56 GiB: refused before the host is asked, and said", c_mode3_56g },
 	{ "mode 3 on an EL0 host, ram_mb of 56 GiB: the same", c_mode3_56g_el0 },
+	{ "mode 3: window L1 error fails cleanly and logs errno", c_mode3_win_fail },
+	{ "mode 3: occupied L1 slot fails with -EBUSY and keeps Linux entry", c_mode3_win_busy },
+	{ "mode 3: cleanup clears owned L1 slots and flushes TLB without touching Linux slots", c_mode3_win_cleanup },
 	{ "a kernel collection: its kernel entry found, its segments placed, its symbols looked up", c_kc },
 	{ "EL0 host: the collection's traps and ID register reads patched and no other word; corecrypto's digest and integrity check", c_patch },
 };

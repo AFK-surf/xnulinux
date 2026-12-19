@@ -2,6 +2,7 @@
 /* User space stand-in for <linux/module.h> (see ../test.c): what xnu_main.c uses of the module ABI. */
 #pragma once
 #define module_param(name, type, perm)
+#define module_param_string(name, string, len, perm)
 #define module_init(fn)
 #define module_exit(fn)
 #define MODULE_LICENSE(x)

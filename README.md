@@ -68,6 +68,10 @@ in the boot configuration to provide a custom brand string.
   Linux side (`fki-ko/fki_chan.c`). What is written to `/dev/xnu-chan0` is typed into the hosted console.
   `/dev/xnu-chan1` is the other end of the hosted system's `/dev/xnuchan1` (`kexts/XnuChan`), for one process on
   each side: a ring of bytes each way, and nothing polls either end (the side that waits is woken by the other).
+- **Shared memory**: a driver of the hosted system hands Linux a run of its own memory, and Linux processes map the
+  same pages from `/dev/xnu-shm` (`fki-ko/fki_shm.c`). `kexts/XnuShm` shares 64 KiB that way with the hosted system's
+  sound device, which a player on the host reads ([docs/sound.md](docs/sound.md)): neither kernel is in the path of
+  what the two processes write there.
 - **GPU**: Metal in the hosted macOS runs on `gpu/xnu-cpu-metal` (metal2vulkan over Vulkan). Vulkan reaches the Linux
   host's GPU through the DRM bridge (`kexts/XnuDrm` → host call → `gpu/xnu-drm/xnudrmd` → the Linux render node), using
   Mesa's Venus driver; without a supported DRM bridge backend it falls back to Mesa lavapipe on the CPU.
@@ -100,9 +104,10 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower 
 
 ## Requirements
 
-- An arm64 Linux host with 4K pages and at least 16 GB of RAM (8 GB reserved for the hosted kernel). Hardware PAC
-  (`FEAT_PAuth`) is required by default. See the [hosted service guide](docs/hosted-service.md) for the status of
-  experimental software PAC support. Tested on:
+- An arm64 Linux host with 4 KiB pages, 48-bit virtual addresses (`arm64.nolva` on a kernel that would use
+  `FEAT_LPA2`), stage 1 permission indirection (`TCR2_EL1.PIE`) off, and at least 16 GB of RAM (8 GB reserved for the
+  hosted kernel). Hardware PAC (`FEAT_PAuth`) is required by default. See the
+  [hosted service guide](docs/hosted-service.md) for the status of experimental software PAC support. Tested on:
   - **NVIDIA DGX Spark** (bare-metal Ubuntu 24.04.5 LTS aarch64, Linux `7.0.0-1025-nvidia`; CPU rendering for now).
   - **Apple Silicon Mac (M1 or later)** running an arm64 Linux VM (`krunkit` for GPU access via virtio-gpu Venus, or
     `tart`).
@@ -115,11 +120,14 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower 
 1. `scripts/vm-xnu-build.sh` (on the arm64 Linux host, once): sets up the macOS-DroidVM Linux toolchain and builds XNU
    (`xnu-12377.121.6`) natively on arm64.
 2. `scripts/vm-xnu-rebuild.sh`: applies `xnu-patches/`, builds the kernel and `kexts/`, and links the kernel collection
-   (`/lib/firmware/xnu/kc.bin`) with Apple's kexts from macOS 27.2's kernelcache (`scripts/kclink`), when that is at
+   (`/lib/firmware/xnu/kc.bin`) with Apple's kexts from macOS 27.3's kernelcache (`scripts/kclink`), when that is at
    `~/w/dvm/out/kc/kc27.bin`; without it no collection is linked. It comes from Apple's IPSW:
-   `python3 scripts/apple-kc/im4p.py URL ~/w/dvm/out/kc/kc27.bin`, the URL in `~/w/dvm/configs/macos-27.2-26B123.json`.
+   `python3 scripts/apple-kc/im4p.py URL ~/w/dvm/out/kc/kc27.bin`, the URL in `scripts/apple-kc/macos.json`.
+   `XNU_ASSERTIONS=0 scripts/vm-xnu-rebuild.sh` builds the kernel without `assert()`, read-write lock owner records and
+   proc reference backtraces (`xnu-patches/options/no-assertions.patch`): system calls, faults and process creation
+   cost less, and a kernel bug shows later and with less to go by.
    To link that collection without building anything, `scripts/apple-kc/link.sh`, on the machine that runs `xnu.ko`,
-   takes a kit of the built kernel and kexts and macOS 27.2's kernelcache, read from Apple's IPSW
+   takes a kit of the built kernel and kexts and macOS 27.3's kernelcache, read from Apple's IPSW
    ([docs/free-kc.md](docs/free-kc.md)).
 3. `scripts/mk-macvm-disk.sh` (on the Mac): turns a macOS VM disk made by Apple's installer into the hosted system's disk
    and copies it into the Linux VM.
@@ -129,7 +137,8 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower 
    `scripts/xnulinux-boot.sh` (on the arm64 Linux host): builds `fki.ko` and `xnu.ko` against the running kernel, brings
    up the network (and the GPU bridge when there is a render node) and boots the hosted system. Its console is
    `scripts/xnu-console.sh`, its screen `tools/hosted/fb2png.py`, input `tools/hosted/xnu-input.py`, and live WebRTC
-   stream `tools/hosted/xnu-stream.py`. On a bare-metal
+   stream `tools/hosted/xnu-stream.py`; `tools/hosted/xnu-vt` puts it on a virtual terminal of the host's own display
+   ([docs/display.md](docs/display.md)). On a bare-metal
    host (such as a DGX Spark), set the carve-out (`mem=`, `carve_base=`, `carve_mb=`) to fit the machine's physical
    memory layout; its GPU needs virglrenderer installed before `xnudrmd` is built (`tools/dgx-spark/README.md`), or
    `GPU=off`.

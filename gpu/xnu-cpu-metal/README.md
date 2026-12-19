@@ -50,6 +50,9 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
   Chrome then falls back to software for everything. Without one Dawn logs "Failed to find vendor id" and goes on.
 - NVIDIA's shader compiler (580.178.04) ends the host's render worker on one comparison of metal2vulkan's flat-grid
   kernels (ANGLE's index conversion); `patches/metal2vulkan/0007` asks the same question another way.
+- WindowServer's framebuffers are protected surfaces (`IOSurfaceProtectionOptions`) while protected video plays:
+  `IOSurfaceLock` succeeds and `IOSurfaceGetBaseAddress` is NULL. The device draws into such a surface through the
+  bridge's user client, which maps its pages into the process (`kexts/XnuDrm`, method 5).
 - A texture's swizzle (its descriptor's, or a view's) reaches metal2vulkan: ANGLE reads a depth texture as
   `(d, 0, 0, 1)` through a view swizzled `(red, zero, zero, one)`, where the unswizzled read is Metal's `(d, d, d, 1)`.
 - A GLSL sampler array indexed by a loop's variable is, in ANGLE's Metal shader, an array of texture and sampler

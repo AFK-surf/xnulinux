@@ -94,8 +94,10 @@ int fki_random_wait(void);
 int fki_contig_alloc(unsigned long size, struct fki_region *r);
 void fki_contig_free(struct fki_region *r);
 /*
- * The top foreign window: the L1 table that Linux's TTBR1 L0 entry for va points to. A foreign kernel may
- * own L1 entries Linux leaves empty in that table; fki_window_set installs one (then a full TLB flush).
+ * The top foreign window: the L1 table that Linux's TTBR1 L0 entry for va points to. On a 4K, 4-level (48-bit)
+ * TTBR1 host, if the top L0 entry (index 511) is empty, fki_window_l1() asks Linux to allocate and install that
+ * PUD/L1 table; Linux owns the table permanently (at most one 4 KiB page) and later loads reuse it. A foreign
+ * kernel may own L1 entries Linux leaves empty in that table; fki_window_set installs one (then a full TLB flush).
  */
 int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa);
 void fki_window_set(unsigned long long *slot, fki_u64 desc);

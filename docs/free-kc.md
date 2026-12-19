@@ -14,7 +14,7 @@ their install names change (otherwise their first page fails validation in every
 
 | Kext | From | Built as |
 |---|---|---|
-| XNU, `XnuCPU`, `XnuDisk`, `XnuDrm`, `XnuChan`, `XnuEthernet` | this repository | as for macOS (`vm-xnu-rebuild.sh`) |
+| XNU, `XnuCPU`, `XnuDisk`, `XnuDrm`, `XnuChan`, `XnuShm`, `XnuEthernet` | this repository | as for macOS (`vm-xnu-rebuild.sh`) |
 | `com.apple.kec.corecrypto` | xnulinux (`kexts/free/corecrypto`: Mbed TLS behind the corecrypto interface, `docs/corecrypto.md`) | |
 | `com.apple.kec.amfi` | PureDarwin's permissive AMFI stub | |
 | `com.apple.kec.pthread` | PureDarwin (Apple's libpthread kext) | |
@@ -23,8 +23,11 @@ their install names change (otherwise their first page fails validation in every
 | `com.apple.kext.triggers` | Apple open-source `autofs-322` (CDDL-1.0 / APSL-2.0) | |
 | `com.apple.filesystems.nfs` | Apple open-source `NFS-343.100.5` (APSL-2.0 / BSD; NFSv2/v3/v4.0 client VFS) | |
 
-Every kext is compiled from source as arm64e with this kernel's own compile flags (`scripts/free-kc/kcc.py`), and
-linked into the collection by `scripts/kclink` the way xnulinux's own kexts are.
+Every kext compiled by `scripts/free-kc/kcc.py` (including the free corecrypto kext) is built from source as arm64e with
+this kernel's compile flags except for the ISA target flags in `scripts/darwin-target-flags.txt`, and linked into the
+collection by `scripts/kclink` the way xnulinux's own kexts are. That target file applies only to those `kcc.py`-built
+kexts and the Darwin Venus build (`gpu/venus/build-darwin.sh`); kexts built with `build-native-kext.py`, XNU itself, and
+the rest of the Metal stack are unchanged, so the kernel itself may still require a newer CPU.
 
 Nothing of Apple's is read to make it. `kclink` links kexts into an existing collection, so `scripts/free-kc/mk-template.py`
 first makes an empty one: an `MH_FILESET` with the kernel's segments at the addresses in `scripts/free-kc/layout.json`
@@ -65,7 +68,7 @@ Apple's kexts from their own copy of macOS into a collection of their own, and c
    SHA-256, the kexts to keep, the pointers to rebind and AMFI's platform version.
 2. On the machine that runs `xnu.ko` (python3, and `lzfse` for Apple's LZFSE: `apt install lzfse`), run
    `apple-kc-kit/scripts/apple-kc/link.sh apple-kc-kit` for the release kit, or `scripts/apple-kc/link.sh KIT`
-   from the checkout for a locally built kit. It reads macOS 27.2's `kernelcache.release.vma2` straight from Apple's IPSW (its URL
+   from the checkout for a locally built kit. It reads macOS 27.3's `kernelcache.release.vma2` straight from Apple's IPSW (its URL
    is in `kit.json`; only that member is downloaded, with HTTP range requests), links the collection with
    `scripts/kclink` and installs it as `/lib/firmware/xnu/kc-apple.bin`. A second argument gives the
    kernelcache instead: an IPSW or its URL, the IM4P, the kernelcache file of an installed macOS (an IMG4), or that

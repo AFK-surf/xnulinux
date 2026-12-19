@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # In the VM, after scripts/vm-xnu-rebuild.sh: the kit a user links Apple's kexts with on their own machine
 # (scripts/apple-kc/link.sh), so that what is distributed holds nothing of Apple's:
-#   KIT/kernel.macho     the hosted kernel, as vm-xnu-rebuild.sh linked it (its segment slots fit macOS 27.2's collection)
+#   KIT/kernel.macho     the hosted kernel, as vm-xnu-rebuild.sh linked it (its segment slots fit macOS 27.3's collection)
 #   KIT/kexts/NAME/      the kexts of ours in the collection (out/k27/natives.txt: xnulinux's own kexts and the NFS client
 #                        built from Apple's open sources, scripts/free-kc/lib.sh), the objects and the description
 #                        scripts/kclink links them from
@@ -31,16 +31,17 @@ natives=(); for l in "${lines[@]}"; do [ -n "$l" ] && natives+=("$l"); done
 rm -rf "$KIT"; mkdir -p "$KIT/kexts"
 cp "$DVM/out/k27/kernel-k27.macho" "$KIT/kernel.macho"
 [ -e /lib/firmware/xnu/kc-free.bin ] && cp /lib/firmware/xnu/kc-free.bin "$KIT/kc-free.bin"
-python3 - "$DVM" "$KIT" "$KC_SHA" \
-	"$(git -C "$POC" rev-parse HEAD 2>/dev/null || echo unknown)" "${AMFI_PLATFORM:-26}" "${natives[@]}" -- \
+python3 - "$DVM" "$KIT" "$KC_SHA" "$POC" \
+	"$(git -C "$POC" rev-parse HEAD 2>/dev/null || echo unknown)" "${AMFI_PLATFORM:-27}" "${natives[@]}" -- \
 	$(grep -v '^#' "$POC/scripts/apple-kc/keep.txt") -- $(grep -v '^#' "$POC/scripts/apple-kc/rebind.txt") <<'PY'
 import json, shutil, sys
 from pathlib import Path
-dvm, kit, kc_sha, poc_rev, amfi = sys.argv[1:6]
-rest = sys.argv[6:]
+dvm, kit, kc_sha, poc, poc_rev, amfi = sys.argv[1:7]
+rest = sys.argv[7:]
 natives, rest = rest[:rest.index('--')], rest[rest.index('--') + 1:]
 keep, rebind = rest[:rest.index('--')], rest[rest.index('--') + 1:]
 kit = Path(kit)
+macos = json.loads(Path(poc, 'scripts/apple-kc/macos.json').read_text())   # the macOS build the kit is for
 specs = []
 for path in natives:
     spec = json.loads(Path(path).read_text())
@@ -63,8 +64,8 @@ seen = set()
 keep = [k for k in keep if k and not (k in seen or seen.add(k))]
 (kit / 'kit.json').write_text(json.dumps({
     'kernelcache_sha256': kc_sha,
-    'kernelcache': "macOS 27.2 (26B123) kernelcache.release.vma2, unpacked from its IM4P",
-    'ipsw': json.loads(Path(dvm, 'configs/macos-27.2-26B123.json').read_text())['ipsw']['url'],
+    'kernelcache': f"macOS {macos['version']} ({macos['build']}) {macos['member']}, unpacked from its IM4P",
+    'ipsw': macos['ipsw'],
     'xnulinux_rev': poc_rev,
     'amfi_platform': int(amfi),
     'keep': keep,

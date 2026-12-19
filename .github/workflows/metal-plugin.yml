@@ -12,6 +12,7 @@ name: metal-plugin
       - gpu/xnu-cpu-metal/**
       - gpu/venus/**
       - gpu/xnu-drm/**
+      - scripts/darwin-target-flags.txt
 permissions:
   contents: read
 jobs:

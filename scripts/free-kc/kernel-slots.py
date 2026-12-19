@@ -3,18 +3,22 @@
 """The kernel's segment slots inside the kernel collection, from numbers alone (layout.json): macOS-DroidVM's
 k27/segaddrs.sh, the -segaddr list the kernel is linked with, for a host that has no Apple kernelcache.
 
-    kernel-slots.py LAYOUT.json KERNEL.macho [--write k27/segaddrs.sh]
+    kernel-slots.py LAYOUT.json KERNEL.macho [--write k27/segaddrs.sh] [--kernelcache KERNELCACHE]
 
-The slots follow the kernel's size. With macOS 27.2's kernelcache scripts/vm-xnu-rebuild.sh has k27/kc27-layout.py work
-them out again after every kernel build. Without it nothing did: the kernel was linked with the segaddrs.sh
-macOS-DroidVM commits, which is for its own kernel, and with xnu-patches __TEXT_EXEC is larger than its slot there. The
-linker lays it over __KLD and __LAST without a word, and scripts/free-kc/build.sh ends in kclink's "segments __TEXT_EXEC
-and __PRELINK_INFO overlap".
+The slots follow the kernel's size: scripts/vm-xnu-rebuild.sh links each kernel first without slots (an empty
+segaddrs.sh, __TEXT,__cstring still in __TEXT), has this script measure it, and links it again at the slots written,
+never at fixed ones a grown kernel no longer fits. (macOS-DroidVM's
+k27/kc27-layout.py, which did this from the kernelcache itself, puts the kernel's __TEXT at the fixed offset 0x4000: it
+refuses a kernelcache whose first segment is larger, as 27.3's is.)
 
-The placement is kc27-layout.py's: __TEXT_EXEC ends where __KLD starts, __KLDDATA, __DATA and __BOOTDATA end where the
-kernelcache's __BOOTDATA ends, and a segment that grows has MARGIN of room. What it reads from the kernelcache is four
-offsets (layout.json's kernel_slots) and the top-level segments mk-template.py builds its collection from. The file written
-is the one kc27-layout.py writes, byte for byte, so the kernel is the same with the kernelcache and without. Nothing is
+--kernelcache KERNELCACHE says whether layout.json is of that kernelcache (every number in it read back from it) and
+stops when it is not: the numbers are one macOS build's, and a kernel laid out by another build's would link without a
+word and not boot.
+
+The placement is kc27-layout.py's, but for the __TEXT: __TEXT_EXEC ends where __KLD starts, __KLDDATA, __DATA and __BOOTDATA end where the
+kernelcache's __BOOTDATA ends, and a segment that grows has MARGIN of room. What it takes from the kernelcache is four
+offsets (layout.json's kernel_slots) and the top-level segments mk-template.py builds its collection from. The file
+written is the one kc27-layout.py wrote for the same kernelcache, byte for byte (its comment line aside). Nothing is
 written, and the exit status is 1, for a kernel that does not fit.
 """
 import json, struct, sys
@@ -27,13 +31,63 @@ MOVE = '-Wl,-rename_section,__TEXT,__cstring,__TEXT_EXEC,__cstring'   # the kern
 EMPTY = ['__PRELINK_DATA', '__PRELINK_INFO', '__PLK_TEXT_EXEC', '__PLK_DATA_CONST', '__PLK_LLVM_COV', '__PLK_LINKEDIT']
 ORDER = ('__TEXT', '__DATA_CONST', '__LASTDATA_CONST', '__TEXT_EXEC', '__KLD', '__LAST', '__KLDDATA', '__DATA', '__BOOTDATA')
 
-args = [a for a in sys.argv[1:] if a != '--write']
-write = Path(args.pop(sys.argv.index('--write') - 1)) if '--write' in sys.argv else None
-layout, kernel = json.loads(Path(args[0]).read_text()), Path(args[1]).read_bytes()
+import argparse
+
+
+class Once(argparse.Action):
+    """An option given once: a repeated one is an error, not the last one's."""
+    def __call__(self, parser, namespace, value, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            parser.error(f'{option_string} given twice')
+        setattr(namespace, self.dest, Path(value))
+
+
+parser = argparse.ArgumentParser(usage='kernel-slots.py LAYOUT.json KERNEL.macho [--write k27/segaddrs.sh] [--kernelcache KERNELCACHE]')
+parser.add_argument('layout', type=Path)
+parser.add_argument('kernel', type=Path)
+parser.add_argument('--write', action=Once)
+parser.add_argument('--kernelcache', action=Once)
+opts = parser.parse_args()
+write, kernelcache = opts.write, opts.kernelcache
+layout, kernel = json.loads(opts.layout.read_text()), opts.kernel.read_bytes()
 num = lambda s: int(s, 16)   # noqa: E731
 up = lambda v: -(-v // PAGE) * PAGE   # noqa: E731
 top = {name: (num(off), num(off) + num(size)) for name, off, size, _, _ in layout['segments']}
 slot = {name: num(off) for name, off in layout['kernel_slots'].items()}
+# layout.json says what it says: the segments the collection has, in their order, and the kernel's __LINKEDIT after the
+# collection's own header-sized part of it (the skeleton's __LINKEDIT holds the kernel's alone)
+if [n for n, *_ in layout['segments']] != ['__TEXT', '__PRELINK_TEXT', '__DATA_CONST', '__TEXT_EXEC', '__PRELINK_INFO', '__DATA', '__LINKEDIT']:
+    sys.exit(f'{opts.layout}: the segments are not the collection\'s (__TEXT, __PRELINK_TEXT, __DATA_CONST, __TEXT_EXEC, __PRELINK_INFO, __DATA, __LINKEDIT)')
+if set(layout['kernel_slots']) != {'__LASTDATA_CONST', '__KLD', '__LAST', '__BOOTDATA_END'}:
+    sys.exit(f'{opts.layout}: kernel_slots has {sorted(layout["kernel_slots"])}')
+linkedit_at, linkedit_size = next((num(o), num(z)) for n, o, z, _, _ in layout['segments'] if n == '__LINKEDIT')
+if num(layout['kernel_linkedit']) - linkedit_at != linkedit_size:
+    sys.exit(f'{opts.layout}: kernel_linkedit is not where the skeleton\'s __LINKEDIT ends ({linkedit_at + linkedit_size:#x})')
+
+if kernelcache:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'kclink'))
+    from macho import Image
+    buf = kernelcache.read_bytes()
+    kc = Image(buf)
+    base = kc.segments[0].vmaddr
+    entry = {n: off for n, _, off in kc.entries}['com.apple.kernel']
+    inner = {s.name: s for s in Image(buf, entry).segments}
+    seen = {'segments': [(s.name, s.vmaddr - base, s.vmsize, s.initprot) for s in kc.segments if s.name != '__LINKEDIT']
+            + [('__LINKEDIT', next(s.vmaddr - base for s in kc.segments if s.name == '__LINKEDIT'), linkedit_size, 1)],
+            'kernel_header': inner['__TEXT'].vmaddr - base,
+            'kernel_slots': {'__LASTDATA_CONST': inner['__LASTDATA_CONST'].vmaddr - base, '__KLD': inner['__KLD'].vmaddr - base,
+                             '__LAST': inner['__LAST'].vmaddr - base,
+                             '__BOOTDATA_END': inner['__BOOTDATA'].vmaddr - base + inner['__BOOTDATA'].vmsize},
+            'kernel_linkinfo': (inner['__LINKINFO'].vmaddr - base, inner['__LINKINFO'].vmsize),
+            'kernel_linkedit': inner['__LINKEDIT'].vmaddr - base}
+    want = {'segments': [(n, num(o), num(z), p) for n, o, z, p, _ in layout['segments']],
+            'kernel_header': num(layout['kernel_header']), 'kernel_slots': {n: num(v) for n, v in layout['kernel_slots'].items()},
+            'kernel_linkinfo': tuple(map(num, layout['kernel_linkinfo'])), 'kernel_linkedit': num(layout['kernel_linkedit'])}
+    hexed = lambda v: ({k: hexed(x) for k, x in v.items()} if isinstance(v, dict) else [hexed(x) for x in v] if isinstance(v, (list, tuple))
+                       else hex(v) if isinstance(v, int) else v)   # noqa: E731
+    wrong = [f'{k}: layout.json {hexed(want[k])}, kernelcache {hexed(seen[k])}' for k in want if want[k] != seen[k]]
+    if wrong:
+        sys.exit(f'{kernelcache}: layout.json is of another kernelcache:\n  ' + '\n  '.join(wrong))
 
 # the kernel's segment sizes, with __TEXT,__cstring counted where MOVE puts it (a kernel linked without it has it in __TEXT)
 ours, off, cstring = {}, 32, 0
@@ -74,11 +128,11 @@ for name in ORDER:
 if ours.get('__LINKINFO', 0) > linkinfo_size: bad.append('__LINKINFO')
 if place['__KLDDATA'] < top['__PRELINK_INFO'][0] + 0x100000: bad.append('the prelink info (less than 1 MiB left)')
 if bad:
-    sys.exit(f'{args[1]}: no room in the collection for {", ".join(bad)}')
+    sys.exit(f'{str(opts.kernel)}: no room in the collection for {", ".join(bad)}')
 if write:
     o = up(place['__BOOTDATA'] + need['__BOOTDATA'])
     write.write_text('\n'.join([
-        '# -segaddr list for linking the kernel into the kc27 fileset KC (generated by k27/kc27-layout.py; offsets from the KC header page)',
+        '# -segaddr list for linking the kernel into the kc27 fileset KC (generated by scripts/free-kc/kernel-slots.py; offsets from the KC header page)',
         f'KB={KB:#x}', f'echo -n "{MOVE} "', 'a() { printf -- "-Wl,-segaddr,%s,0x%x " "$1" $((KB + $2)); }', '{',
         ' '.join(f'a {name} {place[name]:#x};' for name in ORDER + ('__PRELINK_TEXT',)),
         f'o={o:#x}; for n in {" ".join(EMPTY)}; do a $n $o; o=$((o+{PAGE:#x})); done', f'a __LINKINFO {linkinfo:#x}',

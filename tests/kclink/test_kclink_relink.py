@@ -102,6 +102,10 @@ class Natives(unittest.TestCase):
         bad_o.pointer(bad_vt, 24, bad_kf)
         self.assertIn("slots [0, 1] of Sub's vtable are not Base's",
                       self.refused('--native', self.w.native(SPEC_ONE, [base_o]), self.w.native(sub_spec, [bad_o])))
+        # a spec that counts fewer slots than the base has (a superclass that grew) is refused, whatever the slots hold
+        few_spec = dict(SPEC_TWO, vtable={'class': 'Sub', 'base': 'Base', 'base_kext': ONE, 'slots': 1})
+        self.assertIn("the spec says Base's vtable has 1 slots, this collection's has 2",
+                      self.refused('--native', self.w.native(SPEC_ONE, [base_o]), self.w.native(few_spec, [sub_o])))
 
     def test_auth_ptr_and_refgrps_preserve_pac_fixups(self):
         """(__DATA, __auth_ptr) and (__DATA_CONST, __auth_ptr) land in __DATA_CONST,__auth_ptr with full PAC fixup

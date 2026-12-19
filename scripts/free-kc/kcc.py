@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Compile a kext's sources as relocatable arm64e objects with the hosted kernel's own compile flags (its compile records
-in the k27 object tree), as macOS-DroidVM's build-native-kext.py does for xnulinux's own kexts, but for third-party kext
-sources: no -Werror, per-kext includes, defines and flags, and two views of the kernel headers:
+"""Compile a kext's sources as relocatable arm64e objects with the hosted kernel's compile flags (its compile records
+in the k27 object tree), overriding any -mcpu=/-march= with scripts/darwin-target-flags.txt so kexts compiled by
+kcc.py (including the free corecrypto kext) share the same ISA target as gpu/venus/build-darwin.sh. As macOS-DroidVM's
+build-native-kext.py does for xnulinux's own kexts, but without -Werror, with per-kext includes, defines and flags, and
+two views of the kernel headers:
 
   default      the kernel's own (its include paths and XNU_KERNEL_PRIVATE), for sources written against xnu's tree
   --kext-view  what a kext sees: this kernel's Kernel.framework (Headers, PrivateHeaders; scripts/free-kc/build.sh makes
@@ -22,6 +24,11 @@ from concurrent.futures import ThreadPoolExecutor
 DVM = Path(os.environ.get('DVM', Path.home() / 'w/dvm'))
 NETINC = Path(os.environ.get('NETINC', Path(__file__).resolve().parents[2] / 'build/netinc'))   # TargetConditionals.h (vm-xnu-rebuild.sh)
 KF = Path(os.environ.get('KERNEL_FRAMEWORK', DVM / 'out/x12377/build/xnu/k27h-dst/System/Library/Frameworks/Kernel.framework/Versions/A'))
+_FLAGS = Path(__file__).resolve().parents[1] / 'darwin-target-flags.txt'
+_LINES = _FLAGS.read_text().splitlines() if _FLAGS.is_file() else []
+if len(_LINES) != 1 or not _LINES[0].split():
+    sys.exit(f'{_FLAGS}: missing, empty, or not a single line')
+TARGET_FLAGS = _LINES[0].split()
 tree = DVM / 'out/x12377/build/xnu/k27-obj/DEVELOPMENT_ARM64_BCM2837'
 p = argparse.ArgumentParser()
 p.add_argument('out'); p.add_argument('sources', nargs='+')
@@ -57,10 +64,11 @@ def one(src):
         elif a.kext_view and v.startswith('-D') and v[2:].split('=')[0] in INTERNAL: pass
         elif a.macos and v.startswith('--target=') and '-ios' in v: cmd.append(v.replace('-ios', '-macos'))
         elif a.macos and v.startswith('-mios-version-min='): cmd.append('-mmacos-version-min=' + v.split('=')[1])
+        elif v.startswith(('-march=', '-mcpu=')): pass
         elif v not in ('-MD', '-MMD', '-MP', '-g', '-Werror') and not v.startswith('-W'): cmd.append(v)
         i += 1
     # the kext's own headers first (they may shadow the kernel's copies of the same family headers)
-    extra = [f'-I{d}' for d in a.inc] + [f'-D{d}' for d in a.defs] + a.cflag + (a.cxxflag if kind == 'cpp' else []) + ['-w'] + [x for d in a.after for x in ('-idirafter', d)]
+    extra = [f'-I{d}' for d in a.inc] + [f'-D{d}' for d in a.defs] + TARGET_FLAGS + a.cflag + (a.cxxflag if kind == 'cpp' else []) + ['-w'] + [x for d in a.after for x in ('-idirafter', d)]
     if a.kext_view:   # the kernel's own include paths are gone: the headers a kext builds against (Kernel.framework of this kernel)
         extra += [f'-I{KF}/PrivateHeaders', f'-I{KF}/Headers', '-idirafter', str(DVM / 'out/k27/xnu/EXTERNAL_HEADERS'), '-idirafter', str(NETINC), '-D__startup_func=', '-DDRIVER_PRIVATE', '-DNeXT']
     cmd[1:1] = extra

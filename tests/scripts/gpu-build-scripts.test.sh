@@ -112,4 +112,23 @@ EOF
   check "build-darwin.sh makes its Python environment with the user's uv" called '^uv venv .* venv$'
   check '... installs into it with that uv, and goes on to the download' [ "$(grep -c '^uv pip install' "$T/calls")$(grep -c '^reached the download' "$T/calls")" = 11 ]
 fi
+
+# ---- gpu/venus/build-darwin.sh: cross-file target options for arm64 and arm64e (stops at lipo before /usr/bin/clang)
+mkdir -p "$T/w4/venv/bin"
+ln -s "$PY" "$T/w4/venv/bin/python3"
+cp "$T/bin/tar" "$T/bin/patch" "$T/bin/meson" "$T/bin/ninja" "$T/w4/venv/bin/"
+printf '#!/bin/sh\nexit 0\n' > "$T/w4/venv/bin/nm"
+printf '#!/bin/sh\necho "lipo $*" >> "$T/calls"; exit 9\n' > "$T/w4/venv/bin/lipo"
+chmod +x "$T/w4/venv/bin/nm" "$T/w4/venv/bin/lipo"
+echo "TARBALL of mesa" > "$T/w4/mesa-26.3.1.tar.xz"
+: > "$T/calls"
+W=$T/w4 /bin/bash "$P/gpu/venus/build-darwin.sh" > "$T/out" 2>&1; s=$?
+check 'build-darwin.sh runs meson setup for arm64 and arm64e up to lipo' \
+  eval '[ $s = 9 ] && called "^meson setup mesa/build-arm64 " && called "^meson setup mesa/build-arm64e "'
+check '... cross-arm64.txt and cross-arm64e.txt share generic + armv8.2-a+aes+sha2+pauth via [constants]/[built-in options]' \
+  eval "grep -Fq \"target_args = ['-mcpu=generic', '-march=armv8.2-a+aes+sha2+pauth']\" \"\$T/w4/cross-arm64.txt\" &&
+        grep -Fq \"target_args = ['-mcpu=generic', '-march=armv8.2-a+aes+sha2+pauth']\" \"\$T/w4/cross-arm64e.txt\" &&
+        grep -qx 'c_args = target_args' \"\$T/w4/cross-arm64.txt\" &&
+        grep -qx 'cpp_args = target_args' \"\$T/w4/cross-arm64e.txt\" &&
+        grep -qx 'objc_args = target_args' \"\$T/w4/cross-arm64e.txt\""
 finish

@@ -32,10 +32,13 @@ None of it is Apple's, and every artifact comes with its source.
 | kernel command line | `vm-install-fki-service.sh` | | `mem=`, `nokaslr`, `log_buf_len=`; the carve-out (`carve_base`, `carve_mb`) sized for each host model |
 | on Mac hosts | `scripts/krun-vm.sh`, `install-krun-agent.sh`, krunkit (Apache-2.0) | | the Linux VM with virtio-gpu Venus; a launchd agent keeps it running |
 
-The host Linux is a stock arm64 distribution kernel (Ubuntu 24.04 is tested) with 4K pages. Linux must run at
-EL1 (`kvm-arm.mode=nvhe` on a DGX Spark). The default mode requires hardware PAC (`FEAT_PAuth`). Experimental
-software PAC is opt-in on hosts without it. Integration with the EL0 executable-page mapping lifecycle is pending,
-and a full macOS desktop boot remains unverified.
+The host Linux is a stock arm64 distribution kernel (Ubuntu 24.04 is tested). It must use 4 KiB pages and 48-bit virtual
+addresses (`arm64.nolva` on a kernel that would use `FEAT_LPA2`). Linux must run at EL1, not as a bare-metal VHE kernel
+at EL2 (`kvm-arm.mode=nvhe` on a DGX Spark). The default mode requires hardware PAC (`FEAT_PAuth`), and `fki.ko` refuses
+to load at EL2 or, outside software PAC mode, without PAC. Experimental software PAC is opt-in on hosts without it.
+Integration with the EL0 executable-page mapping lifecycle is pending, and a full macOS desktop boot remains
+unverified. The module rejects active 52-bit addressing (`TCR_EL1.DS`) or stage 1 permission indirection
+(`TCR2_EL1.PIE`). It reads `TCR2_EL1` only on CPUs that implement it.
 
 ### 2.2 The kernel kit
 
@@ -45,12 +48,12 @@ and a full macOS desktop boot remains unverified.
 | File | What |
 |---|---|
 | `kernel.macho` | XNU `xnu-12377.121.6` with `xnu-patches/`, built from source (APSL-2.0). It links no Apple binaries: compiler-rt's kext-PGO functions are stubbed. |
-| `kexts/NAME/` | our kexts as arm64e objects plus the description `kclink` links them from (`XnuCPU`, `XnuDisk`, `XnuDrm`, `XnuChan`, display, input, ethernet...) |
+| `kexts/NAME/` | our kexts as arm64e objects plus the description `kclink` links them from (`XnuCPU`, `XnuDisk`, `XnuDrm`, `XnuChan`, `XnuShm`, display, input, ethernet...) |
 | `kc-free.bin` | the PureDarwin kernel collection (`scripts/free-kc/build.sh`). It is the same byte for byte whether or not any Apple kernelcache is visible to the build. |
 | `kit.json` | for `link.sh`: the sha256 of the one kernelcache it links against and Apple's IPSW URL for it, the Apple kexts to keep (`scripts/apple-kc/keep.txt`), the pointers to rebind, AMFI's platform version |
 | `scripts/apple-kc/{link.sh,im4p.py}`, `scripts/kclink/{kclink,kextld,macho}.py`, `scripts/kc-amfi-platform.py` | the user-side linker and scripts (GPL-2.0-only), included in the release archive |
 
-The kernel's segment slots are laid out for one macOS build (today 27.2, `26B123`, `kernelcache.release.vma2`). Each
+The kernel's segment slots are laid out for one macOS build (today 27.3, `26C62`, `kernelcache.release.vma2`; `scripts/apple-kc/macos.json`). Each
 macOS build we support gets its own kit, and `link.sh` refuses any other kernelcache. The release runner reads
 the kernelcache to place the kernel's segments, records its SHA-256 and removes the temporary file before packaging.
 The released kit contains the source-built components and the linker.
@@ -120,7 +123,7 @@ Apple's installer (`tart` or another Virtualization.framework installer).
    ```
    /opt/xnulinux/kit/scripts/apple-kc/link.sh /opt/xnulinux/kit
    ```
-   It downloads only `kernelcache.release.vma2` from Apple's macOS 27.2 IPSW (HTTP range requests, about 81 MB, not the
+   It downloads only `kernelcache.release.vma2` from Apple's macOS 27.3 IPSW (HTTP range requests, about 81 MB, not the
    whole IPSW) and checks its sha256 against `kit.json`. It then links the Apple kexts the kit names (31, 72 with their dependencies) with our kernel
    and kexts using `scripts/kclink`, and installs the result as `/lib/firmware/xnu/kc-apple.bin`. The adjacent
    `kc-apple.bin.corecrypto.sha256` holds the SHA-256 of corecrypto's loaded segments before EL0 instruction patching.
@@ -145,7 +148,7 @@ Apple's installer (`tart` or another Virtualization.framework installer).
 4. **macOS updates.** The user's disk and kernel collection must come from the builds the kit supports. When we
    ship a kit for a new macOS build, the user reruns step 1 (`link.sh` with the new kit) and step 2. Until then,
    macOS's Software Update must stay off: an updated disk will not match the kernel collection. If the disk's build is
-   older than the kernelcache's, set `AMFI_PLATFORM` (default 26; `scripts/kc-amfi-platform.py`) when running
+   older than the kernelcache's, set `AMFI_PLATFORM` (default 27, the 27.3 disk's; `scripts/kc-amfi-platform.py`; 26 for a 27.0.1 disk) when running
    `link.sh`.
 
 ## 5. Not ready yet

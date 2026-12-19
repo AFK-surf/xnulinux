@@ -17,6 +17,9 @@
 //   2 unmap(map id)
 //   3 setCaps(blob)
 //   4 guestBlob(user address, size) -> (GEM handle, resource id)   the task's pages, wired (XNUDRM_GUEST_BLOB)
+//   5 surfaceMap(surface id) -> (user address, size, first plane's offset)   the pages of a surface IOSurface gives the
+//                                                            process no address for (a protected one)
+//   6 surfaceUnmap(user address)
 // A guest blob's pages stay wired after its GEM_CLOSE, or its client's close, until the host holds none of them.
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
@@ -177,6 +180,10 @@ class AGXDeviceUserClient : public IOUserClient {
 	unsigned fNBlobs = 0;
 	IOReturn doGuestBlob(IOExternalMethodArguments *a);
 	Wiring *takeBlob(uint64_t handle);
+	IOMemoryMap **fSurfaces = nullptr;
+	unsigned fNSurfaces = 0;
+	IOReturn doSurfaceMap(IOExternalMethodArguments *a);
+	IOReturn doSurfaceUnmap(IOExternalMethodArguments *a);
 public:
 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) override;
 	IOReturn clientClose() override;
@@ -478,6 +485,49 @@ IOReturn AGXDeviceUserClient::doGuestBlob(IOExternalMethodArguments *a)
 	return kIOReturnSuccess;
 }
 
+// The accelerator (kexts/XnuCpuMetal) finds the surface: this kext is also in the collection without IOSurface.
+IOReturn AGXDeviceUserClient::doSurfaceMap(IOExternalMethodArguments *a)
+{
+	IOService *sv = getProvider();
+	if (!sv) return kIOReturnNotAttached;
+	unsigned slot = 0;
+	IOLockLock(fLock);
+	for (; slot < fNSurfaces && fSurfaces[slot]; slot++) ;
+	if (slot == fNSurfaces) {
+		unsigned nn = fNSurfaces ? fNSurfaces * 2 : 16;
+		IOMemoryMap **m = (IOMemoryMap **)IOMallocZeroData(nn * sizeof(*m));
+		if (m) {
+			if (fSurfaces) { memcpy(m, fSurfaces, fNSurfaces * sizeof(*m)); IOFreeData(fSurfaces, fNSurfaces * sizeof(*m)); }
+			fSurfaces = m; fNSurfaces = nn;
+		}
+	}
+	IOMemoryMap *map = nullptr;
+	uint64_t offset = 0;
+	IOReturn ret = slot < fNSurfaces ? sv->callPlatformFunction("XnuSurfaceMap", false, fTask,
+	    (void *)a->scalarInput[0], &map, &offset) : kIOReturnNoMemory;
+	if (ret == kIOReturnSuccess) {
+		fSurfaces[slot] = map;
+		a->scalarOutput[0] = map->getAddress();
+		a->scalarOutput[1] = map->getLength();
+		a->scalarOutput[2] = offset;
+	}
+	IOLockUnlock(fLock);
+	return ret;
+}
+
+IOReturn AGXDeviceUserClient::doSurfaceUnmap(IOExternalMethodArguments *a)
+{
+	IOMemoryMap *map = nullptr;
+	IOLockLock(fLock);
+	for (unsigned i = 0; i < fNSurfaces && !map; i++) {
+		if (fSurfaces[i] && fSurfaces[i]->getAddress() == a->scalarInput[0]) { map = fSurfaces[i]; fSurfaces[i] = nullptr; }
+	}
+	IOLockUnlock(fLock);
+	if (!map) return kIOReturnBadArgument;
+	map->release();
+	return kIOReturnSuccess;
+}
+
 // What the Metal device can do (a blob the Metal plugin makes and reads: gpu/xnu-cpu-metal, XcmCaps), kept on the service
 // the client was opened on as the property "XnuMetalCaps". The first process to open the GPU after a boot (WindowServer)
 // leaves it here once it has the device; a process that starts later takes it from the registry and does not wait for
@@ -509,6 +559,8 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethod
 	case 2: if (a->scalarInputCount != 1) return kIOReturnBadArgument; return doUnmap(a);
 	case 3: return doSetCaps(a);
 	case 4: if (a->scalarInputCount != 2 || a->scalarOutputCount != 2) return kIOReturnBadArgument; return doGuestBlob(a);
+	case 5: if (a->scalarInputCount != 1 || a->scalarOutputCount != 3) return kIOReturnBadArgument; return doSurfaceMap(a);
+	case 6: if (a->scalarInputCount != 1) return kIOReturnBadArgument; return doSurfaceUnmap(a);
 	}
 	return kIOReturnUnsupported;
 }
@@ -519,6 +571,7 @@ IOReturn AGXDeviceUserClient::clientClose()
 	for (unsigned i = 0; i < fNSlots; i++) {
 		if (fSlots[i].map) { slotDrop(fSlots[i].map, fSlots[i].md, fSlots[i].alias, fSlots[i].groups); fSlots[i] = (Slot){}; }
 	}
+	for (unsigned i = 0; i < fNSurfaces; i++) OSSafeReleaseNULL(fSurfaces[i]);
 	IOLockUnlock(fLock);
 	if (fClient) {
 		xnudrm_hdr r;
@@ -540,6 +593,7 @@ void AGXDeviceUserClient::free()
 {
 	if (fSlots) IOFreeData(fSlots, fNSlots * sizeof(Slot));
 	if (fBlobs) IOFreeData(fBlobs, fNBlobs * sizeof(Blob));
+	if (fSurfaces) IOFreeData(fSurfaces, fNSurfaces * sizeof(*fSurfaces));
 	if (fLock) IOLockFree(fLock);
 	IOUserClient::free();
 }

@@ -1,0 +1,42 @@
+From: xnulinux
+Subject: [PATCH] linux64: memory of a driver's for processes of the host's to map
+
+A driver hands the host a run of its own wired memory (linux64_shm_publish: LINUX64_CALL_SHM), and processes of the
+host map the same frames from the host's device. What the two sides keep in it is theirs: neither kernel reads it or
+is told of a write.
+---
+diff --git a/bsd/kern/linux64_host.c b/bsd/kern/linux64_host.c
+--- a/bsd/kern/linux64_host.c
++++ b/bsd/kern/linux64_host.c
+@@ -20,6 +20,7 @@
+  *   XnuChan      linux64_chan_open, linux64_chan_close, a byte channel to a process of the host's, and the host's
+  *                linux64_chan_read, linux64_chan_write, events for it (linux64_host_events_take)
+  *                linux64_chan_state
++ *   XnuShm       linux64_shm_publish                   memory of a driver's for processes of the host's to map
+  */
+ #include <sys/param.h>
+ #include <sys/systm.h>
+@@ -149,6 +150,23 @@
+ 	}
+ 	linux64_call(LINUX64_CALL_HOSTCALL, &q);
+ 	return q.result;
++}
++
++/*
++ * Shared memory (linux64/linux64_abi.h): len bytes at physical address pa, wired and in one run, for processes of the
++ * host's to map until the system stops. Once, and the memory is never freed. 0 or a negative errno of the host's.
++ */
++long linux64_shm_publish(uint64_t pa, uint64_t len);
++long
++linux64_shm_publish(uint64_t pa, uint64_t len)
++{
++	struct linux64_shm_req q = { .pa = pa, .len = len, .result = -L64_ENXIO };
++
++	if (linux64_hook == 0) {
++		return -L64_ENXIO;
++	}
++	linux64_call(LINUX64_CALL_SHM, &q);
++	return (long)q.result;
+ }
+ 
+ /*

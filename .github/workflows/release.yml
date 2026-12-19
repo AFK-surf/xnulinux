@@ -32,11 +32,13 @@ jobs:
           mkdir -p "$(dirname "$dvm")"
           git clone -q https://github.com/Droid-VM/macOS-DroidVM "$dvm"
           git -C "$dvm" checkout -q 524d27bf57ae92375aa39e3a81e11727c08973ff
-          ipsw=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["ipsw"]["url"])' \
-            "$dvm/configs/macos-27.2-26B123.json")
+          macos() { python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' scripts/apple-kc/macos.json "$1"; }
           reference=$(mktemp -d)
           trap 'rm -rf "$reference"' EXIT
-          python3 scripts/apple-kc/im4p.py "$ipsw" "$reference/kc27.bin"
+          python3 scripts/apple-kc/im4p.py "$(macos ipsw)" "$reference/kc27.bin" "$(macos member)"
+          # the kernel's slots and the AMFI rebind are for this one kernelcache: another one is no build of this kit
+          [ "$(sha256sum "$reference/kc27.bin" | cut -d' ' -f1)" = "$(macos kernelcache_sha256)" ] ||
+            { echo "the kernelcache of $(macos ipsw) is not the one scripts/apple-kc/macos.json names" >&2; exit 1; }
           KERNELCACHE_FOR_KIT="$reference/kc27.bin" bash scripts/vm-xnu-build.sh > "$RUNNER_TEMP/build.log" 2>&1 ||
             { tail -80 "$RUNNER_TEMP/build.log"; exit 1; }
           digest=$(sha256sum "$reference/kc27.bin")

@@ -5,6 +5,9 @@ name: tools
 on:
   push:
   pull_request:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   tests:
     runs-on: ubuntu-24.04
@@ -12,3 +15,12 @@ jobs:
       - uses: actions/checkout@v4
       - name: The tools' tests
         run: python3 -m unittest discover -s tests/tools -v
+  xnu-vt:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build xnu-vt
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libdrm-dev libvulkan-dev
+          make -C tools/hosted/xnu-vt CFLAGS='-O2 -Werror'

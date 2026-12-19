@@ -55,7 +55,7 @@ def check(path, expected=None):
 
 
 native = {p.stem: json.loads(p.read_text())['bundle'] for p in Path('kexts').glob('*/*.json')}
-free = policy['FREE_KC_ENTRIES'] | {native[name] for name in ('XnuCPU', 'XnuDisk', 'XnuDrm', 'XnuChan', 'XnuEthernet')}
+free = policy['FREE_KC_ENTRIES'] | {native[name] for name in ('XnuCPU', 'XnuDisk', 'XnuDrm', 'XnuChan', 'XnuShm', 'XnuEthernet')}
 native.update(policy['NFS'])
 files = {name: Path(name).read_bytes() for name in policy['KIT_SCRIPTS']}
 files.update({'kernel.macho': macho(2), 'kc-free.bin': macho(12, sorted(free))})

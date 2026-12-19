@@ -1,4 +1,4 @@
-# Apple's kexts the hosted macOS keeps from macOS 27.2's kernelcache (bundle IDs, one per line), with every kext they
+# Apple's kexts the hosted macOS keeps from macOS 27.3's kernelcache (bundle IDs, one per line), with every kext they
 # depend on (scripts/kclink/kclink.py --keep)
 com.apple.security.AppleImage4
 com.apple.driver.AppleMobileFileIntegrity

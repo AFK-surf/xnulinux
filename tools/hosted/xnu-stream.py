@@ -6,7 +6,7 @@ The screen is read where xnu.ko dumps it (fb_dump; give xnu.ko fb_dump_ms=16 and
 host (H.264 or VP8) and pushed to one browser; input comes back on a data channel and goes to XnuInput (input_in), as
 tools/hosted/xnu-input.py writes it. macOS takes no part: no Screen Sharing, no capture in the guest.
 
-    xnu-stream.py [--fb /dev/shm/xnu-fb.raw] [--screen 1280x800] [--input /var/tmp/xnu-input] [--fps 60]
+    xnu-stream.py [--fb /dev/shm/xnu-fb.raw] [--input /var/tmp/xnu-input] [--fps 60]
                   [--http 127.0.0.1:8555] [--media-port 8556] [--advertise 127.0.0.1] [--codec h264|vp8] [--kbps 8000]
                   [--turn-server HOST:PORT --turn-secret-file PATH [--turn-local HOST:PORT]]
 
@@ -27,9 +27,9 @@ A modifier is let go when the browser no longer reports it down or the page lose
 takes the keyboard away never sends the key-up). Shortcuts the browser or the viewer's system keeps for itself (Command-W,
 Command-Tab) do not reach the page.
 
-When xnu.ko writes the 8-byte seqlock counter at offset width*height*4 in fb_dump (odd while writing, even when complete),
-reads are retried until the counter matches before and after the copy and is even so torn frames are not pushed; on older
-xnu.ko dumps without that trailer, frames are read directly from the mmap (an occasional torn frame is possible).
+The dump ends with 16 bytes: a 64-bit counter (odd while xnu.ko writes the rows), then the width and the height of the
+display's mode, whose rows start the file. The stream is in that mode and follows it when it changes (xnu.ko's fb_mode).
+The dump stands still while a host program shows the frames itself (tools/hosted/xnu-vt --output gpu).
 
 Not done yet: the pointer's image (macOS gives it as a layer of its own, which is not in the dump: the page shows the
 browser's pointer, so it moves at once). The page connects again by itself when the streamer or the hosted system restarts.
@@ -150,6 +150,17 @@ class Input:
 
 
 KEEP = []
+
+
+def dump_mode(path):
+    """The display's mode in xnu.ko's dump, (width, height); None while the dump has none."""
+    with open(path, 'rb') as f:
+        size = os.fstat(f.fileno()).st_size
+        if size < 16:
+            return None
+        f.seek(size - 16)
+        _, w, h = struct.unpack('<QII', f.read(16))
+    return (w, h) if w and h and w * h * 4 <= size - 16 else None
 
 
 def turn_credentials(secret_file, ttl=600):
@@ -274,39 +285,32 @@ class Session:
 
     def frames(self):
         """Poll the framebuffer dump every 2 ms so sparse keystrokes/clicks push immediately, while capping
-        continuous pushes at --fps (plus a keepalive every 0.5 s while the screen is still). When xnu.ko writes
-        the 8-byte seqlock at offset size (odd while writing, even when complete), retry torn reads."""
+        continuous pushes at --fps (plus a keepalive every 0.5 s while the screen is still). A frame is one whose
+        counter is even and the same before and after the copy. The session ends when the display changes its mode:
+        the page connects again, to an encoder of the new size."""
         a, size = self.a, self.a.width * self.a.height * 4
         f = open(a.fb, 'rb')
-        fsize = os.fstat(f.fileno()).st_size
-        mm = mmap.mmap(f.fileno(), size + 8 if fsize >= size + 8 else size, access=mmap.ACCESS_READ)
+        mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        tail = len(mm) - 16
         last, last_seq, last_push, poll, min_gap = None, 0, 0.0, 0.002, 1.0 / a.fps
         while not self.closed:
             t = time.monotonic()
-            if len(mm) < size + 8 and os.fstat(f.fileno()).st_size >= size + 8:
-                mm.close()
-                mm = mmap.mmap(f.fileno(), size + 8, access=mmap.ACCESS_READ)
             since = t - last_push
             cur = None
-            if len(mm) >= size + 8:
-                for _ in range(6):
-                    s1 = struct.unpack_from('<Q', mm, size)[0]
-                    if s1 == 0:
-                        cur = mm[:size]
-                        break
-                    if s1 & 1:
-                        time.sleep(0.0005)
-                        continue
-                    if s1 == last_seq and last is not None and since <= 0.5:
-                        break
-                    buf = mm[:size]
-                    s2 = struct.unpack_from('<Q', mm, size)[0]
-                    if s1 == s2:
-                        cur, last_seq = buf, s1
-                        break
+            for _ in range(6):
+                s1, w, h = struct.unpack_from('<QII', mm, tail)
+                if s1 & 1:
                     time.sleep(0.0005)
-            else:
-                cur = mm[:size]
+                    continue
+                if (w, h) != (a.width, a.height):
+                    self.close()
+                if s1 == last_seq and last is not None and since <= 0.5:
+                    break
+                buf = mm[:size]
+                if struct.unpack_from('<Q', mm, tail)[0] == s1:
+                    cur, last_seq = buf, s1
+                    break
+                time.sleep(0.0005)
             self.reads += 1
             if cur is not None and ((cur != last and since >= min_gap) or since > 0.5):
                 last, last_push = cur, t
@@ -658,7 +662,7 @@ def serve(a, argv, token=None):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-    p.add_argument('--fb', default='/dev/shm/xnu-fb.raw'); p.add_argument('--screen', default='1280x800')
+    p.add_argument('--fb', default='/dev/shm/xnu-fb.raw')
     p.add_argument('--input', default='/var/tmp/xnu-input'); p.add_argument('--fps', type=int, default=60)
     p.add_argument('--http', default='127.0.0.1:8555'); p.add_argument('--media-port', type=int, default=8556)
     p.add_argument('--advertise', default='127.0.0.1'); p.add_argument('--host-ip', default='')
@@ -669,9 +673,10 @@ def main():
     a = p.parse_args()
     if a.turn_server and not a.turn_secret_file:
         sys.exit('--turn-server requires --turn-secret-file')
-    a.width, a.height = (int(v) for v in a.screen.split('x'))
-    if os.path.getsize(a.fb) < a.width * a.height * 4:
-        sys.exit('%s is smaller than a %s screen: is the hosted system up, with xnu.ko fb_dump=%s?' % (a.fb, a.screen, a.fb))
+    mode = dump_mode(a.fb)
+    if not mode:
+        sys.exit('%s has no frame: is the hosted system up, with xnu.ko fb_dump=%s?' % (a.fb, a.fb))
+    a.width, a.height = mode
     a.host_ip = resolve_host_ip(a)
     _load_gst()
     if a.worker:
