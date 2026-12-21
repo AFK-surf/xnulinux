@@ -11,8 +11,10 @@
 #        xnulinux-boot.sh stop       end it (the disk synced first)
 #   with a start: --disk PATH (the disk, over any DISK); any other argument is an error, and so is one beside stop
 #
-# Configuration: /etc/xnulinux.conf, then $MAC_CONF (/var/tmp/mac.conf, written by mk-macvm-disk.sh: ROOT_UUID, BOOT_UUID), then the
-# environment:
+# Configuration, weakest first: the environment, /etc/xnulinux.conf, then $MAC_CONF (/var/tmp/mac.conf, written by
+# mk-macvm-disk.sh: ROOT_UUID, BOOT_UUID). A plain assignment in either file replaces an inherited value; the defaults
+# below (${NAME:-value}) only fill an unset or empty one, except TRUSTCACHE, where empty means none. --disk overrides
+# DISK from all of them.
 #   DISK (/var/tmp/mac.img)  RAM_MB (7900)  BOOTARGS  INPUT_IN (/var/tmp/xnu-input)
 #   FB_DUMP (/var/tmp/xnu-fb.raw)  KEYSTORE (/var/tmp/xnu-keystore.bin)  TRUSTCACHE (xnu/trustcache-mac.bin; empty: none)
 #   IMAGE (xnu/kc.bin: the kernel collection under /lib/firmware)  GPU (auto|off|remote, with GPU_REMOTE=host:port: gpu/xnu-m2v-remote)  CPUS (1: the hosted system's CPUs, 32 at most)  XNU_ARGS (more xnu.ko parameters)
