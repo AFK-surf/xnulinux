@@ -174,6 +174,8 @@ void fki_kick_cpu(int cpu);
  * fn should loop on !fki_thread_should_stop() and sleep with fki_msleep().
  */
 void *fki_thread_start(int (*fn)(void *), void *arg, int cpu, const char *name);
+/* The same on the CPUs that are not the foreign kernel's (outside cpu_list), or on any when there is none. */
+void *fki_thread_start_host(int (*fn)(void *), void *arg, const char *name);
 void fki_thread_stop(void *thread);
 int fki_thread_should_stop(void);
 /*

@@ -126,6 +126,32 @@ void *fki_thread_start(int (*fn)(void *), void *arg, int cpu, const char *name)
 }
 EXPORT_SYMBOL(fki_thread_start);
 
+void *fki_thread_start_host(int (*fn)(void *), void *arg, const char *name)
+{
+	struct task_struct *t;
+	cpumask_var_t mask;
+	int i;
+
+	if (!alloc_cpumask_var(&mask, GFP_KERNEL))
+		return NULL;
+	cpumask_copy(mask, cpu_online_mask);
+	for (i = 0; i < cpu_list_n; i++)
+		if (cpu_list[i] >= 0 && cpu_list[i] < nr_cpu_ids)
+			cpumask_clear_cpu(cpu_list[i], mask);
+	t = kthread_create(fn, arg, "%s", name);
+	if (!IS_ERR(t) && cpu_list_n && !cpumask_empty(mask) && set_cpus_allowed_ptr(t, mask)) {
+		kthread_stop(t);
+		t = NULL;
+	}
+	free_cpumask_var(mask);
+	if (IS_ERR_OR_NULL(t))
+		return NULL;
+	get_task_struct(t);
+	wake_up_process(t);
+	return t;
+}
+EXPORT_SYMBOL(fki_thread_start_host);
+
 void fki_thread_stop(void *thread)
 {
 	if (thread) {

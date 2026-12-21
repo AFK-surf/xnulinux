@@ -746,8 +746,7 @@ static int dk_worker_fn(void *arg)
 static void dk_workers_start(void)
 {
 	int ncpus = fki_num_cpus();
-	int host_base = cpus < ncpus ? cpus : ncpus - 1;
-	int host_span = cpus < ncpus ? ncpus - cpus : 1;
+	int spare = ncpus - cpus;
 
 	dk_work_pending = 0;
 	for (unsigned i = 0; i < DISK_ASYNC_SLOTS; i++)
@@ -756,8 +755,9 @@ static void dk_workers_start(void)
 	if (!dk_file)
 		return;
 	for (int w = 0; w < DISK_ASYNC_WORKERS; w++) {
-		int cpu = host_base + (w % host_span);
-		void *t = fki_thread_start(dk_worker_fn, 0, cpu, "xnu-disk");
+		/* never on a CPU of XNU's by choice: Linux runs there only at XNU's calls into the host */
+		void *t = spare > 0 ? fki_thread_start(dk_worker_fn, 0, cpus + w % spare, "xnu-disk") :
+				      fki_thread_start_host(dk_worker_fn, 0, "xnu-disk");
 		if (t)
 			dk_workers[dk_worker_count++] = t;
 	}
@@ -803,8 +803,9 @@ static long disk_async_submit(struct linux64_disk_op *q)
 	if (q->op == LINUX64_DISK_OP_WRITE && q->len)
 		x_memcpy(dk_bounce[i], q->buf, (unsigned long)q->len);
 	xnu_disk_events = FKI_EVENT_DISK;
-	__atomic_store_n(&dk_slots[i].state, DK_SLOT_PENDING, __ATOMIC_RELEASE);
+	/* counted before it can be taken: a running worker's decrement must not come first */
 	__atomic_add_fetch(&dk_work_pending, 1, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&dk_slots[i].state, DK_SLOT_PENDING, __ATOMIC_RELEASE);
 	for (int w = 0; w < dk_worker_count; w++)
 		fki_thread_wake(dk_workers[w]);
 	q->slot = i;
@@ -825,7 +826,8 @@ static long disk_async_complete(struct linux64_disk_op *q)
 		return -11;	/* -EAGAIN: still running on host worker */
 	if (state != DK_SLOT_DONE)
 		return -22;
-	res = s->res;
+	/* -EAGAIN means a live slot here: a finished worker's own is -EIO, or XNU would wait on the slot freed below */
+	res = s->res == -11 ? -5 : s->res;
 	if (s->op == LINUX64_DISK_OP_READ && res > 0 && q->buf) {
 		unsigned long n = (unsigned long)res < (unsigned long)q->len ? (unsigned long)res : (unsigned long)q->len;
 		x_memcpy(q->buf, dk_bounce[q->slot], n);

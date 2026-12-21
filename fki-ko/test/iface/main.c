@@ -379,6 +379,14 @@ static void t_cpus(void)
 		}
 		fki_thread_stop(th);	/* (it has returned by itself: allowed) */
 	}
+	w = (struct where){ .cpu = -1 };
+	th = fki_thread_start_host(where_fn, &w, "ifacetest");
+	until(&w.done, 1000);
+	for (c = 0; c < cpus_n && w.cpu != cpus[c]; c++)
+		;
+	CHECK(th && is_cpu(w.cpu) && (!cpus_n || c == cpus_n), "fki_thread_start_host() ran its thread on Linux's CPU %d, which is %s",
+	      w.cpu, !cpus_n ? "any (no cpu_list)" : c == cpus_n ? "none of cpu_list's" : "one of the FOREIGN kernel's");
+	fki_thread_stop(th);
 	err = fki_bind_cpu(ncpu);
 	CHECK(err == -EINVAL, "fki_bind_cpu(%d) = %d", ncpu, err);
 	for (c = 0; c < ncpu && !is_cpu(map(c)); c++)
