@@ -23,7 +23,7 @@
 #ifndef _LINUX64_ABI_H_
 #define _LINUX64_ABI_H_
 
-#define LINUX64_ABI_VERSION 9
+#define LINUX64_ABI_VERSION 10
 
 enum linux64_call {
 	LINUX64_CALL_KERNEL_TABLES  = 210,	/* boot: a1 = XNU's kernel L1 table; the host installs its kernel-range entries */
@@ -58,6 +58,7 @@ enum linux64_call {
 	LINUX64_CALL_DISK_SYNC      = 823,	/* a1 = i64 *: what was written to the system disk to stable storage; 0 or a
 					 * negative errno into *a1 */
 	LINUX64_CALL_CHAN           = 824,	/* a1 = struct linux64_chan_req: one of the byte channels to the host's processes */
+	LINUX64_CALL_SHM            = 825,	/* a1 = struct linux64_shm_req: memory of XNU's for the host's processes to map */
 	LINUX64_CALL_HOSTCALL       = 830,	/* a1 = struct linux64_hostcall_req: a message to a Linux service and its reply */
 	LINUX64_CALL_DISK_SUBMIT    = 831,	/* a1 = struct linux64_disk_op: queue a non-blocking host disk op on a worker */
 	LINUX64_CALL_DISK_COMPLETE  = 832,	/* a1 = struct linux64_disk_op: reap a completed host disk op (or -EAGAIN) */
@@ -243,6 +244,18 @@ struct linux64_chan_req {
 };
 
 /*
+ * Shared memory (LINUX64_CALL_SHM): len bytes of XNU's own memory at physical address pa (whole pages, wired and in one
+ * run) that processes of the host map from a device of the host's. One publication in a run, kept until the run ends;
+ * XNU does not free the memory. result: 0, -EINVAL (not whole pages, none, or more than the host takes), -EFAULT (not
+ * XNU's memory), -EBUSY (one is published).
+ */
+struct linux64_shm_req {
+	__UINT64_TYPE__ pa;
+	__UINT64_TYPE__ len;
+	__INT64_TYPE__ result;
+};
+
+/*
  * Host events: what happened on the host's side of something XNU may be waiting on. The host sets their bits in
  * linux64_host_events (an atomic or), together with linux64_ipi_pending of XNU's boot CPU, where that CPU returns from a
  * call into the host (it makes that CPU call when it idles or runs user code: an interrupt of the host's); XNU takes
@@ -267,11 +280,20 @@ struct linux64_input_event {
 };
 
 /*
- * Per-CPU state shared by XNU and the host lives in arrays indexed by a CPU's slot: affinity 0 and affinity 1 of its
- * MPIDR, four bits each. The host only starts CPUs whose slots differ.
+ * Per-CPU state shared by XNU and the host lives in arrays indexed by a CPU's slot: Aff0[3:0], Aff1[3:0] and Aff2[3:0]
+ * of its MPIDR (12 bits, 4096 slots). The host only starts CPUs whose slots differ.
  */
-#define LINUX64_CPU_SLOTS 256
-#define LINUX64_CPU_SLOT(mpidr) ((unsigned)(((mpidr) & 0xf) | (((mpidr) >> 4) & 0xf0)))
+#define LINUX64_MPIDR_AFF_MASK 0xffffffULL
+#define LINUX64_CPU_SLOTS 4096
+#define LINUX64_CPU_SLOT(mpidr) \
+	((unsigned)(((mpidr) & 0xf) | (((mpidr) >> 4) & 0xf0) | (((mpidr) >> 8) & 0xf00)))
+static inline __UINT64_TYPE__
+linux64_mpidr_from_slot(unsigned slot)
+{
+	return ((__UINT64_TYPE__)slot & 0xf) |
+	       (((__UINT64_TYPE__)(slot >> 4) & 0xf) << 8) |
+	       (((__UINT64_TYPE__)(slot >> 8) & 0xf) << 16);
+}
 
 /*
  * The most CPUs the hosted system can have: the size of XNU's per-CPU tables on the virtual board (MAX_CPUS in

@@ -20,3 +20,5 @@ xcrun -sdk macosx metallib "$ROOT/build/tri.air" -o "$ROOT/build/tri.metallib"
   || { cat "$ROOT/build/test_render_ci_no_write.err" >&2; exit 1; }
 grep -q "shaders are kept in memory alone" "$ROOT/build/test_render_ci_no_write.err" \
   || { echo "the device did not say it found no directory for its shader cache" >&2; exit 1; }
+# and in a process whose stderr takes no write (a service started without one): the device opens and draws all the same
+"$ROOT/build/test_render_ci_${ARCH}" "$ROOT/dist/XnuCpuMetal.bundle" "$ROOT/build/tri.metallib" no-stderr

@@ -3,7 +3,7 @@
 """Set the lowest code-signature platform version AMFI accepts in a built kernel collection (in place).
 
 The hosted kernel links Apple's kexts from one macOS build (the collection) while the system disk can be another: AMFI
-from macOS 27.2 expects platform binaries to carry platform version 27 in their code directory, and the binaries of a
+from macOS 27.3 expects platform binaries to carry platform version 27 in their code directory, and the binaries of a
 macOS 27.0.1 disk carry 26. AMFI then judges e.g. system_installd invalid ("platformVersion 26 is lower than expected
 version 27"): the process runs without CS_VALID and services that check its signature refuse it.
 
@@ -11,7 +11,7 @@ AMFI keeps the expected version in a 32-bit global, read by a small accessor tha
 logs that message. This finds the message, the accessor called just before its use, the global the accessor loads, and
 writes the given version there. It changes nothing when the value is already the requested one.
 
-It also turns off AMFI's version restriction, which the same mismatch trips: 27.2's AMFI refuses to run some Apple
+It also turns off AMFI's version restriction, which the same mismatch trips: 27.3's AMFI refuses to run some Apple
 programs unless they carry a com.apple.private.amfi.version-restriction entitlement of at least a given version (a table
 of signing identifiers and versions, e.g. com.apple.SecurityAgent). Programs of an older macOS do not carry it, and AMFI
 kills them at exec ("com.apple.SecurityAgent disallowed without correct ... entitlement version"); SecurityAgent runs

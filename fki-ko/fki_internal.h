@@ -21,4 +21,6 @@ int fki_hostcall_init(void);
 void fki_hostcall_exit(void);
 int fki_chan_init(void);
 void fki_chan_exit(void);
+int fki_shm_init(void);
+void fki_shm_exit(void);
 #endif

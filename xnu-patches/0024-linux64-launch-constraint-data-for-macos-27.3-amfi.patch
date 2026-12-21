@@ -1,0 +1,98 @@
+From: xnulinux
+Subject: [PATCH] linux64: launch constraint data for macOS 27.3's AMFI (is_exec, caller_is_platform_binary, caller_is_xpc_launcher)
+
+macOS 27.3's AppleMobileFileIntegrity asks a launch three more things than 27.2's through accessors of the kernel:
+launch_constraint_data_get_is_exec(), _get_caller_is_platform_binary() and _get_caller_is_xpc_launcher(), each a load of a
+byte of struct launch_constraint_data at offsets 1, 2 and 3 after launch_type (the kernelcache's accessors are one
+`ldrb` each). Without them kclink stops with "pointers to nothing in the output".
+
+mac_proc_check_launch_constraints() fills the fields in: is_exec from IMGPF_EXEC, the caller as the current process (the
+one being exec'd, or the parent of a spawn), and the XPC launchers as launchd and xpcproxy.
+
+diff --git a/bsd/kern/kern_cs.c b/bsd/kern/kern_cs.c
+--- a/bsd/kern/kern_cs.c
++++ b/bsd/kern/kern_cs.c
+@@ -1974,3 +1974,33 @@
+ {
+ 	return lcd->launch_type;
+ }
++
++/*
++ * LINUX64: what macOS 27.3's AMFI asks of a launch besides its type (the three fields of struct launch_constraint_data
++ * that mac_proc_check_launch_constraints fills in): whether it is an exec, and whether the process that makes it is a
++ * platform binary and an XPC launcher.
++ */
++int
++launch_constraint_data_get_is_exec(launch_constraint_data_t lcd)
++{
++	return lcd->is_exec;
++}
++
++int
++launch_constraint_data_get_caller_is_platform_binary(launch_constraint_data_t lcd)
++{
++	return lcd->caller_is_platform_binary;
++}
++
++int
++launch_constraint_data_get_caller_is_xpc_launcher(launch_constraint_data_t lcd)
++{
++	return lcd->caller_is_xpc_launcher;
++}
++
++_Static_assert(sizeof(struct launch_constraint_data) == 4 &&
++    __builtin_offsetof(struct launch_constraint_data, launch_type) == 0 &&
++    __builtin_offsetof(struct launch_constraint_data, is_exec) == 1 &&
++    __builtin_offsetof(struct launch_constraint_data, caller_is_platform_binary) == 2 &&
++    __builtin_offsetof(struct launch_constraint_data, caller_is_xpc_launcher) == 3,
++    "macOS 27.3's AMFI reads these bytes: each of its launch_constraint_data_get_* is one ldrb at that offset");
+diff --git a/bsd/sys/codesign.h b/bsd/sys/codesign.h
+--- a/bsd/sys/codesign.h
++++ b/bsd/sys/codesign.h
+@@ -104,6 +104,9 @@
+ int     cs_restricted(struct proc *);
+ uint8_t *__counted_by_or_null(CS_CDHASH_LEN) cs_get_cdhash(struct proc *);
+ cs_launch_type_t launch_constraint_data_get_launch_type(launch_constraint_data_t lcd);
++int launch_constraint_data_get_is_exec(launch_constraint_data_t lcd);
++int launch_constraint_data_get_caller_is_platform_binary(launch_constraint_data_t lcd);
++int launch_constraint_data_get_caller_is_xpc_launcher(launch_constraint_data_t lcd);
+ 
+ struct cs_blob * csproc_get_blob(struct proc *);
+ struct cs_blob * csvnode_get_blob(struct vnode *, off_t);
+diff --git a/osfmk/kern/cs_blobs.h b/osfmk/kern/cs_blobs.h
+--- a/osfmk/kern/cs_blobs.h
++++ b/osfmk/kern/cs_blobs.h
+@@ -311,6 +311,9 @@
+ 
+ struct launch_constraint_data {
+ 	cs_launch_type_t launch_type;
++	uint8_t is_exec;
++	uint8_t caller_is_platform_binary;
++	uint8_t caller_is_xpc_launcher;
+ };
+ typedef struct launch_constraint_data* launch_constraint_data_t;
+ 
+diff --git a/security/mac_process.c b/security/mac_process.c
+--- a/security/mac_process.c
++++ b/security/mac_process.c
+@@ -953,6 +953,20 @@
+ 		struct _posix_spawnattr *psa = (struct _posix_spawnattr *) imgp->ip_px_sa;
+ 		struct launch_constraint_data lcd;
+ 		lcd.launch_type = CS_LAUNCH_TYPE_NONE;
++		/*
++		 * LINUX64: the caller is the process that makes the launch: the one being exec'd, or the parent of a spawn (curp is
++		 * the child by then, on the parent's thread). Launchd and xpcproxy are the XPC launchers.
++		 */
++		proc_t caller = current_proc();
++		lcd.is_exec = (imgp->ip_flags & IMGPF_EXEC) != 0;
++		lcd.caller_is_platform_binary = csproc_get_platform_binary(caller) != 0;
++		/*
++		 * The name is the caller's own (p_comm of the object current_proc() returned): by now an exec has swapped the new
++		 * image's proc into the PID hash, so proc_name(pid) would give the name of the program being started. A program
++		 * that is no platform binary is no xpcproxy whatever it is called.
++		 */
++		lcd.caller_is_xpc_launcher = proc_getpid(caller) == 1 ||
++		    (lcd.caller_is_platform_binary && strncmp(caller->p_comm, "xpcproxy", sizeof(caller->p_comm)) == 0);
+ 
+ 		/* Check to see if psa_launch_type was initalized */
+ 		if (psa != (struct _posix_spawnattr*)NULL) {

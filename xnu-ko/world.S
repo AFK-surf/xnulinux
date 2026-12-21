@@ -7,10 +7,11 @@
  * EL0 entry/exit and persisting it in thread->machine.linux64_user_tpidr), so a fault taken in XNU code reaches Linux
  * with a sane per-cpu base and becomes a normal oops. Each CPU has its own save area. */
 /*
- * This CPU's save area: xnu_worlds[slot], slot = affinity 0 and 1 of MPIDR_EL1, four bits each (LINUX64_CPU_SLOT).
+ * This CPU's save area: xnu_worlds[slot], slot = Aff0[3:0] | (Aff1[3:0] << 4) | (Aff2[3:0] << 8) (LINUX64_CPU_SLOT).
  * Clobbers x10.
  */
-#define W(reg) mrs reg, mpidr_el1; and x10, reg, #0xf; ubfx reg, reg, #8, #4; orr reg, x10, reg, lsl #4; \
+#define W(reg) mrs x10, mpidr_el1; and reg, x10, #0xf; lsr x10, x10, #8; bfi reg, x10, #4, #4; \
+	lsr x10, x10, #8; bfi reg, x10, #8, #4; \
 	adrp x10, xnu_worlds; add x10, x10, :lo12:xnu_worlds; ldr reg, [x10, reg, lsl #3]
 
 /*
@@ -136,6 +137,11 @@ xnu_world_upcall:			/* x0 = stage, called by XNU with blr */
 	stp	x25, x26, [x9, #160]
 	stp	x27, x28, [x9, #176]
 	stp	x29, x30, [x9, #192]
+	/* d8-d15 are callee-saved (AAPCS64); Linux reuses the FP/SIMD registers during the upcall */
+	stp	d8, d9, [sp, #-64]!
+	stp	d10, d11, [sp, #16]
+	stp	d12, d13, [sp, #32]
+	stp	d14, d15, [sp, #48]
 	mov	x10, sp
 	str	x10, [x9, #208]
 	mov	x19, x0
@@ -170,6 +176,10 @@ xnu_world_upcall:			/* x0 = stage, called by XNU with blr */
 	W(x9)
 	ldr	x10, [x9, #208]
 	mov	sp, x10
+	ldp	d10, d11, [sp, #16]
+	ldp	d12, d13, [sp, #32]
+	ldp	d14, d15, [sp, #48]
+	ldp	d8, d9, [sp], #64
 	ldp	x19, x20, [x9, #112]
 	ldp	x21, x22, [x9, #128]
 	ldp	x23, x24, [x9, #144]
@@ -187,6 +197,34 @@ xnu_world_upcall:			/* x0 = stage, called by XNU with blr */
 	.globl	xnu_fault_tramp
 	.type	xnu_fault_tramp, %function
 xnu_fault_tramp:
+	/*
+	 * The FP/SIMD registers too: vm_fault may make upcalls, and Linux reuses them there (fki_fpsimd_forget). The
+	 * faulting instruction is often the SIMD store itself (uuid_copy and memcpy store with q registers): retried with
+	 * a clobbered q0, it stored zeros, e.g. the first write to a page of skywalk flow advisories.
+	 */
+	sub	sp, sp, #528
+	stp	q0, q1, [sp, #0]
+	stp	q2, q3, [sp, #32]
+	stp	q4, q5, [sp, #64]
+	stp	q6, q7, [sp, #96]
+	stp	q8, q9, [sp, #128]
+	stp	q10, q11, [sp, #160]
+	stp	q12, q13, [sp, #192]
+	stp	q14, q15, [sp, #224]
+	stp	q16, q17, [sp, #256]
+	stp	q18, q19, [sp, #288]
+	stp	q20, q21, [sp, #320]
+	stp	q22, q23, [sp, #352]
+	stp	q24, q25, [sp, #384]
+	stp	q26, q27, [sp, #416]
+	stp	q28, q29, [sp, #448]
+	stp	q30, q31, [sp, #480]
+	str	x0, [sp, #-16]!		/* a scratch register for FPSR and FPCR */
+	mrs	x0, fpsr
+	str	x0, [sp, #16 + 512]
+	mrs	x0, fpcr
+	str	x0, [sp, #16 + 520]
+	ldr	x0, [sp], #16
 	sub	sp, sp, #256
 	stp	x0, x1, [sp, #0]
 	stp	x2, x3, [sp, #16]
@@ -214,6 +252,26 @@ xnu_fault_tramp:
 	msr	elr_el1, x0
 	ldr	x1, [sp, #248]
 	msr	spsr_el1, x1
+	ldr	x1, [sp, #256 + 512]
+	msr	fpsr, x1
+	ldr	x1, [sp, #256 + 520]
+	msr	fpcr, x1
+	ldp	q0, q1, [sp, #256 + 0]
+	ldp	q2, q3, [sp, #256 + 32]
+	ldp	q4, q5, [sp, #256 + 64]
+	ldp	q6, q7, [sp, #256 + 96]
+	ldp	q8, q9, [sp, #256 + 128]
+	ldp	q10, q11, [sp, #256 + 160]
+	ldp	q12, q13, [sp, #256 + 192]
+	ldp	q14, q15, [sp, #256 + 224]
+	ldp	q16, q17, [sp, #256 + 256]
+	ldp	q18, q19, [sp, #256 + 288]
+	ldp	q20, q21, [sp, #256 + 320]
+	ldp	q22, q23, [sp, #256 + 352]
+	ldp	q24, q25, [sp, #256 + 384]
+	ldp	q26, q27, [sp, #256 + 416]
+	ldp	q28, q29, [sp, #256 + 448]
+	ldp	q30, q31, [sp, #256 + 480]
 	ldp	x0, x1, [sp, #0]
 	ldp	x2, x3, [sp, #16]
 	ldp	x4, x5, [sp, #32]
@@ -230,7 +288,7 @@ xnu_fault_tramp:
 	ldp	x26, x27, [sp, #208]
 	ldp	x28, x29, [sp, #224]
 	ldr	x30, [sp, #240]
-	add	sp, sp, #256
+	add	sp, sp, #256 + 528
 	eret
 	.size	xnu_fault_tramp, . - xnu_fault_tramp
 
@@ -241,7 +299,7 @@ xnu_fault_tramp:
  * Always restore Linux's TPIDR_EL0 before calling into FKI or xnu_hook, and switch PAC keys while Linux's
  * TPIDR_EL0 is live.
  */
-#define W_EL0(reg) mrs reg, tpidrro_el0; and reg, reg, #0xff; \
+#define W_EL0(reg) mrs reg, tpidrro_el0; and reg, reg, #0xfff; \
 	adrp x10, xnu_worlds; add x10, x10, :lo12:xnu_worlds; ldr reg, [x10, reg, lsl #3]
 
 	.globl	xnu_world_call_el0
@@ -306,6 +364,11 @@ xnu_world_upcall_el0:
 	stp	x25, x26, [x9, #160]
 	stp	x27, x28, [x9, #176]
 	stp	x29, x30, [x9, #192]
+	/* d8-d15 are callee-saved (AAPCS64); Linux reuses the FP/SIMD registers during the upcall */
+	stp	d8, d9, [sp, #-64]!
+	stp	d10, d11, [sp, #16]
+	stp	d12, d13, [sp, #32]
+	stp	d14, d15, [sp, #48]
 	mov	x10, sp
 	str	x10, [x9, #208]
 	mov	x19, x0
@@ -336,6 +399,10 @@ xnu_world_upcall_el0:
 	msr	tpidr_el0, x10		/* restore XNU TPIDR_EL0 */
 	ldr	x10, [x9, #208]
 	mov	sp, x10
+	ldp	d10, d11, [sp, #16]
+	ldp	d12, d13, [sp, #32]
+	ldp	d14, d15, [sp, #48]
+	ldp	d8, d9, [sp], #64
 	ldp	x19, x20, [x9, #112]
 	ldp	x21, x22, [x9, #128]
 	ldp	x23, x24, [x9, #144]

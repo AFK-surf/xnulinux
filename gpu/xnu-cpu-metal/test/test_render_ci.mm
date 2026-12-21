@@ -11,6 +11,8 @@
 #include <stdlib.h>
 #include <fcntl.h>
 #include <sandbox.h>
+#include <signal.h>
+#include <unistd.h>
 
 @interface NSObject (XnuCpuMetalPlugin)
 - (id)initWithAcceleratorPort:(unsigned)port;
@@ -666,7 +668,7 @@ static int run_browser_pass_test(id<MTLDevice> dev, NSString *triMetallibPath) {
 int main(int argc, const char **argv) {
     @autoreleasepool {
         if (argc < 3) {
-            fprintf(stderr, "Usage: %s <XnuCpuMetal.bundle> <tri.metallib> [no-write]\n", argv[0]);
+            fprintf(stderr, "Usage: %s <XnuCpuMetal.bundle> <tri.metallib> [no-write|no-stderr]\n", argv[0]);
             return 2;
         }
         // "no-write": the process may write no file from here on
@@ -680,6 +682,15 @@ int main(int argc, const char **argv) {
             int fd = open("/tmp/test_render_ci.probe", O_CREAT | O_WRONLY, 0600);
             if (fd >= 0) { fprintf(stderr, "the sandbox still lets the process write a file\n"); return 1; }
         }
+        // "no-stderr": every write to stderr fails from here on (a pipe nobody reads), as in a service started without
+        // one; what the test says after this is on stdout
+        bool noStderr = argc > 3 && !strcmp(argv[3], "no-stderr");
+        if (noStderr) {
+            int p[2];
+            signal(SIGPIPE, SIG_IGN);
+            if (pipe(p) != 0 || close(p[0]) != 0 || dup2(p[1], 2) != 2) { printf("no pipe for stderr\n"); return 1; }
+            if (write(2, "x", 1) >= 0) { printf("stderr still takes a write\n"); return 1; }
+        }
         NSBundle *bundle = [NSBundle bundleWithPath:[NSString stringWithUTF8String:argv[1]]];
         NSError *loadErr = nil;
         if (!bundle || ![bundle loadAndReturnError:&loadErr]) {
@@ -688,7 +699,7 @@ int main(int argc, const char **argv) {
         }
         id<MTLDevice> dev = [[[bundle principalClass] alloc] initWithAcceleratorPort:0];
         if (!dev) {
-            fprintf(stderr, "initWithAcceleratorPort returned nil\n");
+            printf("initWithAcceleratorPort returned nil\n");
             return 1;
         }
         printf("Loaded device: %s\n", dev.name.UTF8String);

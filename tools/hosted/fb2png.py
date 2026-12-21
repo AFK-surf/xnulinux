@@ -1,15 +1,29 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Convert the hosted macOS's framebuffer dump (xnu.ko fb_dump: raw 32-bit BGRA rows) to a PNG.
+"""Convert the hosted macOS's framebuffer dump (xnu.ko fb_dump) to a PNG.
 
-    fb2png.py DUMP WIDTH HEIGHT OUT.png
+    fb2png.py DUMP OUT.png
+
+The dump is the raw 32-bit BGRA rows of the display's mode, and ends with 16 bytes: a 64-bit counter, odd while xnu.ko
+writes the rows, then the mode's width and height.
 """
 import struct, sys, zlib
 
-src, w, h, out = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
-d = open(src, 'rb').read()
-if len(d) < w * h * 4:
-    sys.exit(f'{src}: {len(d)} bytes, expected {w * h * 4}')
+src, out = sys.argv[1], sys.argv[2]
+for _ in range(100):
+    d = open(src, 'rb').read()
+    if len(d) < 16:
+        sys.exit(f'{src}: {len(d)} bytes, no frame')
+    seq, w, h = struct.unpack('<QII', d[-16:])
+    if not w or not h or w * h * 4 > len(d) - 16:
+        sys.exit(f'{src}: no frame of {w} x {h} in {len(d)} bytes')
+    with open(src, 'rb') as f:
+        f.seek(len(d) - 16)
+        after = f.read(8)
+    if not seq & 1 and after == d[-16:-8]:
+        break
+else:
+    sys.exit(f'{src}: no whole frame in 100 reads')
 rows = bytearray()
 for y in range(h):
     row = d[y * w * 4:(y + 1) * w * 4]

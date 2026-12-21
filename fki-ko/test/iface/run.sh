@@ -2,13 +2,13 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # fki's interface on a real kernel: a small module (main.c, asm.S) calls what fki exports the way xnu.ko calls it, from
 # inside fki_enter() where xnu.ko does, and holds every answer against fki.h and against the kernel's own; netpeer.c is
-# Linux's end of the link xnu0, chanpeer.c its end of byte channel 1 and fpload.c the process whose FP/SIMD registers a
-# foreign entry must not touch.
+# Linux's end of the link xnu0, chanpeer.c its end of byte channel 1, shmpeer.c the process that maps the shared memory
+# (and loads the module for that group) and fpload.c the process whose FP/SIMD registers a foreign entry must not touch.
 # On an arm64 Linux host of the project: root (sudo), fki.ko built in ../.. and not in use (no hosted system: the test
 # loads and unloads fki.ko itself, with the parameters each group of checks needs, and at the end loads it again with
 # those it found), the kernel's headers, cc, ip, losetup.
 #   run.sh            every group but the last
-#   run.sh NAME...    only these: enter clock idle cpus mem fault fp file blob net netq netwake chan unload reload
+#   run.sh NAME...    only these: enter clock idle cpus mem fault fp file blob net netq netwake chan shm unload reload
 #                     cpulist cpulist-bad reserve carve carve-hole
 # carve-hole loads fki.ko with a carve-out where the machine has no memory at all. An fki.ko that does not refuse that
 # one maps it, and the machine stops at the first access: ask for it by name, where that can be afforded.
@@ -16,7 +16,7 @@
 set -u
 D=$(cd "$(dirname "$0")" && pwd); P=$(cd "$D/../../.." && pwd); K=${KDIR:-/lib/modules/$(uname -r)/build}
 S=sudo; [ "$(id -u)" = 0 ] && S=
-all="enter clock idle cpus mem fault fp file blob net netq netwake chan unload reload cpulist cpulist-bad reserve carve"
+all="enter clock idle cpus mem fault fp file blob net netq netwake chan shm unload reload cpulist cpulist-bad reserve carve"
 [ $# = 0 ] || all="$*"
 [ ! -d /sys/module/xnu ] || { echo "a hosted system is running: not beside it" >&2; exit 2; }
 [ -f "$P/fki-ko/fki.ko" ] && [ -f "$P/fki-ko/Module.symvers" ] || { echo "no fki-ko/fki.ko: build fki-ko first (make -C $K M=$P/fki-ko modules)" >&2; exit 2; }
@@ -41,7 +41,8 @@ trap cleanup EXIT
 cp "$D/main.c" "$D/asm.S" "$D/Makefile" "$W/"; mkdir "$W/fki-ko"; cp "$P/fki-ko/fki.h" "$W/fki-ko/"
 log=$(make -s -C "$K" M="$W" KBUILD_EXTRA_SYMBOLS="$P/fki-ko/Module.symvers" modules 2>&1) && [ -e "$W/ifacetest.ko" ] ||
   { echo "$log" | grep -iE "error|\*\*\*" | head -10 >&2; echo "the test module did not build" >&2; exit 2; }
-cc -O2 -Wall -o "$W/netpeer" "$D/netpeer.c" && cc -O2 -Wall -o "$W/fpload" "$D/fpload.c" && cc -O2 -Wall -o "$W/chanpeer" "$D/chanpeer.c" ||
+cc -O2 -Wall -o "$W/netpeer" "$D/netpeer.c" && cc -O2 -Wall -o "$W/fpload" "$D/fpload.c" && cc -O2 -Wall -o "$W/chanpeer" "$D/chanpeer.c" &&
+  cc -O2 -Wall -o "$W/shmpeer" "$D/shmpeer.c" ||
   { echo "the helpers did not build" >&2; exit 2; }
 
 status=0; cur=none
@@ -126,6 +127,14 @@ for t in $all; do
     mod chan
     wait "$peer" || fail; peer=
     grep -v '^open$' "$W/peer.out" | sed 's/^/  Linux: /';;
+  shm)		# the foreign kernel's memory in a Linux process: the module publishes what fki's carve-out gave it
+    cv=$(for w in $was; do case $w in (carve_base=*|carve_mb=*) printf '%s ' "$w";; esac; done)
+    [ -n "$cv" ] || { echo "  skipped: fki.ko was not loaded with a carve-out (only its memory is the foreign kernel's to publish)"; continue; }
+    load $cv
+    mark shm
+    $S "$W/shmpeer" /dev/xnu-shm "$W/ifacetest.ko" 2>&1 | sed 's/^/  Linux: /'; r=${PIPESTATUS[0]}
+    out=$(since | grep '^ifacetest: '); echo "$out" | sed 's/^ifacetest: /  /'
+    [ "$r" = 0 ] && echo "$out" | grep -q '^ifacetest: shm: ok$' || fail;;
   unload)	# frames still in the link's queue when fki.ko is unloaded: freed (no longer charged to the socket that sent them)
     cur=none; load; up
     $S "$W/netpeer" xnu0 hold 500 15 > "$W/peer.out" 2>&1 &

@@ -32,9 +32,11 @@ None of it is Apple's, and every artifact comes with its source.
 | kernel command line | `vm-install-fki-service.sh` | | `mem=`, `nokaslr`, `log_buf_len=`; the carve-out (`carve_base`, `carve_mb`) sized for each host model |
 | on Mac hosts | `scripts/krun-vm.sh`, `install-krun-agent.sh`, krunkit (Apache-2.0) | | the Linux VM with virtio-gpu Venus; a launchd agent keeps it running |
 
-The host Linux is a stock arm64 distribution kernel (Ubuntu 24.04 is tested) with 4K pages. The CPU needs PAC
-(`FEAT_PAuth`), and Linux must run at EL1, not as a bare-metal VHE kernel at EL2 (`kvm-arm.mode=nvhe` on a DGX Spark).
-`fki.ko` refuses to load otherwise.
+The host Linux is a stock arm64 distribution kernel (Ubuntu 24.04 is tested). It must use 4 KiB pages and 48-bit virtual
+addresses (`arm64.nolva` on a kernel that would use `FEAT_LPA2`). The CPU needs PAC (`FEAT_PAuth`), and Linux must run
+at EL1, not as a bare-metal VHE kernel at EL2 (`kvm-arm.mode=nvhe` on a DGX Spark). `fki.ko` refuses to load at EL2 or
+without PAC. The module rejects active 52-bit addressing (`TCR_EL1.DS`) or stage 1 permission indirection
+(`TCR2_EL1.PIE`). It reads `TCR2_EL1` only on CPUs that implement it.
 
 ### 2.2 The kernel kit
 
@@ -44,12 +46,12 @@ The host Linux is a stock arm64 distribution kernel (Ubuntu 24.04 is tested) wit
 | File | What |
 |---|---|
 | `kernel.macho` | XNU `xnu-12377.121.6` with `xnu-patches/`, built from source (APSL-2.0). It links no Apple binaries: compiler-rt's kext-PGO functions are stubbed. |
-| `kexts/NAME/` | our kexts as arm64e objects plus the description `kclink` links them from (`XnuCPU`, `XnuDisk`, `XnuDrm`, `XnuChan`, display, input, ethernet...) |
+| `kexts/NAME/` | our kexts as arm64e objects plus the description `kclink` links them from (`XnuCPU`, `XnuDisk`, `XnuDrm`, `XnuChan`, `XnuShm`, display, input, ethernet...) |
 | `kc-free.bin` | the PureDarwin kernel collection (`scripts/free-kc/build.sh`). It is the same byte for byte whether or not any Apple kernelcache is visible to the build. |
 | `kit.json` | for `link.sh`: the sha256 of the one kernelcache it links against and Apple's IPSW URL for it, the Apple kexts to keep (`scripts/apple-kc/keep.txt`), the pointers to rebind, AMFI's platform version |
 | `scripts/apple-kc/{link.sh,im4p.py}`, `scripts/kclink/{kclink,kextld,macho}.py`, `scripts/kc-amfi-platform.py` | the user-side linker and scripts (GPL-2.0-only), included in the release archive |
 
-The kernel's segment slots are laid out for one macOS build (today 27.2, `26B123`, `kernelcache.release.vma2`). Each
+The kernel's segment slots are laid out for one macOS build (today 27.3, `26C62`, `kernelcache.release.vma2`; `scripts/apple-kc/macos.json`). Each
 macOS build we support gets its own kit, and `link.sh` refuses any other kernelcache. The release runner reads
 the kernelcache to place the kernel's segments, records its SHA-256 and removes the temporary file before packaging.
 The released kit contains the source-built components and the linker.
@@ -119,7 +121,7 @@ Apple's installer (`tart` or another Virtualization.framework installer).
    ```
    /opt/xnulinux/kit/scripts/apple-kc/link.sh /opt/xnulinux/kit
    ```
-   It downloads only `kernelcache.release.vma2` from Apple's macOS 27.2 IPSW (HTTP range requests, about 81 MB, not the
+   It downloads only `kernelcache.release.vma2` from Apple's macOS 27.3 IPSW (HTTP range requests, about 81 MB, not the
    whole IPSW) and checks its sha256 against `kit.json`. It then links the Apple kexts the kit names (31, 72 with their dependencies) with our kernel
    and kexts using `scripts/kclink`, and installs the result as `/lib/firmware/xnu/kc-apple.bin`. The adjacent
    `kc-apple.bin.corecrypto.sha256` holds the SHA-256 of corecrypto's loaded segments before EL0 instruction patching.
@@ -144,7 +146,7 @@ Apple's installer (`tart` or another Virtualization.framework installer).
 4. **macOS updates.** The user's disk and kernel collection must come from the builds the kit supports. When we
    ship a kit for a new macOS build, the user reruns step 1 (`link.sh` with the new kit) and step 2. Until then,
    macOS's Software Update must stay off: an updated disk will not match the kernel collection. If the disk's build is
-   older than the kernelcache's, set `AMFI_PLATFORM` (default 26; `scripts/kc-amfi-platform.py`) when running
+   older than the kernelcache's, set `AMFI_PLATFORM` (default 27, the 27.3 disk's; `scripts/kc-amfi-platform.py`; 26 for a 27.0.1 disk) when running
    `link.sh`.
 
 ## 5. Not ready yet
@@ -154,8 +156,9 @@ Apple's installer (`tart` or another Virtualization.framework installer).
 | PureDarwin's userland `libcorecrypto` is PureDarwin's unaudited interim fork (§2.3) | replace it on the PureDarwin disk before offering it for anything that keeps secrets |
 | Making the macOS disk needs a Mac with Xcode and `tart` (`mk-macvm-disk.sh`) | users need a Mac to make their macOS disk; a Linux disk maker (from the IPSW's APFS images) would remove that. Check `tart`'s own license for commercial use, or use another Virtualization.framework installer. The PureDarwin disk needs none: `mk-puredarwin-disk.sh` makes it on the Linux host (`mkfs.hfsplus`) as well |
 | One kit per macOS build, fixed segment slots | each macOS release needs a new kit before users can update |
-| AMFI relaxed (`amfi_get_out_of_my_way=1`) and SIP partly off (`lp-sip0`); the OS cryptex merged into the system volume | the hosted macOS is less locked down than a real Mac. State this in the service's documentation (`docs/production.md` §3) |
+| AMFI relaxed (`amfi_get_out_of_my_way=1`) and SIP partly off (`lp-sip0`); the OS cryptex merged into the system volume | the hosted macOS is less locked down than a real Mac. With `amfi_get_out_of_my_way` the Sandbox kext turns off its app protection policy (`disabling app protection policy because amfi_get_out_of_my_way is set` at boot), so TCC's file protections are off: any process reads `~/Documents`, `~/Desktop`, `~/Downloads` and `~/Library/Mail` without a prompt, the kernel never asks `tccd` for them, and an app that asks for these folders sees them stay undecided. State this in the service's documentation (`docs/production.md` §3) |
 | The keystore is fresh at every boot | FileVault-style data protection does not persist across reboots |
+| Changing the user's password | `sysadminctl -newPassword` fails (`Failed. (-14483)`) and the old password keeps working: `opendirectoryd` cannot add or update the SEP credential (`Access token exists and is already bound`), so the default password cannot be changed yet (#167). The keystore's fresh-at-boot state may be the reason but is unconfirmed |
 | GPU bridge: virtio-gpu (Venus), or virglrenderer on the host's own Vulkan driver (tested on a DGX Spark) | Mac hosts and the DGX Spark get the host GPU; other bare-metal hosts are untested |
 | Bare-metal hosts need their own carve-out layout (`mem=`, `carve_base`) | one layout per host model, set up when it is provisioned |
 | `xnu.ko` built on the host at boot | needs kernel headers and a compiler on the host. Package it as DKMS |

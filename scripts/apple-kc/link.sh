@@ -7,7 +7,7 @@
 # then IMAGE=xnu/kc-apple.bin scripts/xnulinux-boot.sh. Nothing of Apple's is in the kit; the collection this makes is
 # the one scripts/vm-xnu-rebuild.sh makes from the same kernelcache, byte for byte (both link with scripts/kclink).
 #
-# KERNELCACHE is macOS 27.2's kernelcache.release.vma2 (Apple's virtual Mac): the 27.2 IPSW itself or its URL (by
+# KERNELCACHE is macOS 27.3's kernelcache.release.vma2 (Apple's virtual Mac): the 27.3 IPSW itself or its URL (by
 # default Apple's, KIT/kit.json: only the kernelcache is downloaded), the IM4P from it, or that unpacked
 # (scripts/apple-kc/im4p.py; an LZFSE payload needs the lzfse tool). The kit's kernel was linked to fit that
 # collection, so any other one is refused (sha256 in KIT/kit.json).
@@ -45,7 +45,8 @@ LINKED=$STAGE/$(basename "$OUT")
 ( cd "$KIT" && python3 "$POC/scripts/kclink/kclink.py" "$KC" kernel.macho "$LINKED" --keep $(kit keep) \
 	--native $(kit native) --rebind $(kit rebind) > "$W/kclink.log" 2>&1 ) ||
 	{ tail -5 "$W/kclink.log" >&2; echo "kclink failed: $W/kclink.log" >&2; exit 1; }
-# AMFI of 27.2 expects platform version 27; the system disks the kit was made for carry 26 (scripts/kc-amfi-platform.py)
+# AMFI of 27.3 expects platform version 27, as the 27.3 system disk's binaries carry; a disk of another build's carries its
+# own (scripts/kc-amfi-platform.py; kit.json's amfi_platform, or AMFI_PLATFORM)
 python3 "$POC/scripts/kc-amfi-platform.py" "$LINKED" "${AMFI_PLATFORM:-$(kit amfi_platform)}"
 # Let callers pass the digest of the final linked corecrypto to the EL0 loader.
 PYTHONPATH="$POC/scripts/kclink" python3 - "$LINKED" > "$LINKED.corecrypto.sha256" <<'PY'

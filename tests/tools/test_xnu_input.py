@@ -64,6 +64,18 @@ class Records(unittest.TestCase):
             self.assertTrue(all(-127 <= w <= 127 for w in wheel), f'scroll {notches}: a frame of {wheel}')
             self.assertEqual(sum(wheel), notches, f'scroll {notches}: frames {wheel}')
 
+    def test_scrollpx_writes_hi_res_scroll_gesture(self):
+        records, status = self.run_tool('scrollpx', '10', '-40')
+        self.assertEqual(status, 0)
+        self.assertEqual(
+            self.frames(records),
+            [
+                [(EV_KEY, 0x14a, 1)],
+                [(EV_REL, 0x0c, 30), (EV_REL, 0x0b, -120)],
+                [(EV_KEY, 0x14a, 0)],
+            ],
+        )
+
     def test_key_takes_punctuation_by_its_character(self):
         records, status = self.run_tool('key', 'cmd', ',')              # Settings...
         self.assertEqual(status, 0)

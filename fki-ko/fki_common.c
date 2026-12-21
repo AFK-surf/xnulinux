@@ -26,6 +26,7 @@
 #include <linux/printk.h>
 #include <linux/random.h>
 #include <linux/sched.h>
+#include <linux/sched/signal.h>
 #include <linux/skbuff.h>
 #include <linux/slab.h>
 #include <linux/smp.h>
@@ -139,6 +140,12 @@ int fki_thread_should_stop(void)
 	return kthread_should_stop();
 }
 EXPORT_SYMBOL(fki_thread_should_stop);
+
+int fki_fatal_signal_pending(void)
+{
+	return fatal_signal_pending(current);
+}
+EXPORT_SYMBOL(fki_fatal_signal_pending);
 
 void fki_thread_wait(const volatile unsigned long *flag)
 {
@@ -580,6 +587,13 @@ static int __init fki_init(void)
 		fki_arch_exit();
 		return err;
 	}
+	err = fki_shm_init();
+	if (err) {
+		pr_err("fki: no /dev/xnu-shm (%d)\n", err);
+		fki_chan_exit();
+		fki_arch_exit();
+		return err;
+	}
 	skb_queue_head_init(&fki_net_rxq);
 	err = fki_hostcall_init();
 	if (err)
@@ -605,6 +619,7 @@ static int __init fki_init(void)
 static void __exit fki_exit(void)
 {
 	fki_hostcall_exit();
+	fki_shm_exit();
 	fki_chan_exit();
 	if (fki_netdev) {
 		unregister_netdev(fki_netdev);

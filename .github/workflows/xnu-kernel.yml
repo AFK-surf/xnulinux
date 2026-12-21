@@ -15,6 +15,7 @@ on:
       - kexts/**
       - scripts/vm-xnu-build.sh
       - scripts/vm-xnu-rebuild.sh
+      - scripts/darwin-target-flags.txt
       - scripts/free-kc/**
       - scripts/kclink/**
   pull_request:
@@ -24,8 +25,12 @@ on:
       - kexts/**
       - scripts/vm-xnu-build.sh
       - scripts/vm-xnu-rebuild.sh
+      - scripts/darwin-target-flags.txt
       - scripts/free-kc/**
       - scripts/kclink/**
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   kernel:
     runs-on: ubuntu-24.04-arm
@@ -78,7 +83,7 @@ jobs:
           tail -3 "$RUNNER_TEMP/free-kc.log"
           # each of xnulinux's kexts and the open-source network/NFS kexts is in its prelink info, by bundle identifier
           for b in org.xnulinux.driver.XnuCPU org.xnulinux.driver.XnuDisk org.xnulinux.driver.XnuDrm \
-                   org.xnulinux.driver.XnuChan org.xnulinux.driver.XnuEthernet \
+                   org.xnulinux.driver.XnuChan org.xnulinux.driver.XnuShm org.xnulinux.driver.XnuEthernet \
                    com.apple.iokit.IONetworkingFamily com.apple.kext.triggers com.apple.filesystems.nfs; do
             grep -aq "$b" /lib/firmware/xnu/kc-free.bin || { echo "$b is not in kc-free.bin"; exit 1; }
           done

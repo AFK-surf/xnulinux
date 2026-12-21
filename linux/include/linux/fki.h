@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
 /*
- * Foreign kernel interface (FKI), version 6.
+ * Foreign kernel interface (FKI), version 5.
  *
  * The only interface between Linux and a foreign-kernel module. It is
  * semantic and shaped like a hypervisor interface: plain integer types and
@@ -10,7 +10,7 @@
 #ifndef _LINUX_FKI_H
 #define _LINUX_FKI_H
 
-#define FKI_VERSION 6
+#define FKI_VERSION 5
 
 #ifndef __KERNEL__
 #include <stdint.h>
@@ -94,8 +94,10 @@ int fki_random_wait(void);
 int fki_contig_alloc(unsigned long size, struct fki_region *r);
 void fki_contig_free(struct fki_region *r);
 /*
- * The top foreign window: the L1 table that Linux's TTBR1 L0 entry for va points to. A foreign kernel may
- * own L1 entries Linux leaves empty in that table; fki_window_set installs one (then a full TLB flush).
+ * The top foreign window: the L1 table that Linux's TTBR1 L0 entry for va points to. On a 4K, 4-level (48-bit)
+ * TTBR1 host, if the top L0 entry (index 511) is empty, fki_window_l1() asks Linux to allocate and install that
+ * PUD/L1 table; Linux owns the table permanently (at most one 4 KiB page) and later loads reuse it. A foreign
+ * kernel may own L1 entries Linux leaves empty in that table; fki_window_set installs one (then a full TLB flush).
  */
 int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa);
 void fki_window_set(unsigned long long *slot, fki_u64 desc);
@@ -209,10 +211,8 @@ long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 of
  */
 long fki_file_sync(void *file);
 void fki_file_close(void *file);
-/* Read, write, or fsync a host file from ordinary Linux context (a host thread, not inside fki_enter()). */
-long fki_file_pread(void *file, void *buf, unsigned long len, fki_u64 off);
+/* Write to a host file from ordinary Linux context (a host thread, not inside fki_enter()); bytes written or -errno. */
 long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off);
-long fki_file_fsync(void *file);
 /*
  * A host call (from inside fki_enter()): len bytes at req to the Linux service reading /dev/xnu-hostcall, its reply into
  * reply (at most max bytes). Returns the reply's length or a negative errno (-ETIMEDOUT: no service answered).
@@ -265,8 +265,6 @@ unsigned int fki_chan_state(unsigned int chan, unsigned long *in, unsigned long 
  * behind it.
  */
 #define FKI_EVENT_CHAN(n) (1U << (n))
-#define FKI_EVENT_DISK    (1U << 2)
-void fki_event_raise(unsigned int events);
 unsigned int fki_events(void);
 #ifdef __cplusplus
 }

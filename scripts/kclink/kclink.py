@@ -396,6 +396,11 @@ def main():
             # the slots this kext does not override must be its superclass's: a header that does not match the
             # superclass the collection has shows here
             vt, nvt = spec['vtable'], kx.vtable()
+            # the spec's slot count is the superclass's own in this collection: a superclass that gained virtual methods
+            # (macOS 27.3's IOMobileFramebuffer is larger) has slots the check below would not look at
+            real = max((j for j in range(bvt[1]) if slot(bvt, j) is not None), default=-1) + 1
+            if vt['slots'] != real:
+                fail(f'{spec["bundle"]}: the spec says {vt["base"]}\'s vtable has {vt["slots"]} slots, this collection\'s has {real}')
             own = [(kx.segs[s]['addr'], kx.segs[s]['addr'] + kx.segs[s]['size']) for s in kx.segs if kx.segs[s]['size']]
             bad = []
             for j in range(vt['slots']):
