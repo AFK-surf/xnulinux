@@ -72,7 +72,7 @@ EOF
 stub git <<'EOF'
 [ "$1 $3 $4" != '-C rev-parse HEAD' ] || cat "$2/.rev"
 EOF
-echo 'import sys; open(sys.argv[4], "w").write("template\n")' > "$R/scripts/free-kc/mk-template.py"
+echo 'import sys; open(sys.argv[4], "w").write("template at " + sys.argv[5] + "\n")' > "$R/scripts/free-kc/mk-template.py"
 rm -rf "$R/scripts/kclink"; mkdir -p "$R/scripts/kclink"
 cat > "$R/scripts/kclink/kclink.py" <<'EOF'
 import json, sys
@@ -119,12 +119,14 @@ for r in iokit/DEVELOPMENT/IOPlatformExpert.cpo.json bsd/DEVELOPMENT/bsd_init.o.
 done
 for k in XnuCPU XnuDisk XnuDrm XnuChan XnuShm XnuEthernet; do mkdir -p $O/native-kexts/$k; echo '[]' > $O/native-kexts/$k/objects.json; done	# vm-xnu-rebuild.sh's
 echo 'Darwin Kernel Version 27.2.0: a stand-in' > $X/kernel-k27.macho
+mkdir -p dvm/k27; echo 'KB=0xffffffe007004000' > dvm/k27/segaddrs.sh	# vm-xnu-rebuild.sh's: the kernel's link address
 # run with a space in both names, beside directories named as the part before it: a path split at the space would be
 # another directory, which fetch would remove (rm -rf) and the build would write into
 mv free-kc 'free kc'; mv dvm 'the dvm'; mkdir free the; echo keep > free/sentinel; echo keep > the/sentinel
 DVM='the dvm' FREE_KC_WORK='free kc' OUT=$T/out.d/kc-free.bin /bin/bash "$R/scripts/free-kc/build.sh" > "$T/out" 2>&1; s=$?
 mv 'free kc' free-kc; mv 'the dvm' dvm
 check "free-kc/build.sh with DVM='the dvm' FREE_KC_WORK='free kc': the collection is built" [ $s = 0 -a -s "$T/out.d/kc-free.bin" ]
+check '... its template at the kernel'"'"'s link address, from k27/segaddrs.sh' grep -qx 'template at 0xffffffe007004000' "free-kc/kc-template.bin"
 check "... and the directories 'free' and 'the' beside them are left as they were" \
   eval '[ "$(ls -A free) $(ls -A the) $(cat free/sentinel the/sentinel)" = "sentinel sentinel keep
 keep" ]'

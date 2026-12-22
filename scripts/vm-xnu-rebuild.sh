@@ -31,10 +31,6 @@ esac
 # the kernel is built for the page size of the Linux it runs on, this one's (XNU_PAGE: another's): with 16 KiB pages
 # the patches of xnu-patches/16k go on top, and the kernel is linked 64 GiB lower (xnu-patches/16k/0001)
 XNU_PAGE=${XNU_PAGE:-$(getconf PAGESIZE)}
-if [ "$XNU_PAGE" != 4096 ] && [ ! -e "$KC" ]; then
-  echo "no Apple kernelcache ($KC): the collection without Apple's kexts (scripts/free-kc) is laid out for 4 KiB pages, and these are of $XNU_PAGE bytes" >&2
-  exit 1
-fi
 case $XNU_PAGE in
   4096) KB=0xfffffff007004000; PLK=0xfffffff004004000 ;;
   16384) PATCHES+=("$P"/16k/*.patch); KB=0xffffffe007004000; PLK=0xffffffe004004000 ;;

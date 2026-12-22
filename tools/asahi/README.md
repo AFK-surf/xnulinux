@@ -304,8 +304,8 @@ What it took beside the tables:
   malloc could not reserve its zone (`nano zone abandoned due to inability to reserve vm space`).
 
 Not run with 16K pages: `fki-ko/test` and `xnu-ko/test` (the first needs its test modules built on the host as
-well), more than two CPUs, the GPU bridge, a macOS 27 disk, the collection without Apple's kexts (refused:
-`scripts/free-kc` is laid out for 4K pages), and an EL0 host.
+well), more than two CPUs, the GPU bridge, a macOS 27 disk, the collection without Apple's kexts,
+and an EL0 host.
 
 ## Linux at EL2
 

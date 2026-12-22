@@ -181,8 +181,7 @@ mkdir -p "$D/out/k27/obj/DEVELOPMENT_ARM64_BCM2837"; : > "$D/out/k27/obj/DEVELOP
 check '... a second build of it keeps its objects' [ $s = 0 -a -e "$D/out/k27/obj/DEVELOPMENT_ARM64_BCM2837/of-16k.o" ]
 rm -f "$D/out/kc/kc27.bin"
 /bin/bash "$P/scripts/vm-xnu-rebuild.sh" > "$T/out" 2>&1; s=$?
-check "... without Apple's kernelcache it is refused: the collection without Apple's kexts is laid out for 4 KiB pages" \
-  eval '[ $s != 0 ] && grep -q "laid out for 4 KiB pages" "$T/out"'
+check "... and without Apple's kernelcache, its slots from the layout numbers at the same address" [ $s = 0 -a "$(addrs $KB16)" = "1 $KB16" ]
 echo kernelcache > "$D/out/kc/kc27.bin"; echo 4096 > "$T/pagesize"
 /bin/bash "$P/scripts/vm-xnu-rebuild.sh" > "$T/out" 2>&1; s=$?
 check 'pages of 4 KiB again: the patches of xnu-patches/16k are off, the link address is back, the 16 KiB objects gone' \

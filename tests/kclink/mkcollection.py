@@ -20,6 +20,7 @@ MK_TEMPLATE = os.path.join(REPO, 'scripts', 'free-kc', 'mk-template.py')
 KCLINK = os.path.join(REPO, 'scripts', 'kclink', 'kclink.py')
 KCCOMPARE = os.path.join(REPO, 'scripts', 'kclink', 'kccompare.py')
 BASE = 0xfffffff007004000        # where mk-template.py's collection is
+BASE_16K = 0xffffffe007004000    # where it is for a kernel of a host with 16 KiB pages (its fifth argument)
 PAGE = 0x4000
 NO_ADDRESS = 0x7fffffffffffffff
 # a collection of 24 pages, laid out like scripts/free-kc/layout.json
@@ -165,8 +166,8 @@ class Workdir:
                            env=self.env)
         return r.returncode, r.stdout, r.stderr
 
-    def template(self, name='template.kc', version=VERSION, layout='layout.json'):
-        status, out, err = self.run(MK_TEMPLATE, layout, 'xnu', version, name)
+    def template(self, name='template.kc', version=VERSION, layout='layout.json', base=None):
+        status, out, err = self.run(MK_TEMPLATE, layout, 'xnu', version, name, *([f'{base:#x}'] if base else []))
         assert status == 0, err
         return self.read(name)
 
