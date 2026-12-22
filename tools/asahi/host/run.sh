@@ -5,11 +5,18 @@
 # volumes' UUIDs in ../mac.conf). Nothing is installed and nothing outlives a reboot: the modules are loaded from that
 # directory, the collection is read from its fw/ through the kernel's firmware path (given back by stop.sh), and the
 # run's files are in its run/.
-#   CPUS (2), CPU_LIST (6,7: two Firestorm cores), RAM_MB, BOOTARGS
-#   GPU=auto   the GPU bridge: drm/xnudrmd on the host's render node (off: the hosted system renders on its CPUs)
+#   CPU_LIST (every CPU, the fastest first: XNU boots on the first), CPUS (CPU_LIST's count), RAM_MB, BOOTARGS.
+#   XNU's CPU gives its Linux CPU back while it is idle, or preempted in user code, and at least every 2 ms in its
+#   kernel (docs/smp.md), so the host keeps what the hosted system does not use. CPU_LIST=6,7 CPUS=2: two cores only
+#   RESERVE_MB (on a cma= boot, the area less 256 MiB: 5888 of cma=6G; 0: none)
+#   DISK (../mac.img): the disk elsewhere, e.g. on a drive whose filesystem cannot hold this directory's links
+#   GPU (auto where drm/xnudrmd and a render node are there; off: the hosted system renders on its CPUs) the GPU
+#              bridge: drm/xnudrmd on the host's render node
 #   FB_MS (33) how often the screen is written to /dev/shm/xnu-fb.raw, for view.sh
+#   FB_MAX (3840x2400) the largest display mode xnu-vt --mode or fb_mode may ask for (a MacBook's panel: native@2)
 # The hosted system's memory, by what this boot's command line has (boot-once.sh):
-#   cma=6G@0x10180000000  fki.ko takes RESERVE_MB (5888) of that area when it loads; the Mac's GPU driver stays up
+#   cma=6G@0x10180000000  fki.ko takes RESERVE_MB (5888) of that area when it loads; the Mac's GPU driver stays up.
+#                         Any size does (cma=16G@...: 16128): Linux uses what the hosted system does not, for pages it can move
 #   mem=6G                the stretch of RAM Linux left out, as fki's carve-out; the Mac's GPU driver does not come up
 #   neither               2 GiB asked of Linux in one piece, which a desktop that has run for a while does not have
 set -euo pipefail
@@ -23,20 +30,49 @@ for m in fki xnu; do
   [ "$(modinfo -F vermagic "$H/$m.ko" | cut -d' ' -f1)" = "$(uname -r)" ] || { echo "$m.ko is not built for $(uname -r)" >&2; exit 1; }
 done
 . "$V/mac.conf"
-CPUS=${CPUS:-2}; CPU_LIST=${CPU_LIST:-6,7}
-BOOTARGS=${BOOTARGS:-amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10 linux64_sandbox_lax=1 iomfb_set_block_debug=1 linux64_uc_pad=1 xnuinput_fixed_axes=1}
+DISK=${DISK:-$V/mac.img}; [ -f "$DISK" ] || { echo "no disk at $DISK (DISK=)" >&2; exit 1; }
+if [ -z "${CPU_LIST:-}" ]; then
+  CPU_LIST=$(for d in /sys/devices/system/cpu/cpu[0-9]*; do
+      [ "$(cat "$d/online" 2>/dev/null || echo 1)" = 1 ] && echo "$(cat "$d/cpu_capacity" 2>/dev/null || echo 0) ${d##*cpu}"
+    done | sort -k1,1nr -k2,2n | awk '{ printf "%s%s", s, $2; s = "," }')
+fi
+CPUS=${CPUS:-$(echo "$CPU_LIST" | tr ',' '\n' | wc -l)}
+# XNU's efficiency cores (xnu.ko's ecpus: bit n for the n-th CPU of CPU_LIST), so its AMP scheduler keeps foreground
+# threads off them: the CPUs below the host's largest capacity (a MacBook's Blizzard cores)
+ECPUS=0; MAXCAP=$(cat /sys/devices/system/cpu/cpu*/cpu_capacity 2>/dev/null | sort -n | tail -1); n=0
+for c in ${CPU_LIST//,/ }; do
+  [ $n -lt "$CPUS" ] || break
+  cap=$(cat /sys/devices/system/cpu/cpu$c/cpu_capacity 2>/dev/null || echo "$MAXCAP")
+  [ "$cap" = "$MAXCAP" ] || ECPUS=$((ECPUS | 1 << n))
+  n=$((n + 1))
+done
+# a disk older than the collection's macOS 27 (mac.conf's MACOS: 15.6.1 here before) takes four more ("A macOS 15 disk on
+# the 27.2 collection" in README.md): on a disk of its own macOS, linux64_uc_pad=1 pads the user-client structures that
+# its frameworks pass in the size they already have
+# A macOS 27.3 disk on a 16K host: watchdogd stops itself on a trap a few seconds in, and launchd started it to panic the
+# system when it exits; panic_on_crash_disabled=1 (XNU's own boot-arg: launchd's exit still panics) keeps the system up
+case ${MACOS:-} in
+  27*) OLD_MACOS="panic_on_crash_disabled=1" ;;
+  [0-9]*) OLD_MACOS="linux64_sandbox_lax=1 iomfb_set_block_debug=1 linux64_uc_pad=1 xnuinput_fixed_axes=1" ;;
+  *) echo "$V/mac.conf has no MACOS= (mk-macvm-disk.sh writes it): BOOTARGS= for this disk" >&2; [ -n "${BOOTARGS:-}" ] || exit 1 ;;
+esac
+BOOTARGS=${BOOTARGS:-amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10${OLD_MACOS:+ $OLD_MACOS}}
 # the screen: written FB_MS milliseconds apart (33), in memory (/dev/shm), where tools/hosted/xnu-view.py reads it
 FB=/dev/shm/xnu-fb.raw; FB_MS=${FB_MS:-33}
+FB_MAX=${FB_MAX:-3840x2400}
+FB_MB=$(( (${FB_MAX%x*} * ${FB_MAX#*x} * 4 + 1048575) >> 20 ))	# the room for that mode, in the boot data beside the RAM
 mkdir -p "$H/run"; : > "$H/run/input"; rm -f "$H/run/fb.raw" "$FB"; : > "$FB"; ln -s "$FB" "$H/run/fb.raw"	# (removed first: in /dev/shm root may not open another user's file to create it)
 chown "${SUDO_UID:-0}:${SUDO_GID:-0}" "$FB"; chmod 644 "$FB"
 rm -f "$H/run/keystore.bin"; truncate -s 1M "$H/run/keystore.bin"
 chown -R "${SUDO_UID:-0}:${SUDO_GID:-0}" "$H/run"
 
 CARVE=
-if grep -q 'cma=6G@0x10180000000' /proc/cmdline; then
-  # fki.ko takes the area when it loads: 5888 of its 6144 MiB, the rest stays the drivers' (DMA)
-  RESERVE_MB=${RESERVE_MB:-5888}
-  RAM_MB=${RAM_MB:-$((RESERVE_MB - 32 - 132))}	# up to 32 MiB to the first block boundary, then the image and the boot data
+CMA_MB=$(( $(awk '/^CmaTotal:/ {print $2}' /proc/meminfo) / 1024 ))
+if grep -qE '(^| )cma=' /proc/cmdline && [ "$CMA_MB" -ge 2048 ] && [ "${RESERVE_MB:-}" != 0 ]; then
+  # fki.ko takes the area when it loads: all of it but 256 MiB, which stays the drivers' (DMA). RESERVE_MB=0: no
+  # reservation, XNU's DRAM asked of Linux in one piece when xnu.ko loads (RAM_MB, as on a boot without cma=)
+  RESERVE_MB=${RESERVE_MB:-$(( (CMA_MB - 256) / 2 * 2 ))}
+  RAM_MB=${RAM_MB:-$((RESERVE_MB - 32 - 132 - FB_MB))}	# up to 32 MiB to the first block boundary, then the image, the boot data and the screen
   CARVE="reserve_mb=$RESERVE_MB"
 elif grep -qw 'mem=6G' /proc/cmdline; then
   # where this boot has things, for the record and for the checks below
@@ -62,10 +98,11 @@ PY
 )
   CARVE_BASE=${CARVE_BASE:-$1}; CARVE_MB=${CARVE_MB:-$2}
   [ "${CARVE_MB:-0}" -ge 2048 ] || { echo "the stretch Linux leaves is ${CARVE_MB:-0} MiB: $H/run/hostinfo-mem.txt" >&2; exit 1; }
-  RAM_MB=${RAM_MB:-$((CARVE_MB - 132))}	# the image, the boot data and the block below the image take the rest
+  RAM_MB=${RAM_MB:-$((CARVE_MB - 132 - FB_MB))}	# the image, the boot data, the screen and the block below the image take the rest
   CARVE="carve_base=$CARVE_BASE carve_mb=$CARVE_MB"
   echo "carve-out: $CARVE_MB MiB at $CARVE_BASE, RAM_MB=$RAM_MB"
 else
+  RESERVE_MB=
   RAM_MB=${RAM_MB:-1900}	# with the image under 2 GiB, the block asked of Linux in one piece
 fi
 
@@ -73,6 +110,14 @@ fi
 [ -e "$H/run/firmware-path.was" ] || cat /sys/module/firmware_class/parameters/path > "$H/run/firmware-path.was"
 printf %s "$H/fw" > /sys/module/firmware_class/parameters/path
 
+# xnu0, the hosted system's link, is no network of the host's: NetworkManager takes every new Ethernet device as soon as
+# it appears, asks it for DHCP and reports a failed connection. Told before fki.ko makes it, until the next boot
+# (/etc/NetworkManager/conf.d with the same line: for good)
+if command -v nmcli > /dev/null && [ -d /run/NetworkManager ]; then
+  mkdir -p /run/NetworkManager/conf.d
+  printf '[keyfile]\nunmanaged-devices=interface-name:xnu0\n' > /run/NetworkManager/conf.d/xnulinux.conf
+  nmcli general reload conf || echo "NetworkManager did not reload its configuration: it may take xnu0" >&2
+fi
 if [ -d /sys/module/fki ] && [ -n "$CARVE" ] && [ "$(cat /sys/module/fki/parameters/carve_mb)$(cat /sys/module/fki/parameters/reserve_mb)" = 00 ]; then rmmod fki; fi
 if [ -n "${RESERVE_MB:-}" ] && [ ! -d /sys/module/fki ]; then
   # the area holds Linux's movable pages until fki.ko takes it: the page cache out first, and again when a page in it
@@ -90,11 +135,25 @@ fi
 journalctl -k -b -q --no-pager -o cat --since "-10s" | grep '^fki:' || true
 
 # GPU=auto: the bridge's Linux end (./drm/xnudrmd, with virglrenderer on the host's render node) before xnu.ko, off
-# XNU's CPUs, and never restarted while XNU runs
-if [ "${GPU:-off}" = auto ]; then
+# XNU's CPUs (every CPU but CPU_LIST's), and never restarted while XNU runs
+if [ -z "${GPU:-}" ]; then
+  GPU=off; [ -x "$H/drm/xnudrmd" ] && ls /dev/dri/renderD* > /dev/null 2>&1 && GPU=auto
+  echo "GPU=$GPU"
+fi
+case $GPU in auto|off) ;; *) echo "GPU=$GPU: auto or off" >&2; exit 1 ;; esac
+if [ "$GPU" = auto ]; then
   pkill -x xnudrmd 2>/dev/null || true
   : > "$H/run/xnudrmd.log"
-  setsid nohup taskset -c 0-5 "$H/drm/xnudrmd" -v > "$H/run/xnudrmd.log" 2>&1 < /dev/null &
+  HOSTCPUS=$(for c in $(seq 0 $(($(nproc --all) - 1))); do case ",$CPU_LIST," in *",$c,"*) ;; *) printf '%s,' "$c";; esac; done)
+  PIN=(); [ -z "$HOSTCPUS" ] || PIN=(taskset -c "${HOSTCPUS%,}")	# XNU on every CPU: xnudrmd shares them
+  # Honeykrisp built with gpu/honeykrisp's patches, where gpu/honeykrisp/build.sh put it: for xnudrmd alone
+  # (HK_TILE_INPUTS and HK_TILE_INPUTS_LOG, the patch's switches for bisecting, pass through: sudo VAR=... bash run.sh)
+  ICD=(); for j in "$H"/mesa/share/vulkan/icd.d/asahi_icd.*.json; do [ -e "$j" ] && ICD=(env VK_DRIVER_FILES="$j"); done
+  [ ${#ICD[@]} = 0 ] || echo "xnudrmd on ${ICD[1]#VK_DRIVER_FILES=}"
+  # real-time: each host call holds a hosted CPU until xnudrmd has run, and among the render servers and the desktop on the
+  # host's CPUs it waited up to 9 ms to be scheduled (fki's hc_stats), under 1 ms so; it sleeps between calls, and the
+  # render servers it starts do not inherit it (--reset-on-fork)
+  setsid nohup "${ICD[@]}" "${PIN[@]}" chrt --reset-on-fork -f 10 "$H/drm/xnudrmd" -v > "$H/run/xnudrmd.log" 2>&1 < /dev/null &
   for _ in $(seq 1 100); do grep -q "xnudrmd: serving" "$H/run/xnudrmd.log" && break; sleep 0.1; done
   grep -q "xnudrmd: serving" "$H/run/xnudrmd.log" || { echo "xnudrmd did not start: $(tail -3 "$H/run/xnudrmd.log")" >&2; exit 1; }
   grep -E "xnudrmd: serving" "$H/run/xnudrmd.log" | tail -1
@@ -107,9 +166,9 @@ for try in 1 2 3; do
   fi
   T0=$(date +%s)
   setsid nohup insmod "$H/xnu.ko" mode=3 cpus="$CPUS" ram_mb="$RAM_MB" image=xnu/kc.bin trustcache=xnu/trustcache-mac.bin \
-    disk="$V/mac.img" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
-    input_in="$H/run/input" fb_dump="$FB" fb_dump_ms="$FB_MS" keystore="$H/run/keystore.bin" bootargs="\"$BOOTARGS\"" \
-    serial="XN${ID:0:10}" ecid="0x${ID:10:12}" > "$H/run/insmod.log" 2>&1 < /dev/null &
+    disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
+    input_in="$H/run/input" fb_dump="$FB" fb_dump_ms="$FB_MS" fb_max_width="${FB_MAX%x*}" fb_max_height="${FB_MAX#*x}" keystore="$H/run/keystore.bin" bootargs="\"$BOOTARGS\"" \
+    serial="XN${ID:0:10}" ecid="0x${ID:10:12}" ecpus="$ECPUS" > "$H/run/insmod.log" 2>&1 < /dev/null &
   sleep 6
   LOG=$(journalctl -k -b -q --no-pager -o cat --since "@$T0")
   echo "$LOG" | grep -q "contiguous allocation failed" || break
@@ -121,5 +180,13 @@ echo "$LOG" | grep -E '^fki: (xnu|carve|[0-9])' | tail -25 | cut -c1-160
 # the hosted console and the screen, for the user who started this
 [ ! -e /dev/xnu-chan0 ] || chown "${SUDO_UID:-0}" /dev/xnu-chan0
 chmod a+r "$FB" 2>/dev/null || true
-if [ -d /sys/module/xnu ]; then echo "started: kernel log with journalctl -k -f, stop with sudo bash $H/stop.sh"
-else echo "xnu.ko is not loaded: $(cat "$H/run/insmod.log")" >&2; exit 1; fi
+[ -d /sys/module/xnu ] || { echo "xnu.ko is not loaded: $(cat "$H/run/insmod.log")" >&2; exit 1; }
+# No sleep while it runs: neither module takes the CPUs XNU is on through a suspend (README.md, "Start, look, stop"), and
+# the machine froze on resume. A block on logind's sleep (the lid and the menu's Suspend included) for as long as xnu.ko
+# is loaded; without logind the run goes on with a warning.
+if command -v systemd-inhibit > /dev/null; then
+  setsid nohup systemd-inhibit --what=sleep --mode=block --who=xnulinux --why="a hosted macOS is running" \
+    bash -c 'while [ -d /sys/module/xnu ]; do sleep 5; done' > /dev/null 2>&1 < /dev/null &
+  echo "sleep blocked while the hosted system runs (stop.sh first, then suspend)"
+else echo "no systemd-inhibit: do not suspend while the hosted system runs (the machine freezes on resume)" >&2; fi
+echo "started: kernel log with journalctl -k -f, stop with sudo bash $H/stop.sh"

@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """The hosted macOS in a window on the Linux desktop: its screen, and the keyboard and pointer while the window has them.
 
-    xnu-view.py [--fb /var/tmp/xnu-fb.raw] [--input /var/tmp/xnu-input] [--screen 1280x800] [--fps 30] [--window]
+    xnu-view.py [--fb /var/tmp/xnu-fb.raw] [--input /var/tmp/xnu-input] [--fps 30] [--window]
 
 The screen is xnu.ko's fb_dump file (raw BGRA, as fb2png.py reads it), read --fps times a second: xnu.ko writes it
 every fb_dump_ms milliseconds, one second by default, so start it with a matching fb_dump_ms and the file where
-writing it costs nothing (/dev/shm). Input goes where xnu-input.py's does: Linux evdev records appended to xnu.ko's
+writing it costs nothing (/dev/shm). The picture is in the display's mode, which the dump's last 16 bytes give (a
+counter, odd while xnu.ko writes the rows, then the width and the height), and follows it when it changes (fb_mode,
+xnu-vt --mode). Input goes where xnu-input.py's does: Linux evdev records appended to xnu.ko's
 input_in, the keys by the keyboard's own codes (GTK's hardware keycode is the evdev code plus 8), the pointer as
 absolute positions inside the picture.
 
@@ -33,7 +35,7 @@ BUTTONS = {1: 0x110, 2: 0x112, 3: 0x111}	# GDK's button numbers: left, middle, r
 class View(Gtk.ApplicationWindow):
     def __init__(self, app, a):
         super().__init__(application=app, title='macOS (xnulinux)')
-        self.w, self.h = (int(n) for n in a.screen.split('x'))
+        self.w, self.h = 0, 0	# the display's mode, from the dump
         self.fb = open(a.fb, 'rb', buffering=0)
         self.out = open(a.input, 'ab', buffering=0)
         self.frame = None
@@ -66,9 +68,18 @@ class View(Gtk.ApplicationWindow):
 
     # --- the screen
     def tick(self):
-        data = os.pread(self.fb.fileno(), self.w * self.h * 4, 0)
-        if len(data) == self.w * self.h * 4 and data != self.frame:
-            self.frame = data
+        fd = self.fb.fileno()
+        size = os.fstat(fd).st_size
+        if size < 16:
+            return True		# no frame written yet
+        seq, w, h = struct.unpack('<QII', os.pread(fd, 16, size - 16))
+        if seq & 1 or not w or not h or w * h * 4 > size - 16:
+            return True		# being written, or no mode yet
+        data = os.pread(fd, w * h * 4, 0)
+        if struct.unpack('<Q', os.pread(fd, 8, size - 16))[0] != seq:
+            return True		# written over while it was read: the next tick
+        if (w, h) != (self.w, self.h) or data != self.frame:
+            self.w, self.h, self.frame = w, h, data
             self.area.queue_draw()
         return True
 
@@ -115,6 +126,8 @@ class View(Gtk.ApplicationWindow):
         return True
 
     def motion(self, ctl, px, py):
+        if self.w < 2 or self.h < 2:
+            return		# no picture yet: nowhere to point
         x, y, scale = self.box
         mx = min(max((px - x) / scale, 0), self.w - 1)
         my = min(max((py - y) / scale, 0), self.h - 1)
@@ -166,7 +179,6 @@ def main():
     p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     p.add_argument('--fb', default='/var/tmp/xnu-fb.raw')
     p.add_argument('--input', default='/var/tmp/xnu-input')
-    p.add_argument('--screen', default='1280x800')
     p.add_argument('--fps', type=int, default=30)
     p.add_argument('--window', action='store_true')
     a = p.parse_args()

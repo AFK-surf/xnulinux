@@ -37,7 +37,8 @@ image-based host, a container), the run half on the host as root:
 
 ### The run's directory
 
-Everything of a run is in one directory, `~/xnuvm/host`, beside the disk (`~/xnuvm/mac.img`, `~/xnuvm/mac.conf`).
+Everything of a run is in one directory, `~/xnuvm/host`, beside the disk (`~/xnuvm/mac.img`, `~/xnuvm/mac.conf`;
+`DISK=` for a disk elsewhere: the run's directory needs a filesystem with symbolic links and owners, exFAT has neither).
 The scripts of `host/` are linked into it, and find the rest by where they are:
 
     mkdir -p ~/xnuvm/host/fw/xnu
@@ -53,7 +54,7 @@ The scripts of `host/` are linked into it, and find the rest by where they are:
 |---|---|
 | `fki.ko`, `xnu.ko` | built for the running kernel (`run.sh` refuses another's) |
 | `fw/xnu/kc.bin`, `fw/xnu/trustcache-mac.bin` | read through the kernel's firmware path, which `run.sh` sets and `stop.sh` gives back |
-| `drm/xnudrmd` | for `GPU=auto` only ("The Mac's GPU" below) |
+| `drm/xnudrmd` | the GPU bridge: where it and a render node are there, `run.sh` starts it (`GPU=auto`; `GPU=off` without) ("The Mac's GPU" below) |
 | `run/` | the run's files: `input` (keys and pointer), `fb.raw` (a link to the screen in `/dev/shm`), the keystore, logs |
 
 ### Memory: one boot entry
@@ -64,7 +65,7 @@ once; `boot-once.sh remove` takes it away. A reboot without it is the usual Fedo
 
 | the boot's command line | the hosted system gets | the Mac's GPU in Fedora |
 |---|---|---|
-| `cma=6G@0x10180000000 nokaslr` (the entry `boot-once.sh` makes) | `RESERVE_MB`, 5888 MiB at most | works: Fedora's desktop on it, and `GPU=auto` |
+| `cma=6G@0x10180000000 nokaslr` (the entry `boot-once.sh` makes; any size, e.g. `cma=16G@0x10180000000` on a 32 GB M2 Pro) | `RESERVE_MB`, the area less 256 MiB (5888 of 6 GiB) | works: Fedora's desktop on it, and `GPU=auto` |
 | `mem=6G nokaslr` (`sudo ARGS="mem=6G nokaslr" bash boot-once.sh`) | 6816 MiB, always there | no render node: Fedora's desktop on llvmpipe, no `GPU=auto` |
 | neither | 2 GiB if Linux has them in one piece | works, but a desktop that has run for a while has no such piece |
 
@@ -140,8 +141,10 @@ in the hosted console `ifconfig en0 inet 192.168.77.2 netmask 255.255.255.0 up`,
     ~/xnuvm/host/view.sh                         # the screen, keyboard and pointer: as the user, no root
     sudo bash ~/xnuvm/host/stop.sh               # sync in the hosted system, both modules out
 
-`run.sh` takes `CPUS` (2), `CPU_LIST` (`6,7`: Firestorm cores), `RAM_MB`, `BOOTARGS` and `FB_MS` (33: how often the
-screen is written). The desktop is there about a minute after `started`. The screen is 1280x800.
+`run.sh` takes `CPU_LIST` (every CPU, the fastest first; XNU's CPUs give theirs back to Linux while idle, and the
+Blizzard ones are XNU's efficiency cores; `CPU_LIST=6,7` for two Firestorm cores only), `CPUS` (`CPU_LIST`'s count), `RAM_MB`, `BOOTARGS`, `FB_MS` (33: how often the
+screen is written) and `FB_MAX` (3840x2400: the largest mode that may be asked for). The desktop is there about a
+minute after `started`. The screen is 1280x800 until another mode is asked for.
 
 - **The window.** `view.sh` is `tools/hosted/xnu-view.py`: the picture `xnu.ko` writes to `/dev/shm/xnu-fb.raw`,
   scaled to the window, and the window's keys and pointer written to `run/input`. Full screen; F11 changes that, and
@@ -150,6 +153,21 @@ screen is written). The desktop is there about a minute after `started`. The scr
   the keyboard, GNOME's shortcuts go to the hosted system, and the Super key is its Command key; GNOME asks once
   whether the window may. Super+Alt+Left and Super+Alt+Right are not passed on: they give the shortcuts back, and
   are GNOME's own way to the next workspace, so the same keys go from Fedora to macOS and back.
+- **On a VT of its own.** `tools/hosted/xnu-vt` (`docs/display.md`) with `--output gpu` shows the hosted frames
+  through Honeykrisp with no copy on the CPU, at the panel's refresh (120 Hz on an M2 Pro MacBook Pro), the pages
+  imported as fki's dma-buf; `--mode native@2` gives macOS the panel's resolution at twice the density. Start it from
+  the desktop (the touchpad is opened then) and switch with Fn+Ctrl+Option+F8. The output is the display subsystem's
+  card, not the GPU's (`…406400000.gpu-card` has no KMS), and its number changes between boots:
+
+      sudo xnu-vt --tty /dev/tty8 --card /dev/dri/by-path/platform-soc:display-subsystem-card --output gpu \
+          --mode native@2 --input ~/xnuvm/host/run/input
+
+  Coming back to `--output gpu`'s VT after another VT had the display (the desktop or a text console; the first
+  time on the VT was always right) froze every VT, the kernel still logging: the VT switch waits for xnu-vt, and
+  xnu-vt released the Vulkan display when it left and acquired it again when it came back. It now keeps the display
+  and its swapchain and only drops master, and comes back from the desktop and from a text console alike.
+  `--output kms` did not freeze.
+
 - **The pointer** shown is Fedora's: the hosted cursor is a layer of its own that is not in the picture.
 - **The console** is `/dev/xnu-chan0`, a root shell of the hosted system, the user's after `run.sh`:
   `printf 'sw_vers\n' >> /dev/xnu-chan0`, the answer in the kernel log (`journalctl -k -f`, lines
@@ -157,9 +175,17 @@ screen is written). The desktop is there about a minute after `started`. The scr
 - **Without the window:** `tools/hosted/fb2png.py /dev/shm/xnu-fb.raw 1280 800 out.png` for a picture,
   `tools/hosted/xnu-input.py --file ~/xnuvm/host/run/input click 640 400 type hello` for input.
 - A disk older than the collection (macOS 15 on the 27.2 collection) needs the boot arguments of "A macOS 15 disk on
-  the 27.2 collection" below, which are `run.sh`'s defaults.
+  the 27.2 collection" below: `run.sh` adds them when `mac.conf`'s `MACOS` is older than 27, and leaves them out for
+  a macOS 27 disk, whose frameworks a padded user-client structure (`linux64_uc_pad=1`) does not fit.
 
-Stop the hosted system before the Mac sleeps, reboots or the guest is started: nothing else ends it cleanly.
+`fki.ko` brings up `xnu0`, the hosted system's link, which NetworkManager takes for a network of the host's and reports
+as a failed connection. `run.sh` tells it to leave `xnu0` alone before loading `fki.ko`, until the next boot
+(`/run/NetworkManager/conf.d`); for good, the same `[keyfile]` and `unmanaged-devices=interface-name:xnu0` in
+`/etc/NetworkManager/conf.d/xnulinux.conf`.
+
+Stop the hosted system before the Mac sleeps, reboots or the guest is started: nothing else ends it cleanly. A suspend
+with it running froze the machine on resume, so `run.sh` blocks sleep (`systemd-inhibit`, the lid included) until
+`xnu.ko` is unloaded.
 
 ### In a KVM guest instead
 
@@ -333,8 +359,22 @@ of 48 and of 47 bits: `fki-ko/test/iface` (enter, cpus, mem, window, fault, unde
 collection without Apple's kexts (`scripts/free-kc`, made at the 16K kernel's link address) boots from an HFS+ disk and
 runs a static `launchd` at EL0 that forks and reaps its child, on one CPU and two. `xnu-ko/test` has 16K cases.
 
-Not run on hardware with 16K pages: `fki-ko/test`, more than two CPUs, the GPU bridge, a macOS 27 disk, a 47-bit 16K
-kernel, and an EL0 host.
+On a second machine, a MacBook Pro with an M2 Pro (32 GB) under an Asahi kernel of an EL10 distribution
+(`7.3.4-0.hs100.el10.aarch64+16k`, 16K pages, 48 bits, Linux at EL2): `fki-ko/test/iface` (enter, cpus, mem,
+window, fault, undef) passes, and `host/smoke.sh` with the collection without Apple's kexts runs `launchd` at EL0 on
+one CPU (Linux's CPU 8), to its fork, wait4 and halt.
+
+On the same M2 Pro, a macOS 27.3 (`26C62`) disk from `scripts/mk-macvm-disk.sh` with the collection linked from
+27.3's kernelcache, from `host/run.sh` with `DISK=` on a USB drive, `CPUS=2 CPU_LIST=8,9 RESERVE_MB=0 RAM_MB=3072` (no
+`cma=` reservation: XNU's DRAM asked of Linux when `xnu.ko` loads): the desktop, rendered on the hosted CPUs, slowly.
+watchdogd stops itself on a trap (`brk #1`, SIGTRAP) a few seconds in, every run, and launchd starts it to panic the
+system when it exits: `run.sh` gives a macOS 27 disk `panic_on_crash_disabled=1`. Why watchdogd stops is open.
+
+Then the same disk with a `cma=` reservation, every CPU of the M2 Pro and its GPU ("The Mac's GPU" above, with the
+patched Honeykrisp), shown by `xnu-vt --output gpu --mode native@2` at 3024x1964 and 120 Hz: a large Safari window moved
+evenly to and fro is at a new place in 489 of the 493 frames shown, and a frame takes the GPU under 6 ms.
+
+Not run with 16K pages: a 47-bit 16K kernel on hardware, and an EL0 host.
 
 ## Linux at EL2
 
@@ -398,7 +438,7 @@ With that, `xnudrmd` on virglrenderer serves the Mac's GPU (Honeykrisp) to the h
 window with its picture on `Virtio-GPU Venus (Apple M1 Pro (G13S C0))`. `xnudrmd` took the host's pages for 4 KiB
 ones when it listed a mapping's physical ranges (fki answers one address a page of the host's): every client's first
 mapping came out as 36 ranges of which 27 were not addresses, and the hosted driver's `vkCreateInstance` failed
-(`Venus backend open failed (device open: OutOfMemory(Host))`, then lavapipe). 
+(`Venus backend open failed (device open: OutOfMemory(Host))`, then lavapipe).
 
 WindowServer blends in its shaders over their own read of the target, an extended-range one at its login. Honeykrisp has
 neither the pixel interlock nor rasterization-order attachment access; metal2vulkan reads the target there through the
