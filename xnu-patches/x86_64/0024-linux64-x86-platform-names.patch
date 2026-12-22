@@ -1,0 +1,62 @@
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+index c767704..6ebeff1 100644
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -2359,11 +2359,57 @@ class IOPanicPlatform : IOPlatformExpert {
+ 
+ public:
+ 	bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
++#if defined(LINUX64)
++	bool getMachineName(char * name, int maxLength) APPLE_KEXT_OVERRIDE;
++	bool getModelName(char * name, int maxLength) APPLE_KEXT_OVERRIDE;
++	bool getTargetName(char * name, int maxLength) APPLE_KEXT_OVERRIDE;
++	bool getProductName(char * name, int maxLength) APPLE_KEXT_OVERRIDE;
++#endif
+ };
+ 
+ 
+ OSDefineMetaClassAndStructors(IOPanicPlatform, IOPlatformExpert);
+ 
++#if defined(LINUX64)
++/*
++ * hw.machine, hw.model, hw.target and hw.product of a hosted system: a Mac's platform driver reads them from the firmware's
++ * tables, and there is none here, so the names say what runs (userland asks for them at startup and a failure is EINVAL).
++ */
++static bool
++linux64_platform_name(char * name, int maxLength, const char * value)
++{
++	if (maxLength <= 0) {
++		return false;
++	}
++	strlcpy(name, value, (size_t)maxLength);
++	return true;
++}
++
++bool
++IOPanicPlatform::getMachineName(char * name, int maxLength)
++{
++	return linux64_platform_name(name, maxLength, "x86_64");
++}
++
++bool
++IOPanicPlatform::getModelName(char * name, int maxLength)
++{
++	return linux64_platform_name(name, maxLength, "xnulinux");
++}
++
++bool
++IOPanicPlatform::getTargetName(char * name, int maxLength)
++{
++	return linux64_platform_name(name, maxLength, "xnulinux");
++}
++
++bool
++IOPanicPlatform::getProductName(char * name, int maxLength)
++{
++	return linux64_platform_name(name, maxLength, "xnulinux");
++}
++#endif
++
+ 
+ bool
+ IOPanicPlatform::start(IOService * provider)

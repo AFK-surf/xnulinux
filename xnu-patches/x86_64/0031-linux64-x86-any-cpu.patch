@@ -1,0 +1,347 @@
+diff --git a/osfmk/i386/asm.h b/osfmk/i386/asm.h
+index c65a90b..4e31e64 100644
+--- a/osfmk/i386/asm.h
++++ b/osfmk/i386/asm.h
+@@ -390,6 +390,7 @@
+  */
+ #define LOAD_CPU_DATA					\
+ 	rdpid	%r10				;	\
++	.byte	0x0f, 0x1f, 0x44, 0x00, 0x00	;	\
+ 	andl	$63, %r10d			;	\
+ 	leaq	EXT(cpu_data_ptr)(%rip), %r11	;	\
+ 	movq	(%r11,%r10,8), %r10		;
+diff --git a/osfmk/i386/commpage/commpage.c b/osfmk/i386/commpage/commpage.c
+index 5386f2b..19be37d 100644
+--- a/osfmk/i386/commpage/commpage.c
++++ b/osfmk/i386/commpage/commpage.c
+@@ -391,8 +391,12 @@ commpage_init_cpu_capabilities( void )
+ 	}
+ 
+ 	if (cpuid_leaf7_features() & CPUID_LEAF7_FEATURE_ERMS) {
++#if defined(LINUX64)
++		bits |= kHasENFSTRG;	/* Linux clears ERMS where fast strings are off; AMD CPUs have no IA32_MISC_ENABLE */
++#else
+ 		uint64_t misc_enable = rdmsr64(MSR_IA32_MISC_ENABLE);
+ 		setif(bits, kHasENFSTRG, (misc_enable & 1ULL));
++#endif
+ 	}
+ 
+ 	_cpu_capabilities = bits;               // set kernel version for use by drivers etc
+diff --git a/osfmk/i386/cpu_data.h b/osfmk/i386/cpu_data.h
+index 54d59c7..0255fd8 100644
+--- a/osfmk/i386/cpu_data.h
++++ b/osfmk/i386/cpu_data.h
+@@ -366,7 +366,8 @@ linux64_cpu_data(void)
+ {
+ 	unsigned long id;
+ 
+-	__asm__ volatile (".byte 0xf3, 0x48, 0x0f, 0xc7, 0xf8" : "=a"(id));	/* rdpid %rax */
++	/* rdpid %rax; nopl (%rax). On a CPU without RDPID xnu.ko rewrites these eight bytes before XNU runs (xnu_main.c) */
++	__asm__ volatile (".byte 0xf3, 0x48, 0x0f, 0xc7, 0xf8, 0x0f, 0x1f, 0x00" : "=a"(id) : : "cc");
+ 	return cpu_data_ptr[id & (MAX_CPUS - 1)];
+ }
+ #define CPU_DATA()            linux64_cpu_data()
+diff --git a/osfmk/i386/cpuid.c b/osfmk/i386/cpuid.c
+index 23378d5..c3a9a1c 100644
+--- a/osfmk/i386/cpuid.c
++++ b/osfmk/i386/cpuid.c
+@@ -365,10 +365,22 @@ cpuid_set_cache_info( i386_cpu_info_t * info_p )
+ 	 * Most processors Mac OS X supports implement this flavor of CPUID.
+ 	 * Loop over each cache on the processor.
+ 	 */
++	uint32_t cache_leaf = 4;
+ 	cpuid_fn(0, cpuid_result);
+ 	if (cpuid_result[eax] >= 4) {
+ 		cpuid_deterministic_supported = TRUE;
+ 	}
++#if defined(LINUX64)
++	/* AMD (and Hygon) describe their caches in leaf 0x8000001D, laid out as Intel's leaf 4, when they have topology extensions */
++	if (strncmp(CPUID_VID_INTEL, info_p->cpuid_vendor, sizeof(info_p->cpuid_vendor)) != 0 &&
++	    info_p->cpuid_max_ext >= 0x8000001d) {
++		cpuid_fn(0x80000001, cpuid_result);
++		if (cpuid_result[ecx] & (1u << 22)) {
++			cache_leaf = 0x8000001d;
++			cpuid_deterministic_supported = TRUE;
++		}
++	}
++#endif
+ 
+ 	for (index = 0; cpuid_deterministic_supported; index++) {
+ 		cache_type_t    type = Lnone;
+@@ -382,7 +394,7 @@ cpuid_set_cache_info( i386_cpu_info_t * info_p )
+ 		uint32_t        cache_partitions;
+ 		uint32_t        colors;
+ 
+-		reg[eax] = 4;           /* cpuid request 4 */
++		reg[eax] = cache_leaf;  /* cpuid request 4 */
+ 		reg[ecx] = index;       /* index starting at 0 */
+ 		cpuid(reg);
+ 		DBG("cpuid(4) index=%d eax=0x%x\n", index, reg[eax]);
+@@ -677,7 +689,11 @@ cpuid_set_generic_info(i386_cpu_info_t *info_p)
+ 	info_p->cpuid_features  = quad(reg[ecx], reg[edx]);
+ 
+ 	/* Get "processor flag"; necessary for microcode update matching */
++#if defined(LINUX64)
++	info_p->cpuid_processor_flag = 0;	/* microcode is Linux's, and an AMD CPU has no such MSR */
++#else
+ 	info_p->cpuid_processor_flag = (rdmsr64(MSR_IA32_PLATFORM_ID) >> 50) & 0x7;
++#endif
+ 
+ 	/* Fold extensions into family/model */
+ 	if (info_p->cpuid_family == 0x0f || info_p->cpuid_family == 0x06) {
+@@ -965,13 +981,10 @@ cpuid_set_info(void)
+ 	/* verify we are running on a supported CPU */
+ #if defined(LINUX64)
+ 	/*
+-	 * Hosted by xnu.ko: the host's CPU is whatever Linux runs on, newer than XNU's table of families (it ends at Comet
+-	 * Lake). An Intel CPU it does not know is taken as the newest family it does, where hardware XNU would stop.
++	 * Hosted by xnu.ko: the host's CPU is whatever Linux runs on: AMD's, or Intel's newer than XNU's table of families
++	 * (it ends at Comet Lake). One it does not know is taken as the newest family it does, where hardware XNU would
++	 * stop. What XNU does by family is power management and MSRs, which are Linux's; features are CPUID's bits.
+ 	 */
+-	if (strncmp(CPUID_VID_INTEL, info_p->cpuid_vendor,
+-	    min(strlen(CPUID_STRING_UNKNOWN) + 1, sizeof(info_p->cpuid_vendor)))) {
+-		panic("Unsupported CPU");
+-	}
+ 	if (cpuid_set_cpufamily(info_p) == CPUFAMILY_UNKNOWN) {
+ 		info_p->cpuid_cpufamily = CPUFAMILY_INTEL_COMETLAKE;
+ 	}
+@@ -1009,6 +1022,25 @@ cpuid_set_info(void)
+ 	 * (which determines whether SMT/Hyperthreading is active).
+ 	 */
+ 
++#if defined(LINUX64)
++	/*
++	 * Hosted: the CPUs are the Linux CPUs xnu.ko was given, not the package's, which CPUID and MSR_CORE_THREAD_COUNT
++	 * describe (and which may have cores of two kinds): one package of that many single-thread cores under one last-level cache.
++	 */
++	uint32_t hosted_cpus = 1;
++	if (!PE_parse_boot_argn("xnulinux_cpus", &hosted_cpus, sizeof(hosted_cpus)) || hosted_cpus < 1) {
++		hosted_cpus = 1;
++	}
++	info_p->core_count = info_p->thread_count = hosted_cpus;
++	cpuid_set_cache_info(info_p);
++	info_p->cpuid_cores_per_package = info_p->cpuid_logical_per_package = hosted_cpus;
++	for (cache_type_t type = L1I; type < LCACHE_MAX; type++) {
++		if (info_p->cache_sharing[type] != 0) {
++			info_p->cache_sharing[type] = 1;
++		}
++	}
++	info_p->cache_sharing[info_p->cache_size[L3U] != 0 ? L3U : L2U] = hosted_cpus;
++#else
+ 	/*
+ 	 * Not all VMMs emulate MSR_CORE_THREAD_COUNT (0x35).
+ 	 */
+@@ -1053,6 +1085,7 @@ cpuid_set_info(void)
+ 		}
+ 		}
+ 	}
++#endif /* LINUX64 */
+ 
+ 	DBG("cpuid_set_info():\n");
+ 	DBG("  core_count   : %d\n", info_p->core_count);
+@@ -1559,6 +1592,10 @@ cpuid_wa_required(cpu_wa_e wa)
+ 		return CWA_FORCE_OFF;
+ 	}
+ 
++#if defined(LINUX64)
++	return CWA_OFF;		/* the CPU's errata and side channels are worked around by Linux: the MSRs are its own */
++#endif
++
+ 	switch (wa) {
+ 	case CPU_INTEL_SEGCHK:
+ 		/* First, check to see if this CPU requires the workaround */
+diff --git a/osfmk/i386/proc_reg.h b/osfmk/i386/proc_reg.h
+index 63a6060..dde0089 100644
+--- a/osfmk/i386/proc_reg.h
++++ b/osfmk/i386/proc_reg.h
+@@ -500,8 +500,18 @@ stac(void)
+  * pointer indirection), this allows gcc to optimize better
+  */
+ 
++#if defined(LINUX64)
++/*
++ * Reads are Linux's too: which model-specific registers exist depends on the CPU's maker and model, and reading one that
++ * does not exist is a fault in Linux. The segment bases exist in every x86-64 CPU; any other read is said once and reads 0.
++ */
++extern uint64_t linux64_rdmsr(uint32_t msr);
++#define rdmsr(msr, lo, hi) \
++	({ uint64_t _linux64_msr = linux64_rdmsr(msr); (lo) = (uint32_t)_linux64_msr; (hi) = (uint32_t)(_linux64_msr >> 32); })
++#else
+ #define rdmsr(msr, lo, hi) \
+ 	__asm__ volatile("rdmsr" : "=a" (lo), "=d" (hi) : "c" (msr))
++#endif
+ 
+ #if defined(LINUX64)
+ #define wrmsr(msr, lo, hi) \
+diff --git a/osfmk/x86_64/linux64.c b/osfmk/x86_64/linux64.c
+index 9c44e79..1a912a9 100644
+--- a/osfmk/x86_64/linux64.c
++++ b/osfmk/x86_64/linux64.c
+@@ -241,6 +241,34 @@ linux64_forbidden(const char *what, uintptr_t arg)
+ 	}
+ }
+ 
++/* proc_reg.h's rdmsr: the few MSRs of every x86-64 CPU are read, any other reads 0 and is named once */
++uint64_t
++linux64_rdmsr(uint32_t msr)
++{
++	static uint32_t said[16];
++	static unsigned nsaid;
++	uint32_t lo, hi;
++
++	switch (msr) {
++	case MSR_IA32_FS_BASE:
++	case MSR_IA32_GS_BASE:
++	case MSR_IA32_KERNEL_GS_BASE:
++	case MSR_IA32_EFER:
++		__asm__ volatile ("rdmsr" : "=a" (lo), "=d" (hi) : "c" (msr));
++		return ((uint64_t)hi << 32) | lo;
++	}
++	for (unsigned i = 0; i < nsaid; i++) {
++		if (said[i] == msr) {
++			return 0;
++		}
++	}
++	if (nsaid < sizeof(said) / sizeof(said[0])) {
++		said[nsaid++] = msr;
++		kprintf("linux64: XNU reads MSR 0x%x, which is Linux's: 0\n", msr);
++	}
++	return 0;
++}
++
+ void
+ linux64_report_panic(const char *msg, unsigned long caller)
+ {
+@@ -1085,60 +1113,53 @@ linux64_tables_check(void)
+ void
+ linux64_x86_init(void *arg)
+ {
+-	unsigned eax, ebx, ecx, edx;
+-
+ 	say("linux64: XNU x86_64 entered by xnu.ko\n");
+-	__asm__ volatile ("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(7), "c"(0));
+-	if (!(ecx & (1u << 22))) {
+-		say("linux64: this CPU has no RDPID: XNU's per-CPU data cannot be found\n");
+-	} else {
+-		linux64_percpu_check();
+-		linux64_kc_check((const struct linux64_x86_boot *)arg);
+-		linux64_platform_check((const struct linux64_x86_boot *)arg);
+-		linux64_kprintf_check();
+-		linux64_clock_check();
+-		say("linux64: kernel_startup_bootstrap...\n");
+-		kernel_startup_bootstrap();
+-		say("linux64: kernel_startup_bootstrap returned\n");
+-		linux64_idle_pts_init((const struct linux64_x86_boot *)arg);
+-		linux64_call2(LINUX64_CALL_KERNEL_TABLES, (unsigned long)IdlePDPT, 0);
+-		linux64_tables_check();
+-		timer_call_init();
+-		cpu_init();
+-		kernel_startup_initialize_upto(STARTUP_SUB_KPRINTF);
+-		/*
+-		 * The console is the serial one, whose output goes to the host's log (pal_serial_putc): what i386_init does for
+-		 * a serial= boot-arg. Without it XNU's console stays the video one, and with no screen printf's output is lost.
+-		 */
+-		if (((const struct linux64_x86_boot *)arg)->video_pa == 0) {
+-			serialmode |= SERIALMODE_OUTPUT;
+-			serial_console_enabled = true;
+-			(void)switch_to_serial_console();
+-		}	/* with a screen the console stays the video one, which also writes the host's log (cons_ops) */
+-		disableConsoleOutput = FALSE;
+-		PE_init_printf(FALSE);
+-		kprintf("version = %s\n", version);
+-		kprintf("kprintf initialized: PE_kputc is %p, pal_serial_putc %p\n", (void *)PE_kputc, (void *)pal_serial_putc);
+-		say("linux64: i386_vm_init...\n");
+-		i386_vm_init(0, TRUE, &linux64_boot_args);
+-		say("linux64: i386_vm_init returned\n");
+-		PE_init_platform(TRUE, &linux64_boot_args);
+-		PE_create_console();
+-		thread_t thread = thread_bootstrap();
+-		machine_set_current_thread(thread);
+-		say_kv("thread_bootstrap: the boot CPU's thread", (unsigned long)current_thread_volatile());
+-		processor_bootstrap();
+-		say("linux64: processor_bootstrap returned\n");
+-		/* the firmware's CPU count, which ACPI gives on hardware: xnu.ko's cpus parameter, in the boot-args (default one) */
+-		{
+-			uint32_t n = 1;
+-			if (!PE_parse_boot_argn("xnulinux_cpus", &n, sizeof(n)) || n < 1 || n > 16) {
+-				n = 1;
+-			}
+-			max_cpus_from_firmware = n;
++	linux64_percpu_check();
++	linux64_kc_check((const struct linux64_x86_boot *)arg);
++	linux64_platform_check((const struct linux64_x86_boot *)arg);
++	linux64_kprintf_check();
++	linux64_clock_check();
++	say("linux64: kernel_startup_bootstrap...\n");
++	kernel_startup_bootstrap();
++	say("linux64: kernel_startup_bootstrap returned\n");
++	linux64_idle_pts_init((const struct linux64_x86_boot *)arg);
++	linux64_call2(LINUX64_CALL_KERNEL_TABLES, (unsigned long)IdlePDPT, 0);
++	linux64_tables_check();
++	timer_call_init();
++	cpu_init();
++	kernel_startup_initialize_upto(STARTUP_SUB_KPRINTF);
++	/*
++	 * The console is the serial one, whose output goes to the host's log (pal_serial_putc): what i386_init does for
++	 * a serial= boot-arg. Without it XNU's console stays the video one, and with no screen printf's output is lost.
++	 */
++	if (((const struct linux64_x86_boot *)arg)->video_pa == 0) {
++		serialmode |= SERIALMODE_OUTPUT;
++		serial_console_enabled = true;
++		(void)switch_to_serial_console();
++	}	/* with a screen the console stays the video one, which also writes the host's log (cons_ops) */
++	disableConsoleOutput = FALSE;
++	PE_init_printf(FALSE);
++	kprintf("version = %s\n", version);
++	kprintf("kprintf initialized: PE_kputc is %p, pal_serial_putc %p\n", (void *)PE_kputc, (void *)pal_serial_putc);
++	say("linux64: i386_vm_init...\n");
++	i386_vm_init(0, TRUE, &linux64_boot_args);
++	say("linux64: i386_vm_init returned\n");
++	PE_init_platform(TRUE, &linux64_boot_args);
++	PE_create_console();
++	thread_t thread = thread_bootstrap();
++	machine_set_current_thread(thread);
++	say_kv("thread_bootstrap: the boot CPU's thread", (unsigned long)current_thread_volatile());
++	processor_bootstrap();
++	say("linux64: processor_bootstrap returned\n");
++	/* the firmware's CPU count, which ACPI gives on hardware: xnu.ko's cpus parameter, in the boot-args (default one) */
++	{
++		uint32_t n = 1;
++		if (!PE_parse_boot_argn("xnulinux_cpus", &n, sizeof(n)) || n < 1 || n > 16) {
++			n = 1;
+ 		}
+-		say("linux64: machine_startup...\n");
+-		machine_startup();
++		max_cpus_from_firmware = n;
+ 	}
++	say("linux64: machine_startup...\n");
++	machine_startup();
+ 	linux64_call2(LINUX64_CALL_HALT, 0, 0);
+ }
+diff --git a/osfmk/x86_64/locore.s b/osfmk/x86_64/locore.s
+index f514296..9e78cf2 100644
+--- a/osfmk/x86_64/locore.s
++++ b/osfmk/x86_64/locore.s
+@@ -113,6 +113,10 @@ LEXT(recover_table_end)			;\
+  * int rdmsr_carefully(uint32_t msr, uint32_t *lo, uint32_t *hi)
+  */
+ ENTRY(rdmsr_carefully)
++#if defined(LINUX64)
++	movl	$1, %eax		/* the MSRs are Linux's: a fault here would be too */
++	ret
++#endif
+ 	movl	%edi, %ecx
+ 	movq	%rdx, %rdi
+ 	RECOVERY_SECTION
+@@ -131,6 +135,10 @@ rdmsr_fail:
+  */
+ 
+ ENTRY(rdmsr64_carefully)
++#if defined(LINUX64)
++	movl	$1, %eax		/* the MSRs are Linux's: a fault here would be too */
++	ret
++#endif
+ 	movl	%edi, %ecx
+ 	RECOVERY_SECTION
+ 	RECOVER(rdmsr64_carefully_fail)

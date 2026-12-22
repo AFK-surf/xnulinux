@@ -1,0 +1,21 @@
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index 250e5d5..88edf82 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -754,6 +754,16 @@ DebuggerTrapWithState(debugger_op db_op, const char *db_message, const char *db_
+ 	 * The rest of the cores are halted by IPI if possible; if that
+ 	 * fails it will fall back to dbgwrap.
+ 	 */
++#if defined(LINUX64)
++	/*
++	 * Hosted, that trap is Linux's, and ends the run. A stackshot (spindump, sample, fs_usage) needs no trap frame: the
++	 * handler is called here, as kdp_i386_trap() would.
++	 */
++	extern unsigned long linux64_hook;
++	if (linux64_hook != 0 && db_op == DBOP_STACKSHOT) {
++		handle_debugger_trap(0, 0, 0, NULL);
++	} else
++#endif
+ 	TRAP_DEBUGGER;
+ 
+ 	ret = CPUDEBUGGERRET;

@@ -1,0 +1,348 @@
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+index 3e61895..662d9f9 100644
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -2404,6 +2404,38 @@ public:
+ 
+ OSDefineMetaClassAndStructors(Linux64CPU, IOCPU);
+ 
++#if defined(__x86_64__)
++/*
++ * The host's framebuffer (boot_args Video) as the platform device "display": macOS's own driver for a display that only its
++ * firmware set up, IONDRVFramebuffer, matches that name and drives the framebuffer it finds in the device's memory.
++ */
++static void
++linux64_publish_display(IOPlatformExpert * platform)
++{
++	PE_Video video = {};
++
++	if (platform->getConsoleInfo(&video) != kIOReturnSuccess || video.v_baseAddr == 0) {
++		return;
++	}
++	IODeviceMemory * memory = IODeviceMemory::withRange(video.v_baseAddr & ~3ul, video.v_rowBytes * video.v_height);
++	const OSObject * ranges[] = { memory };
++	OSArray * array = memory ? OSArray::withObjects(ranges, 1) : NULL;
++	IOPlatformDevice * device = OSTypeAlloc(IOPlatformDevice);
++	if (array == NULL || device == NULL || !device->init()) {
++		panic("linux64: no device for the display");
++	}
++	device->setName("display");
++	device->setDeviceMemory(array);
++	if (!device->attach(platform)) {
++		panic("linux64: the display does not attach");
++	}
++	device->registerService();
++	device->release();
++	array->release();
++	memory->release();
++}
++#endif
++
+ static void
+ linux64_register_cpus(void)
+ {
+@@ -2509,6 +2541,8 @@ IOPanicPlatform::start(IOService * provider)
+ 	 */
+ 	publishNVRAM();
+ 	publishResource("IONVRAM");
++	publishPlatformUUIDAndSerial();		/* the UUID, once there is an NVRAM (registerNVRAMController's on a Mac) */
++	linux64_publish_display(this);
+ #endif
+ 	return true;
+ #endif
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+index 648cb70..06776e3 100644
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -337,6 +337,17 @@ gc_clear_screen(unsigned int xx, unsigned int yy, int top, unsigned int bottom,
+ 	gc_ops.clear_screen(xx, yy, top, bottom, which);
+ }
+ 
++/* Does the console go anywhere but the screen, so that it goes on when the window server has the screen? */
++static boolean_t
++console_beyond_screen(void)
++{
++#if defined(LINUX64) && defined(__x86_64__)
++	return TRUE;		/* the host's log gets it too */
++#else
++	return console_is_serial();
++#endif
++}
++
+ static void
+ gc_enable( boolean_t enable )
+ {
+@@ -350,7 +361,7 @@ gc_enable( boolean_t enable )
+ 
+ 	if (enable == FALSE) {
+ 		// only disable console output if it goes to the graphics console
+-		if (console_is_serial() == FALSE) {
++		if (console_beyond_screen() == FALSE) {
+ 			disableConsoleOutput = TRUE;
+ 		}
+ 		gc_enabled           = FALSE;
+@@ -2753,7 +2764,7 @@ gc_pause( boolean_t pause, boolean_t graphics_now )
+ {
+ 	VCPUTC_LOCK_LOCK();
+ 
+-	disableConsoleOutput = (pause && !console_is_serial());
++	disableConsoleOutput = (pause && !console_beyond_screen());
+ 	gc_enabled           = (!pause && !graphics_now);
+ 
+ 	VCPUTC_LOCK_UNLOCK();
+diff --git a/osfmk/i386/i386_lock.s b/osfmk/i386/i386_lock.s
+index 3da2756..c4c389f 100644
+--- a/osfmk/i386/i386_lock.s
++++ b/osfmk/i386/i386_lock.s
+@@ -178,6 +178,12 @@ LEAF_ENTRY(hw_lock_byte_lock)
+ 	LEAF_RET			/* if yes, then nothing left to do */
+ 3:
+ 	PAUSE				/* pause for hyper-threading */
++#if defined(LINUX64)
++	pushq	%rdi
++	call	EXT(linux64_spinning)	/* cpu_pause()'s: Linux gets its turn */
++	popq	%rdi
++	movl	$1, %ecx
++#endif
+ 	jmp	1b			/* try again */
+ 
+ /*
+diff --git a/osfmk/i386/machine_cpu.h b/osfmk/i386/machine_cpu.h
+index e8911fd..08164e1 100644
+--- a/osfmk/i386/machine_cpu.h
++++ b/osfmk/i386/machine_cpu.h
+@@ -53,10 +53,17 @@ cpu_halt(void)
+ 	asm volatile ( "wbinvd; cli; hlt");
+ }
+ 
++#if defined(LINUX64)
++extern void linux64_spinning(void);
++#endif
++
+ static inline void
+ cpu_pause(void)
+ {
+ 	__builtin_ia32_pause();
++#if defined(LINUX64)
++	linux64_spinning();
++#endif
+ }
+ 
+ #endif /* _I386_MACHINE_CPU_H_ */
+diff --git a/osfmk/i386/pmap_x86_common.c b/osfmk/i386/pmap_x86_common.c
+index d68b515..be6c870 100644
+--- a/osfmk/i386/pmap_x86_common.c
++++ b/osfmk/i386/pmap_x86_common.c
+@@ -34,6 +34,7 @@
+ #include <vm/vm_page_internal.h>
+ #include <kern/ledger.h>
+ #include <kern/zalloc_internal.h>
++#include <i386/machine_cpu.h>
+ #include <i386/pmap_internal.h>
+ 
+ void            pmap_remove_range(
+@@ -618,7 +619,7 @@ PTE_LOCK_LOCK(pt_entry_t *lpte)
+ 	pt_entry_t pte;
+ plretry:
+ 	while ((pte = __c11_atomic_load((_Atomic pt_entry_t *)lpte, memory_order_relaxed)) & PTE_LOCK(0)) {
+-		__builtin_ia32_pause();
++		cpu_pause();	/* the holder may wait for this CPU to flush its TLB */
+ 	}
+ 	if (__c11_atomic_compare_exchange_strong((_Atomic pt_entry_t *)lpte, &pte, pte | PTE_LOCK(0), memory_order_acquire_smp, TRUE)) {
+ 		return;
+diff --git a/osfmk/kern/kern_stackshot.c b/osfmk/kern/kern_stackshot.c
+index 970a39a..0fe849a 100644
+--- a/osfmk/kern/kern_stackshot.c
++++ b/osfmk/kern/kern_stackshot.c
+@@ -606,7 +606,8 @@ SECURITY_READ_ONLY_LATE(static uint32_t) max_tracebuf_size = SANE_TRACEBUF_SIZE;
+ #if defined(__arm64__)
+ #define loop_wait_noguard() __builtin_arm_wfe()
+ #elif defined(__x86_64__)
+-#define loop_wait_noguard() __builtin_ia32_pause()
++#include <i386/machine_cpu.h>
++#define loop_wait_noguard() cpu_pause()
+ #else
+ #define loop_wait_noguard()
+ #endif /* __x86_64__ */
+diff --git a/osfmk/kern/lock_rw_old.c b/osfmk/kern/lock_rw_old.c
+index 69f2a49..81e32ec 100644
+--- a/osfmk/kern/lock_rw_old.c
++++ b/osfmk/kern/lock_rw_old.c
+@@ -320,14 +320,9 @@ lck_rw_lock_pause(
+ 	boolean_t       interrupts_enabled)
+ {
+ #if X86_64
+-#if defined(LINUX64)
+-	(void) interrupts_enabled;      /* hosted, no interrupt reaches a spinning CPU, whether it takes them or not */
+-	handle_pending_TLB_flushes();
+-#else
+ 	if (!interrupts_enabled) {
+ 		handle_pending_TLB_flushes();
+ 	}
+-#endif
+ 	cpu_pause();
+ #else
+ 	(void) interrupts_enabled;
+diff --git a/osfmk/kern/locks.c b/osfmk/kern/locks.c
+index 3d48aab..94a34dc 100644
+--- a/osfmk/kern/locks.c
++++ b/osfmk/kern/locks.c
+@@ -226,14 +226,9 @@ hw_spin_should_keep_spinning(
+ 	uint64_t now;
+ 
+ #if __x86_64__
+-#if defined(LINUX64)
+-	/* hosted, no interrupt reaches a spinning CPU, whether it takes them or not */
+-	handle_pending_TLB_flushes();
+-#else
+ 	if (!to.hwst_interruptible) {
+ 		handle_pending_TLB_flushes();
+ 	}
+-#endif
+ #endif /* __x86_64__ */
+ 
+ 	if (__improbable(to.hwst_timeout == 0)) {
+diff --git a/osfmk/x86_64/copyio.c b/osfmk/x86_64/copyio.c
+index fbf917b..b2d66ff 100644
+--- a/osfmk/x86_64/copyio.c
++++ b/osfmk/x86_64/copyio.c
+@@ -132,8 +132,6 @@ linux64_pmap_lock_shared(pmap_t pmap, boolean_t *try_locked)
+ 		if (lck_rw_try_lock_shared(&pmap->pmap_rwl)) {
+ 			return TRUE;
+ 		}
+-		/* the holder may be waiting for this CPU to flush its TLB, and hosted, no interrupt tells this loop */
+-		handle_pending_TLB_flushes();
+ 		cpu_pause();
+ 	}
+ 	kprintf("linux64: copyio: pmap lock still held by another CPU after waiting, EFAULT\n");
+diff --git a/osfmk/x86_64/linux64.c b/osfmk/x86_64/linux64.c
+index 57aed8b..981328c 100644
+--- a/osfmk/x86_64/linux64.c
++++ b/osfmk/x86_64/linux64.c
+@@ -113,6 +113,7 @@ linux64_ipi_take(void)
+ 	if (__probable(cdp->cpu_signals == 0) || (unsigned)cpu >= MAX_CPUS || linux64_in_ipi[cpu]) {
+ 		return;
+ 	}
++	disable_preemption();		/* an interrupt is not preempted: another thread here would find linux64_in_ipi set */
+ 	linux64_in_ipi[cpu] = TRUE;	/* the handler's own interrupt enabling does not take another one inside it */
+ 	do {
+ 		/* with no interrupted frame the handler only polls cross-calls and TLB flushes; the rest need no frame */
+@@ -127,6 +128,7 @@ linux64_ipi_take(void)
+ 		}
+ 	} while (cdp->cpu_signals != 0);
+ 	linux64_in_ipi[cpu] = FALSE;
++	enable_preemption();
+ }
+ 
+ /* intel_startCPU, hosted: the host enters linux64_cpu_entry on Linux CPU n (XNU CPU n); wait for cpu_init to say it is up */
+@@ -503,12 +505,12 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, linux64_crypto_check);
+  * A kernel page fault (linux64_fault_tramp): what kernel_trap() does for T_PAGE_FAULT. One vm_fault in the kernel map
+  * resolves it or it is XNU's panic. User addresses and the copyio recovery come with user mode.
+  */
+-/* what xnu.ko's fault hook leaves for linux64_fault_tramp: address, error code, rip */
++/* what xnu.ko's fault hook leaves for linux64_fault_tramp, by CPU: address, error code, rip */
+ struct linux64_fault_record {
+ 	uint64_t far;
+ 	uint64_t error_code;
+ 	uint64_t rip;
+-} linux64_fault_info;
++} linux64_fault_info[MAX_CPUS];
+ 
+ void
+ linux64_kernel_fault(uintptr_t vaddr, uint32_t error_code, uintptr_t rip)
+@@ -584,6 +586,33 @@ linux64_intr_enable_poll(cpu_data_t *cdp)
+ 	}
+ }
+ 
++/*
++ * cpu_pause(), hosted. Kernel code runs with the hardware's interrupts off, so a CPU that spins gets neither kernel's. Where
++ * XNU has its interrupts on, enabling them again brings what waits (signals, timers); where it has them off it takes only TLB
++ * flushes, as XNU's own loops do there. And about every 50 us of spinning Linux has the CPU for a moment. Without this, two
++ * CPUs that wait for each other, one in each kernel or both in XNU, never go on.
++ */
++void
++linux64_spinning(void)
++{
++	static unsigned int spins[MAX_CPUS];
++
++	if (linux64_hook == 0) {
++		return;
++	}
++	if (__improbable(current_cpu_datap()->cpu_signals != 0)) {
++		if (ml_get_interrupts_enabled()) {
++			(void)ml_set_interrupts_enabled(FALSE);
++			(void)ml_set_interrupts_enabled(TRUE);
++		} else {
++			handle_pending_TLB_flushes();
++		}
++	}
++	if ((++spins[cpu_number() & (MAX_CPUS - 1)] & 1023) == 0) {
++		linux64_call2(LINUX64_CALL_PREEMPTED, 0, 0);
++	}
++}
++
+ /*
+  * machine_idle(), hosted: with no timer hardware, XNU idles by letting Linux run until its next deadline (the host sleeps
+  * at most 20 ms), then runs the timers that are due. Entered with virtual interrupts off, left with them on.
+diff --git a/osfmk/x86_64/machine_routines_asm.s b/osfmk/x86_64/machine_routines_asm.s
+index d9e0dda..0c459c8 100644
+--- a/osfmk/x86_64/machine_routines_asm.s
++++ b/osfmk/x86_64/machine_routines_asm.s
+@@ -270,17 +270,14 @@ Entry(do_mfence)
+ #if defined(LINUX64)
+ /*
+  * Hosted by xnu.ko: a page fault in XNU's text is taken by Linux, not XNU (the IDT is Linux's). xnu.ko's fault hook (FKI)
+- * records the address, error code and rip in linux64_fault_info and returns from the exception into here, with the faulting
++ * records the address, error code and rip in this CPU's linux64_fault_info and returns from the exception into here, with the faulting
+  * context's registers and stack untouched (nothing below its rsp is free while Linux handles the fault). This makes the
+  * return slot a trap entry would have pushed, keeps every register and the FP state, runs vm_fault on the faulting thread's
+  * stack (it may block, and the thread may switch), and returns to the instruction that faulted.
+  */
+ Entry(linux64_fault_tramp)
+-	subq	$8, %rsp
+-	pushq	%rax
+-	movq	EXT(linux64_fault_info)+16(%rip), %rax
+-	movq	%rax, 8(%rsp)			/* the return slot: the faulting rip */
+-	popq	%rax
++	leaq	-8(%rsp), %rsp			/* the return slot; no arithmetic before the flags are saved */
++	pushfq
+ 	pushq	%rax
+ 	pushq	%rcx
+ 	pushq	%rdx
+@@ -290,12 +287,17 @@ Entry(linux64_fault_tramp)
+ 	pushq	%r9
+ 	pushq	%r10
+ 	pushq	%r11
+-	pushfq
+ 	pushq	%rbp
+ 	movq	%rsp, %rbp
+-	movq	EXT(linux64_fault_info)(%rip), %rdi	/* the address, before anything can fault again */
+-	movl	EXT(linux64_fault_info)+8(%rip), %esi	/* the error code */
+-	movq	EXT(linux64_fault_info)+16(%rip), %rdx	/* the faulting rip */
++	LOAD_CPU_DATA				/* this CPU's record: another CPU may be taking a fault too */
++	movslq	PERCPU(CPU_NUMBER_GS), %rax
++	leaq	(%rax,%rax,2), %rax
++	leaq	EXT(linux64_fault_info)(%rip), %r11
++	leaq	(%r11,%rax,8), %r11
++	movq	0(%r11), %rdi			/* the address, before anything can fault again */
++	movl	8(%r11), %esi			/* the error code */
++	movq	16(%r11), %rdx			/* the faulting rip */
++	movq	%rdx, 88(%rbp)			/* into the return slot */
+ 	subq	$512 + 16, %rsp
+ 	andq	$-16, %rsp
+ 	fxsave64 (%rsp)
+@@ -304,7 +306,6 @@ Entry(linux64_fault_tramp)
+ 	fxrstor64 (%rsp)
+ 	movq	%rbp, %rsp
+ 	popq	%rbp
+-	popfq
+ 	popq	%r11
+ 	popq	%r10
+ 	popq	%r9
+@@ -314,5 +315,6 @@ Entry(linux64_fault_tramp)
+ 	popq	%rdx
+ 	popq	%rcx
+ 	popq	%rax
++	popfq
+ 	ret					/* the faulting instruction */
+ #endif

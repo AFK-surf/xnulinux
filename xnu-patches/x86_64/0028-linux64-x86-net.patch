@@ -1,0 +1,40 @@
+diff --git a/osfmk/x86_64/linux64.c b/osfmk/x86_64/linux64.c
+index 7ca4e1a..c209d5e 100644
+--- a/osfmk/x86_64/linux64.c
++++ b/osfmk/x86_64/linux64.c
+@@ -151,6 +151,35 @@ linux64_start_cpu(int slot_num)
+ }
+ 
+ /* The console's next input byte from the host, -1 when none waits (the serial keyboard thread polls this). */
++/*
++ * XNU's Ethernet link, for the XnuEthernet kext: one frame to the host (its Linux netdev xnu0), the next frame from it.
++ */
++long linux64_net_send(const void *frame, unsigned long length);
++long
++linux64_net_send(const void *frame, unsigned long length)
++{
++	struct linux64_buf_req q = { .buf = (void *)(uintptr_t)frame, .len = length, .result = 0 };
++
++	if (linux64_hook == 0 || length < 14 || length > 1514 + 64) {
++		return 0;
++	}
++	linux64_call2(LINUX64_CALL_NET_SEND, (unsigned long)&q, 0);
++	return q.result > 0 ? (long)length : 0;
++}
++
++long linux64_net_recv(void *buffer, unsigned long size);
++long
++linux64_net_recv(void *buffer, unsigned long size)
++{
++	struct linux64_buf_req q = { .buf = buffer, .len = size, .result = 0 };
++
++	if (linux64_hook == 0) {
++		return 0;
++	}
++	linux64_call2(LINUX64_CALL_NET_RECV, (unsigned long)&q, 0);
++	return q.result > 0 ? q.result : 0;
++}
++
+ int
+ linux64_console_getc(void)
+ {

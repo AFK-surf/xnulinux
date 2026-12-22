@@ -26,7 +26,7 @@
 #define LINUX64_ABI_VERSION 9
 
 enum linux64_call {
-	LINUX64_CALL_KERNEL_TABLES  = 210,	/* boot: a1 = XNU's kernel L1 table; the host installs its kernel-range entries */
+	LINUX64_CALL_KERNEL_TABLES  = 210,	/* boot: a1 = XNU's kernel L1 table (x86_64: its PDPT); the host installs its kernel-range entries */
 	LINUX64_CALL_KMAP           = 211,	/* EL0 host: a1 = struct linux64_map_req: map [va, va+size) -> pa in high window */
 	LINUX64_CALL_KUNMAP         = 212,	/* EL0 host: a1 = struct linux64_map_req: unmap [va, va+size) from high window */
 	LINUX64_CALL_KFLUSH         = 213,	/* EL0 host: flush high window TLB */
@@ -43,6 +43,8 @@ enum linux64_call {
 	LINUX64_CALL_ICACHE_FLUSH   = 229,	/* EL0 host: a1 = va, a2 = size: cross-CPU icache flush */
 	LINUX64_CALL_USER_PAC_OP    = 230,	/* EL0 host: a1 = struct linux64_user_pac_req: user JOP key sign/auth */
 	LINUX64_CALL_UTCB_RUN       = 231,	/* EL0 host: run user context */
+	LINUX64_CALL_X86_USER_PML4_SYNC = 240,	/* x86_64: a1 = user PML4 VA, a2 = optional int64 result */
+	LINUX64_CALL_X86_USER_RUN       = 241,	/* x86_64: a1 = struct linux64_x86_user_req */
 	LINUX64_CALL_IDLE           = 810,	/* a1 = nanoseconds to XNU's next timer (0: one is due), a2 = this CPU's pending-IPI word
 					 * (the host does not sleep while it is set); the host runs Linux meanwhile */
 	LINUX64_CALL_PREEMPTED      = 811,	/* a host interrupt is pending: let Linux handle it; a1 = 1 from the kernel, 0 from EL0 */
@@ -143,6 +145,20 @@ struct linux64_utcb_req {
 	__INT64_TYPE__ result;
 };
 
+/* x86_64 Ring 3 user execution request (LINUX64_CALL_X86_USER_RUN). */
+struct linux64_x86_user_req {
+	__UINT64_TYPE__ cr3;
+	__UINT64_TYPE__ rax, rbx, rcx, rdx, rdi, rsi, rbp, rsp;
+	__UINT64_TYPE__ r8, r9, r10, r11, r12, r13, r14, r15;
+	__UINT64_TYPE__ rip, rflags;
+	__UINT64_TYPE__ fs_base, gs_base;
+	__INT32_TYPE__ stop_kind;
+	__UINT32_TYPE__ trapno;
+	__UINT64_TYPE__ error_code;
+	__UINT64_TYPE__ cr2;
+	__INT64_TYPE__ result;
+};
+
 /* User JOP-key PAC sign/auth request for EL0 hosts (LINUX64_CALL_USER_PAC_OP). */
 enum {
 	LINUX64_PAC_KEY_IA = 0,
@@ -240,6 +256,24 @@ struct linux64_shm_req {
  * behind it.
  */
 #define LINUX64_EVENT_CHAN(n) (1U << (n))
+
+/*
+ * x86_64: what xnu.ko tells XNU's entry (linux64_x86_init's argument), where arm64 builds XNU's boot_args itself. All
+ * addresses are XNU "physical" ones: an offset in the window xnu.ko maps at XNU's link base, so that XNU's x86 rule that a
+ * kernel address is its physical address ORed with 0xffffff8000000000 holds. The device tree is the arm64 side's
+ * flattened format and sits in the boot data after the image.
+ */
+struct linux64_x86_boot {
+	__UINT64_TYPE__ image_pa, image_size;	/* the kernel's text to the end of its data (boot_args kaddr, ksize) */
+	__UINT64_TYPE__ mem_base, mem_size;	/* the memory XNU may use: what follows the boot data in the image's region */
+	__UINT64_TYPE__ dram_pa, dram_size;	/* XNU's memory apart from the image's region (0: none); its physical map covers both */
+	__UINT64_TYPE__ dt_pa, dt_len;		/* the device tree */
+	__UINT64_TYPE__ phys_base;		/* the real physical address of what XNU's window shows at offset 0 (the region's start) */
+	__UINT64_TYPE__ tsc_hz;			/* the time stamp counter's frequency: what tsc_init would work out from the hardware */
+	__UINT64_TYPE__ video_pa;		/* the boot framebuffer's real physical address (0: none), 32 bits per pixel */
+	__UINT64_TYPE__ video_rowbytes, video_width, video_height;
+	char cmdline[256];
+};
 
 struct linux64_assert_info {
 	const char *file;

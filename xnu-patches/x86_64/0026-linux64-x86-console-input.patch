@@ -1,0 +1,119 @@
+diff --git a/osfmk/console/serial_general.c b/osfmk/console/serial_general.c
+index b1ca47a..8dec76f 100644
+--- a/osfmk/console/serial_general.c
++++ b/osfmk/console/serial_general.c
+@@ -48,15 +48,25 @@ SECURITY_READ_ONLY_LATE(unsigned int) serialmode;
+  *  characters that have been typed.
+  */
+ 
++#if defined(LINUX64)
++/*
++ * A hosted XNU's console input is what the host's processes write to its channel 0 (LINUX64_CALL_CONSOLE_READ), polled by
++ * the serial keyboard thread as a UART is.
++ */
++extern int linux64_console_getc(void);
++#endif
++
+ void
+ serial_keyboard_init(void)
+ {
+ 	kern_return_t   result;
+ 	thread_t                thread;
+ 
++#if !defined(LINUX64)
+ 	if (!(serialmode & SERIALMODE_INPUT)) { /* Leave if we do not want a serial console */
+ 		return;
+ 	}
++#endif
+ 
+ 	kprintf("Serial keyboard started\n");
+ 	result = kernel_thread_start_priority((thread_continue_t)serial_keyboard_start, NULL, MAXPRI_KERNEL, &thread);
+@@ -82,7 +92,11 @@ serial_keyboard_poll(void)
+ 	uint64_t next;
+ 
+ 	while (1) {
++#if defined(LINUX64)
++		chr = linux64_console_getc();
++#else
+ 		chr = _serial_getc(false); /* Get a character if there is one */
++#endif
+ 		if (chr < 0) { /* The serial buffer is empty */
+ 			break;
+ 		}
+diff --git a/osfmk/x86_64/linux64.c b/osfmk/x86_64/linux64.c
+index 7b7ebf1..b6e115f 100644
+--- a/osfmk/x86_64/linux64.c
++++ b/osfmk/x86_64/linux64.c
+@@ -80,6 +80,26 @@ linux64_call2(enum linux64_call call, unsigned long a1, unsigned long a2)
+ 	return ((unsigned long (*)(unsigned long, unsigned long, unsigned long))linux64_hook)(call, a1, a2);
+ }
+ 
++static void linux64_putc_flush_quiet(void);
++
++/* The console's next input byte from the host, -1 when none waits (the serial keyboard thread polls this). */
++int
++linux64_console_getc(void)
++{
++	static char buf[64];
++	static int n, i;
++
++	if (i < n) {
++		return (unsigned char)buf[i++];
++	}
++	linux64_putc_flush_quiet();
++	struct linux64_buf_req q = { .buf = buf, .len = sizeof(buf), .result = 0 };
++	linux64_call2(LINUX64_CALL_CONSOLE_READ, (unsigned long)&q, 0);
++	n = q.result > 0 ? (int)q.result : 0;
++	i = 0;
++	return n ? (unsigned char)buf[i++] : -1;
++}
++
+ /*
+  * LINUX64_FORBID() in osfmk/i386/proc_reg.h: XNU reached a write to machine state that is Linux's. Name it and end the
+  * run (LINUX64_CALL_PANIC ends it and does not return).
+@@ -156,18 +176,38 @@ say_kv(const char *key, unsigned long v)
+  * What XNU prints (pal_serial_putc under LINUX64) is collected here and handed to the host a line at a time. XNU's
+  * kprintf takes its own lock around the characters of one call, so lines of two CPUs do not mix.
+  */
++static char linux64_putc_line[256];
++static unsigned linux64_putc_n;
++static unsigned linux64_putc_seen;
++
+ void
+ linux64_putc(char c)
+ {
+-	static char line[256];
+-	static unsigned n;
++	disable_preemption();
++	linux64_putc_line[linux64_putc_n++] = c;
++	if (c == '\n' || linux64_putc_n == sizeof(linux64_putc_line) - 1) {
++		linux64_putc_line[linux64_putc_n] = 0;
++		linux64_putc_n = 0;
++		linux64_call2(LINUX64_CALL_KPRINTF, (unsigned long)linux64_putc_line, 0);
++	}
++	enable_preemption();
++}
+ 
+-	line[n++] = c;
+-	if (c == '\n' || n == sizeof(line) - 1) {
+-		line[n] = 0;
+-		n = 0;
+-		linux64_call2(LINUX64_CALL_KPRINTF, (unsigned long)line, 0);
++/*
++ * A line that stopped growing between two polls of the console's keyboard thread (16 ms) goes to the host as it is: a
++ * shell's prompt has no newline and would otherwise show only with the next line written.
++ */
++static void
++linux64_putc_flush_quiet(void)
++{
++	disable_preemption();
++	if (linux64_putc_n != 0 && linux64_putc_n == linux64_putc_seen) {
++		linux64_putc_line[linux64_putc_n] = 0;
++		linux64_putc_n = 0;
++		linux64_call2(LINUX64_CALL_KPRINTF, (unsigned long)linux64_putc_line, 0);
+ 	}
++	linux64_putc_seen = linux64_putc_n;
++	enable_preemption();
+ }
+ 
+ extern void (*PE_kputc)(char);

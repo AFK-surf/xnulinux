@@ -1,0 +1,143 @@
+diff --git a/iokit/Kernel/IONVRAMCHRPHandler.cpp b/iokit/Kernel/IONVRAMCHRPHandler.cpp
+index 0cc7f6e..c07d35c 100644
+--- a/iokit/Kernel/IONVRAMCHRPHandler.cpp
++++ b/iokit/Kernel/IONVRAMCHRPHandler.cpp
+@@ -511,6 +511,10 @@ IONVRAMCHRPHandler::unserializeVariables(void)
+ 		if (currentRegion->size == 0) {
+ 			continue;
+ 		}
++		/* LINUX64 (xnulinux): no NVRAM image from a bootloader (blank store): no partition to read */
++		if (_nvramImage == nullptr || currentRegion->offset == 0xFFFFFFFF) {
++			continue;
++		}
+ 
+ 		DEBUG_INFO("region = %d\n", currentRegion->type);
+ 		cnt = 0;
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+index 2889fdf..3e61895 100644
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -2417,7 +2417,6 @@ linux64_register_cpus(void)
+ 	if (n > 16) {
+ 		n = 16;
+ 	}
+-	ml_set_max_cpus(n);
+ 	for (unsigned i = 0; i < n; i++) {
+ 		objs[i] = OSTypeAlloc(Linux64CPU);
+ 		if (objs[i] == NULL || !objs[i]->init()) {
+@@ -2426,6 +2425,13 @@ linux64_register_cpus(void)
+ 		objs[i]->setNumber(i);
+ 	}
+ 	for (unsigned start = 0; start < 2; start++) {
++		if (start) {
++			/*
++			 * All are counted now. This lets the commpage be written, whose CPU counts size libdispatch's heap: announced
++			 * earlier, it could be written with fewer CPUs than there are, and user space died on the others.
++			 */
++			ml_set_max_cpus(n);
++		}
+ 		for (unsigned i = 0; i < n; i++) {
+ 			processor_t proc;
+ 			if (ml_processor_register((cpu_id_t)objs[i], i, &proc, i == 0, start) != KERN_SUCCESS) {
+@@ -2496,6 +2502,14 @@ IOPanicPlatform::start(IOService * provider)
+ 	}
+ 	registerService();
+ 	linux64_register_cpus();
++#if defined(__x86_64__)
++	/*
++	 * The NVRAM (/options of the host's device tree, in memory), which a Mac's platform driver and its AppleEFINVRAM announce:
++	 * AMFI waits for it.
++	 */
++	publishNVRAM();
++	publishResource("IONVRAM");
++#endif
+ 	return true;
+ #endif
+ 	panic("Unable to find driver for this platform: \"%s\".",
+diff --git a/iokit/Kernel/IORegistryEntry.cpp b/iokit/Kernel/IORegistryEntry.cpp
+index 1d6b3aa..3695cb6 100644
+--- a/iokit/Kernel/IORegistryEntry.cpp
++++ b/iokit/Kernel/IORegistryEntry.cpp
+@@ -835,6 +835,15 @@ IORegistryEntry::getProperty( const OSString * aKey) const
+ OSObject *
+ IORegistryEntry::getProperty( const char * aKey) const
+ {
++#if defined(LINUX64) && defined(__x86_64__)
++	/*
++	 * AppleImage4 asks for a property without a name as it starts (one Intel Macs do not have). On a Mac address 0 is mapped
++	 * that early and reads as an empty name; hosted, it is Linux's.
++	 */
++	if (aKey == NULL) {
++		return NULL;
++	}
++#endif
+ 	const OSSymbol * tmpKey = OSSymbol::withCString( aKey );
+ 	OSObject * obj = getProperty( tmpKey );
+ 
+diff --git a/osfmk/i386/cpuid.c b/osfmk/i386/cpuid.c
+index c3a9a1c..514bd42 100644
+--- a/osfmk/i386/cpuid.c
++++ b/osfmk/i386/cpuid.c
+@@ -687,6 +687,10 @@ cpuid_set_generic_info(i386_cpu_info_t *info_p)
+ 	info_p->cpuid_extfamily = bitfield32(reg[eax], 27, 20);
+ 	info_p->cpuid_brand     = bitfield32(reg[ebx], 7, 0);
+ 	info_p->cpuid_features  = quad(reg[ecx], reg[edx]);
++#if defined(LINUX64)
++	/* a hypervisor below is Linux's to talk to: XNU makes no hypercalls, and is the same system on a machine and in a VM */
++	info_p->cpuid_features &= ~CPUID_FEATURE_VMM;
++#endif
+ 
+ 	/* Get "processor flag"; necessary for microcode update matching */
+ #if defined(LINUX64)
+diff --git a/osfmk/i386/machine_routines.c b/osfmk/i386/machine_routines.c
+index 1d13dbd..b0d5d91 100644
+--- a/osfmk/i386/machine_routines.c
++++ b/osfmk/i386/machine_routines.c
+@@ -1091,7 +1091,12 @@ ml_init_lock_timeout(void)
+ 		nanoseconds_to_absolutetime(prt * NSEC_PER_SEC, &panic_restart_timeout);
+ 	}
+ 
++#if defined(LINUX64)
++	/* Linux schedules the threads that are XNU's CPUs, on a machine as in a VM: any of them may be away for longer than hardware is */
++	virtualized = TRUE;
++#else
+ 	virtualized = ((cpuid_features() & CPUID_FEATURE_VMM) != 0);
++#endif
+ 	if (virtualized) {
+ 		unsigned int vti;
+ 
+diff --git a/osfmk/i386/trap.c b/osfmk/i386/trap.c
+index e636c38..f033a12 100644
+--- a/osfmk/i386/trap.c
++++ b/osfmk/i386/trap.c
+@@ -83,6 +83,7 @@
+ #include <vm/vm_map_lock_internal.h>
+ #endif
+ 
++#include <kern/backtrace.h>
+ #include <kern/kern_types.h>
+ #include <kern/processor.h>
+ #include <kern/thread.h>
+@@ -1659,6 +1660,22 @@ i386_exception(
+ 		x86_saved_state64_t *ss = USER_REGS64(current_thread());
+ 		kprintf("linux64: exception %d code 0x%llx subcode 0x%llx, rip 0x%llx rsp 0x%llx\n", exc, (unsigned long long)code,
+ 		    (unsigned long long)subcode, ss ? (unsigned long long)ss->isf.rip : 0ULL, ss ? (unsigned long long)ss->isf.rsp : 0ULL);
++		/* who called: the user frames, with where the program and the shared cache are, to look their symbols up */
++		if (ss && exc != EXC_SYSCALL && exc != EXC_MACH_SYSCALL) {
++			uintptr_t frames[24];
++			vm_map_t umap = current_map();
++			vm_map_entry_t first = NULL;
++			vm_map_ilk_lock_shared(umap);
++			(void)vm_map_lookup_or_next(umap, PAGE_SIZE, &first);
++			unsigned long long low = first ? (unsigned long long)first->vme_start : 0;
++			vm_map_ilk_unlock_shared(umap);
++			unsigned int n = backtrace_user(frames, 24, NULL, NULL);
++			kprintf("linux64:   program at 0x%llx, shared cache slide 0x%x, frames:", low, current_task()->task_shared_region_slide);
++			for (unsigned int i = 0; i < n; i++) {
++				kprintf(" 0x%lx", frames[i]);
++			}
++			kprintf("\n");
++		}
+ 		if (exc == EXC_BAD_ACCESS) {
+ 			vm_map_t map = current_map();
+ 			vm_map_entry_t e = NULL;

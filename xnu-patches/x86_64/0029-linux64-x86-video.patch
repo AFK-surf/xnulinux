@@ -1,0 +1,72 @@
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index 7784e72..473a155 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -119,12 +119,28 @@ TUNABLE(bool, allow_printf_from_interrupts_disabled_context, "nointr_consio", fa
+ #define allow_printf_from_interrupts_disabled_context false
+ #endif
+ 
++#if defined(LINUX64) && defined(__x86_64__)
++/*
++ * Hosted, with a screen: what the video console draws also goes to the host's log (serial_putc is the host's line), so
++ * the console is on the screen and in the log of a run.
++ */
++static void
++linux64_vcputc_options(char c, bool poll)
++{
++	vcputc_options(c, poll);
++	serial_putc_options(c, poll);
++}
++#define VC_PUTC linux64_vcputc_options
++#else
++#define VC_PUTC vcputc_options
++#endif
++
+ SECURITY_READ_ONLY_EARLY(struct console_ops) cons_ops[] = {
+ 	{
+ 		.putc = serial_putc_options, .getc = _serial_getc,
+ 	},
+ 	{
+-		.putc = vcputc_options, .getc = _vcgetc,
++		.putc = VC_PUTC, .getc = _vcgetc,
+ 	},
+ };
+ 
+diff --git a/osfmk/x86_64/linux64.c b/osfmk/x86_64/linux64.c
+index c209d5e..3aa04ce 100644
+--- a/osfmk/x86_64/linux64.c
++++ b/osfmk/x86_64/linux64.c
+@@ -880,6 +880,18 @@ linux64_platform_check(const struct linux64_x86_boot *b)
+ 	ba->Version = 2;
+ 	ba->efiMode = 64;
+ 	strlcpy(ba->CommandLine, b->cmdline, sizeof(ba->CommandLine));
++	if (b->video_pa != 0) {		/* the boot framebuffer the host reserved: the video console draws into it */
++		ba->Video.v_baseAddr = b->video_pa;	/* physical, as EFI's */
++		/*
++		 * Text mode, as the boot loader sets it for -v: the kernel's text on the screen. The progress-bar boot (GRAPHICS_MODE)
++		 * left userland waiting (no console line ever came), and a desktop takes the screen over from the text console anyway.
++		 */
++		ba->Video.v_display = FB_TEXT_MODE;
++		ba->Video.v_rowBytes = (uint32_t)b->video_rowbytes;
++		ba->Video.v_width = (uint32_t)b->video_width;
++		ba->Video.v_height = (uint32_t)b->video_height;
++		ba->Video.v_depth = 32;
++	}
+ 	linux64_phys_base = b->phys_base;
+ 	ba->flags = kBootArgsFlagCSRActiveConfig;
+ 	ba->csrActiveConfig = CSR_ALLOW_UNTRUSTED_KEXTS | CSR_ALLOW_KERNEL_DEBUGGER;
+@@ -1085,9 +1097,11 @@ linux64_x86_init(void *arg)
+ 		 * The console is the serial one, whose output goes to the host's log (pal_serial_putc): what i386_init does for
+ 		 * a serial= boot-arg. Without it XNU's console stays the video one, and with no screen printf's output is lost.
+ 		 */
+-		serialmode |= SERIALMODE_OUTPUT;
+-		serial_console_enabled = true;
+-		(void)switch_to_serial_console();
++		if (((const struct linux64_x86_boot *)arg)->video_pa == 0) {
++			serialmode |= SERIALMODE_OUTPUT;
++			serial_console_enabled = true;
++			(void)switch_to_serial_console();
++		}	/* with a screen the console stays the video one, which also writes the host's log (cons_ops) */
+ 		disableConsoleOutput = FALSE;
+ 		PE_init_printf(FALSE);
+ 		kprintf("version = %s\n", version);

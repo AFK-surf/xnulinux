@@ -1,0 +1,203 @@
+diff --git a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
+index e67ea79..81abe16 100644
+--- a/bsd/kern/kern_mib.c
++++ b/bsd/kern/kern_mib.c
+@@ -725,6 +725,10 @@ sysctl_load_devicetree_entries(void)
+ 	void const *value;
+ 	unsigned int size;
+ 
++#if defined(LINUX64) && defined(__x86_64__)
++	/* On a Mac the EFI NVRAM driver ends the wait for hw.osenvironment; hosted, the device tree says all there is. */
++	sysctl_unblock_osenvironment();
++#endif
+ 	if (kSuccess != SecureDTLookupEntry(0, "/chosen", &chosen)) {
+ 		return;
+ 	}
+diff --git a/osfmk/i386/pcb_native.c b/osfmk/i386/pcb_native.c
+index 6d20c68..361f104 100644
+--- a/osfmk/i386/pcb_native.c
++++ b/osfmk/i386/pcb_native.c
+@@ -833,6 +833,7 @@ machine_thread_create(
+ 	pcb->cthread_self = 0;
+ #if defined(LINUX64)
+ 	pcb->linux64_fs_base = 0;
++	pcb->linux64_traced = 0;
+ #endif
+ 	pcb->uldt_selector = 0;
+ 	pcb->thread_gpu_ns = 0;
+diff --git a/osfmk/i386/thread.h b/osfmk/i386/thread.h
+index 6687028..1c9913c 100644
+--- a/osfmk/i386/thread.h
++++ b/osfmk/i386/thread.h
+@@ -129,6 +129,7 @@ struct machine_thread {
+ 	uint64_t                cthread_self;   /* for use of cthread package */
+ #if defined(LINUX64)
+ 	uint64_t                linux64_fs_base; /* saved/restored across Ring 3 entry */
++	uint32_t                linux64_traced;  /* the system call linux64_trace= named, until it returns */
+ #endif
+ 	struct real_descriptor  cthread_desc;
+ 	unsigned long           uldt_selector;  /* user ldt selector to set */
+diff --git a/osfmk/x86_64/linux64.c b/osfmk/x86_64/linux64.c
+index 1a912a9..57aed8b 100644
+--- a/osfmk/x86_64/linux64.c
++++ b/osfmk/x86_64/linux64.c
+@@ -650,6 +650,111 @@ linux64_halt(boolean_t reboot)
+ 	__builtin_unreachable();
+ }
+ 
++/*
++ * linux64_trace=<name> in the boot arguments writes the system calls of processes whose name begins with it, their
++ * arguments and what they return, to the host's log (* for every process). The hosted system has no debugger, and a call
++ * that never returns shows as one without its second line.
++ */
++static char linux64_trace_name[33];
++extern const char *syscallnames[];
++extern const unsigned int nsysent;
++extern int proc_selfpid(void);
++extern const char *const mach_syscall_name_table[];
++extern const int mach_trap_count;
++
++static bool
++linux64_tracing(void)
++{
++	static int have = -1;
++
++	if (__improbable(have < 0)) {
++		have = PE_parse_boot_argn("linux64_trace", linux64_trace_name, sizeof(linux64_trace_name)) ? 1 : 0;
++	}
++	if (__probable(!have)) {
++		return false;
++	}
++	return linux64_trace_name[0] == '*' ||
++	       strncmp(proc_best_name(current_proc()), linux64_trace_name, strlen(linux64_trace_name)) == 0;
++}
++
++static void
++linux64_trace_call(const char *kind, uint32_t nr, const char *name, x86_saved_state64_t *ss)
++{
++	char text[128];
++	size_t len = 0;
++	user_addr_t str = 0;
++
++	text[0] = 0;
++	if (kind[0] == 'u') {
++		switch (nr) {
++		case 4: case 397:                       /* write: what is written */
++			len = MIN(ss->rdx, sizeof(text) - 1);
++			if (copyin(ss->rsi, text, len) != 0) {
++				len = 0;
++			}
++			text[len] = 0;
++			break;
++		case 202: {                             /* sysctl: the numbers */
++			int mib[4] = { 0 };
++			(void)copyin(ss->rdi, mib, MIN(ss->rsi, 4) * sizeof(int));
++			snprintf(text, sizeof(text), "%d.%d.%d.%d", mib[0], mib[1], mib[2], mib[3]);
++			break;
++		}
++		case 463: case 464: case 465: case 466: case 467: case 468: case 469: case 470: case 472: case 473: case 475:
++		case 244:                               /* the *at calls and posix_spawn: the second argument */
++			str = ss->rsi;
++			break;
++		case 5: case 398: case 10: case 12: case 15: case 16: case 33: case 57: case 58: case 59: case 136: case 137:
++		case 157: case 167: case 188: case 190: case 216: case 220: case 221: case 234: case 266: case 268: case 274:
++		case 277: case 279: case 338: case 340: case 341: case 345: case 381: case 500: case 501:
++			str = ss->rdi;
++			break;
++		}
++		if (str != 0 && copyinstr(str, text, sizeof(text), &len) != 0) {
++			text[sizeof(text) - 1] = 0;
++		}
++	}
++	for (char *c = text; *c != 0; c++) {
++		if (*c < ' ' || *c > '~') {
++			*c = '.';
++		}
++	}
++	kprintf("trace %d %s %llx %s %s(%llx, %llx, %llx, %llx, %llx, %llx) %s\n", proc_selfpid(), proc_best_name(current_proc()),
++	    thread_tid(current_thread()), kind, name, ss->rdi, ss->rsi, ss->rdx, ss->r10, ss->r8, ss->r9, text);
++}
++
++static const char *
++linux64_trace_syscall(uint32_t sclass, uint32_t nr)
++{
++	if (sclass == SYSCALL_CLASS_UNIX && nr < nsysent) {
++		return syscallnames[nr];
++	}
++	return sclass == SYSCALL_CLASS_MACH && nr < (uint32_t)mach_trap_count ? mach_syscall_name_table[nr] : "?";
++}
++
++static void
++linux64_trace_enter(uint32_t sclass, pcb_t pcb)
++{
++	x86_saved_state64_t *ss = &pcb->iss->ss_64;
++	uint32_t nr = (uint32_t)(ss->rax & SYSCALL_NUMBER_MASK);
++
++	linux64_trace_call(sclass == SYSCALL_CLASS_UNIX ? "unix" : sclass == SYSCALL_CLASS_MACH ? "mach" : "other", nr,
++	    linux64_trace_syscall(sclass, nr), ss);
++	pcb->linux64_traced = (sclass << SYSCALL_CLASS_SHIFT) | nr;
++}
++
++static void
++linux64_trace_return(pcb_t pcb)
++{
++	x86_saved_state64_t *ss = &pcb->iss->ss_64;
++	uint32_t nr = pcb->linux64_traced & SYSCALL_NUMBER_MASK;
++	uint32_t sclass = (pcb->linux64_traced & SYSCALL_CLASS_MASK) >> SYSCALL_CLASS_SHIFT;
++
++	pcb->linux64_traced = 0;
++	kprintf("trace %d %s %llx = %s%s %llx\n", proc_selfpid(), proc_best_name(current_proc()), thread_tid(current_thread()),
++	    linux64_trace_syscall(sclass, nr), sclass == SYSCALL_CLASS_UNIX && (ss->isf.rflags & EFL_CF) ? " errno" : "", ss->rax);
++}
++
+ /*
+  * Return a 64-bit user thread to Ring 3 via FKI's trampoline (locore.s resets %rsp and calls here with
+  * interrupts disabled). Loops on interrupts, page faults, exceptions, and diag calls; UNIX/Mach/MDEP
+@@ -667,6 +772,9 @@ linux64_user_return(void)
+ 	if (!thread_is_64bit_addr(thread)) {
+ 		panic("linux64: 32-bit user threads are not supported on x86_64");
+ 	}
++	if (__improbable(pcb->linux64_traced != 0)) {
++		linux64_trace_return(pcb);
++	}
+ 
+ 	for (;;) {
+ 		/* interrupts are disabled on every iteration */
+@@ -823,6 +931,11 @@ enter_user:
+ 		case LINUX64_STOP_SYSCALL: {
+ 			ss->isf.trapno = T_SYSCALL;
+ 			uint32_t sclass = (uint32_t)((ss->rax & SYSCALL_CLASS_MASK) >> SYSCALL_CLASS_SHIFT);
++			if (__improbable(linux64_tracing())) {
++				pal_sti();
++				linux64_trace_enter(sclass, pcb);
++				pal_cli();
++			}
+ 			switch (sclass) {
+ 			case SYSCALL_CLASS_UNIX:
+ 				thread->syscalls_unix++;
+@@ -935,7 +1048,7 @@ linux64_platform_check(const struct linux64_x86_boot *b)
+ 	}
+ 	linux64_phys_base = b->phys_base;
+ 	ba->flags = kBootArgsFlagCSRActiveConfig;
+-	ba->csrActiveConfig = CSR_ALLOW_UNTRUSTED_KEXTS | CSR_ALLOW_KERNEL_DEBUGGER;
++	ba->csrActiveConfig = CSR_ALLOW_UNTRUSTED_KEXTS | CSR_ALLOW_KERNEL_DEBUGGER | CSR_ALLOW_UNAUTHENTICATED_ROOT;
+ 	ba->kaddr = (uint32_t)(b->phys_base + b->image_pa);
+ 	ba->ksize = (uint32_t)b->image_size;
+ 	ba->deviceTreeP = (uint32_t)(b->phys_base + b->dt_pa);
+@@ -945,7 +1058,15 @@ linux64_platform_check(const struct linux64_x86_boot *b)
+ 	say_kv("boot_args: kernel at", ba->kaddr);
+ 	say_kv("boot_args: device tree at", ba->deviceTreeP);
+ 	PE_init_platform(FALSE, ba);
+-	say_kv("device tree accepted: /chosen found (kSuccess = 1)", (unsigned long)SecureDTLookupEntry(NULL, "/chosen", &chosen));
++	int found = SecureDTLookupEntry(NULL, "/chosen", &chosen);
++	say_kv("device tree accepted: /chosen found (kSuccess = 1)", (unsigned long)found);
++	/* What a Mac's boot loader says of a recovery system, whose tools work on other systems' volumes (csr_bootstrap) */
++	const void *env;
++	unsigned int envlen;
++	if (found == kSuccess && SecureDTGetProperty(chosen, "osenvironment", &env, &envlen) == kSuccess &&
++	    envlen == sizeof("recoveryos") && strncmp(env, "recoveryos", envlen) == 0) {
++		ba->flags |= kBootArgsFlagCSRBoot;
++	}
+ }
+ 
+ /*
