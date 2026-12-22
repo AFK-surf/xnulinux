@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* The hosted macOS on a Linux virtual terminal: while its VT is the active one it has the output and the host's keyboards
- * and pointers (XnuInput's input_in). Runs as root; Ctrl-Alt-F<n> leaves for VT n.
+ * and pointers (XnuInput's input_in). Runs as root; Ctrl-Alt-F<n> leaves for VT n, with the keys that are Ctrl and Alt on
+ * the desktop too.
  *
  *     xnu-vt --tty /dev/tty8 [--output kms|gpu] [--mode native|native@2|WIDTHxHEIGHT[@2]] [--card /dev/dri/card0]
  *            [--input /var/tmp/xnu-input]
@@ -13,7 +14,8 @@
  * takes no VT and shows nothing: it gives the frames to a window on the desktop (xnu-view.py), a user's program that has no
  * business in the hosted system's memory (serve).
  * --mode asks xnu.ko for a display mode when the VT is entered. The hosted pointer image is not in the frame: an arrow is
- * drawn where the pointer was sent.
+ * drawn where the pointer was sent. While the VT is the active one an Apple keyboard's modifiers are where it has them
+ * printed, whatever hid_apple was told to swap for the desktop.
  */
 #define _GNU_SOURCE
 #include <dirent.h>
@@ -67,10 +69,10 @@ struct rec { uint16_t type, code; int32_t value; } __attribute__((packed));
  * fingers on the pad, the right button), and a tap of two fingers is the right button too. res: its units a millimetre;
  * last: where the finger was, have: whether last is of this touch; fingers: how many are on it; button: the one its
  * press sent; touch: when the touch began (seconds), most: the most fingers it had, travel: how far they went (mm),
- * pressed: whether it pressed the pad. */
+ * pressed: whether it pressed the pad. scan: the HID usage of the key whose report comes next. */
 struct dev {
     int fd; char name[24]; int abs_min[2], abs_max[2], hires[2];
-    int touchpad, res[2], last[2], have[2], fingers, button, most, pressed;
+    int keyboard, touchpad, res[2], last[2], have[2], fingers, button, most, pressed, scan;
     double touch, travel;
 };
 
@@ -198,7 +200,7 @@ static void open_devices(void)
             continue;
         }
         struct dev *v = &devs[ndev];
-        *v = (struct dev){.fd = fd, .touchpad = touchpad};
+        *v = (struct dev){.fd = fd, .keyboard = keyboard, .touchpad = touchpad};
         strcpy(v->name, e->d_name);
         v->hires[0] = BIT(rel, REL_WHEEL_HI_RES);
         v->hires[1] = BIT(rel, REL_HWHEEL_HI_RES);
@@ -242,6 +244,62 @@ static void grab_devices(int on)
         devs[kept++] = devs[i];
     }
     ndev = kept;
+}
+
+/* The modifiers hid_apple swaps for the desktop (fn and left Control, Option and Command) are not swapped on the VT:
+ * macOS expects an Apple keyboard's own. The driver is told so, and the keys are not swapped back here, because it also
+ * turns fn with a key into another one (fn-left into Home), by the key that is fn to it. */
+#ifndef HID_APPLE
+#define HID_APPLE "/sys/module/hid_apple/parameters/"
+#endif
+static struct { const char *path; char desktop[16]; } swaps[] = {
+    {HID_APPLE "swap_fn_leftctrl", ""}, {HID_APPLE "swap_opt_cmd", ""}, {HID_APPLE "swap_ctrl_cmd", ""},
+};
+static int swaps_off;
+
+/* off: what the desktop has is kept, and 0 written; else it is written back. */
+static void set_swaps(int off)
+{
+    for (size_t i = 0; i < sizeof swaps / sizeof swaps[0]; i++) {
+        int fd = open(swaps[i].path, O_RDWR | O_CLOEXEC);
+        if (fd < 0 && errno == ENOENT)   /* no Apple keyboard's driver, or one without this swap */
+            continue;
+        ssize_t n = 0;
+        if (fd >= 0 && off && (n = read(fd, swaps[i].desktop, sizeof swaps[i].desktop - 1)) > 0)
+            swaps[i].desktop[n] = 0;
+        const char *value = off ? "0" : swaps[i].desktop;
+        if (fd < 0 || n < 0 || (*value && pwrite(fd, value, strlen(value), 0) < 0))
+            fprintf(stderr, "xnu-vt: %s: %s: its keys stay as they are\n", swaps[i].path, strerror(errno));
+        if (fd >= 0)
+            close(fd);
+    }
+    swaps_off = off;
+}
+
+static void restore_swaps(void)
+{
+    if (swaps_off)
+        set_swaps(0);
+}
+
+/* The swaps follow the VT once no key is down (the chord that switched VTs is, at first): a key pressed as one and let
+ * go as another would stay down for whoever reads the keyboard next. EVIOCGKEY drops the key reports not read yet, a
+ * release among them perhaps: with no key down, what the hosted system still has pressed is let go. */
+static void follow_swaps(void)
+{
+    if (swaps_off == active)
+        return;
+    for (int i = 0; i < ndev; i++) {
+        uint8_t down[KEY_MAX / 8 + 1] = {0};
+        if (!devs[i].keyboard || ioctl(devs[i].fd, EVIOCGKEY(sizeof down), down) < 0)   /* (unplugged: none are) */
+            continue;
+        for (size_t b = 0; b < sizeof down; b++)
+            if (down[b])
+                return;
+    }
+    if (active)
+        release_keys();
+    set_swaps(active);
 }
 
 static void gpu_hold(void)
@@ -547,6 +605,47 @@ static void touchpad_event(struct dev *v, const struct input_event *e)
     }
 }
 
+/* The n of the F<n> pressed, 0 for another key: by the key itself where the keyboard tells it (HID usages 0x3a to 0x45).
+ * What an Apple keyboard's top row sends without fn or with it, F2 or a brighter screen, is hid_apple's fnmode's choice,
+ * and the chord that leaves the VT is to be the same in each. */
+static int function_key(const struct dev *v, int code)
+{
+    if (v->scan >= 0x7003a && v->scan <= 0x70045)
+        return v->scan - 0x7003a + 1;
+    return code >= KEY_F1 && code <= KEY_F10 ? code - KEY_F1 + 1 : code == KEY_F11 ? 11 : code == KEY_F12 ? 12 : 0;
+}
+
+/* What hid_apple makes of a modifier on the desktop: its three swaps, one after the other. */
+static int desktop_key(int code)
+{
+    int fn = atoi(swaps[0].desktop), opt = atoi(swaps[1].desktop), ctrl = atoi(swaps[2].desktop);
+    if (fn)
+        code = code == KEY_FN ? KEY_LEFTCTRL : code == KEY_LEFTCTRL ? KEY_FN : code;
+    if (opt)
+        code = code == KEY_LEFTALT ? KEY_LEFTMETA : code == KEY_LEFTMETA ? KEY_LEFTALT : code;
+    if (opt && opt != 2)
+        code = code == KEY_RIGHTALT ? KEY_RIGHTMETA : code == KEY_RIGHTMETA ? KEY_RIGHTALT : code;
+    if (ctrl)
+        code = code == KEY_LEFTCTRL ? KEY_LEFTMETA : code == KEY_LEFTMETA ? KEY_LEFTCTRL :
+            code == KEY_RIGHTCTRL ? KEY_RIGHTMETA : code == KEY_RIGHTMETA ? KEY_RIGHTCTRL : code;
+    return code;
+}
+
+/* Whether the keys held are Ctrl and Alt, as they are printed or (`desktop`) as the desktop has them. */
+static int ctrl_alt(int desktop)
+{
+    static const int modifiers[] = {KEY_FN, KEY_LEFTCTRL, KEY_RIGHTCTRL, KEY_LEFTALT, KEY_RIGHTALT, KEY_LEFTMETA, KEY_RIGHTMETA};
+    int ctrl = 0, alt = 0;
+    for (size_t i = 0; i < sizeof modifiers / sizeof modifiers[0]; i++) {
+        if (!BIT(held, modifiers[i]))
+            continue;
+        int code = desktop ? desktop_key(modifiers[i]) : modifiers[i];
+        ctrl |= code == KEY_LEFTCTRL || code == KEY_RIGHTCTRL;
+        alt |= code == KEY_LEFTALT || code == KEY_RIGHTALT;
+    }
+    return ctrl && alt;
+}
+
 static int read_device(struct dev *v)
 {
     struct input_event ev[64];
@@ -554,15 +653,18 @@ static int read_device(struct dev *v)
     while ((n = read(v->fd, ev, sizeof ev)) > 0) {
         for (int i = 0; i < (int)(n / sizeof ev[0]) && active; i++) {
             const struct input_event *e = &ev[i];
-            if (e->type == EV_SYN && e->code == SYN_REPORT) {
+            if (e->type == EV_MSC && e->code == MSC_SCAN) {
+                v->scan = e->value;
+            } else if (e->type == EV_SYN && e->code == SYN_REPORT) {
+                v->scan = 0;
                 path_report((uint64_t)e->input_event_sec * 1000000 + (uint64_t)e->input_event_usec);
                 flush_input();
             } else if (v->touchpad) {
                 touchpad_event(v, e);
             } else if (e->type == EV_KEY && e->value != 2) {   /* the hosted system repeats keys itself */
-                int ctrl = BIT(held, KEY_LEFTCTRL) || BIT(held, KEY_RIGHTCTRL), alt = BIT(held, KEY_LEFTALT) || BIT(held, KEY_RIGHTALT);
-                int fn = e->code >= KEY_F1 && e->code <= KEY_F10 ? e->code - KEY_F1 + 1 : e->code == KEY_F11 ? 11 : e->code == KEY_F12 ? 12 : 0;
-                if (e->value && ctrl && alt && fn) {
+                int fn = function_key(v, e->code);
+                v->scan = 0;
+                if (e->value && fn && (ctrl_alt(0) || (swaps_off && ctrl_alt(1)))) {
                     if (fn != vt_num && ioctl(tty, VT_ACTIVATE, fn))
                         die("VT_ACTIVATE %d: %s", fn, strerror(errno));
                     continue;
@@ -1233,6 +1335,7 @@ int main(int argc, char **argv)
         die("%s: taking the VT: %s", ttypath, strerror(errno));
     atexit(leave_tty);
     atexit(clocks_down);
+    atexit(restore_swaps);
     struct vt_stat state;
     if (ioctl(tty, VT_GETSTATE, &state))
         die("VT_GETSTATE: %s", strerror(errno));
@@ -1316,6 +1419,7 @@ int main(int argc, char **argv)
             if (read(tfd, &ticks, sizeof ticks) != sizeof ticks)
                 die("timerfd: %s", strerror(errno));
             clocks(active && now_us() - __atomic_load_n(&last_change, __ATOMIC_RELAXED) < CLOCKS_US);
+            follow_swaps();
             if (active) {
                 int w = ctl->width, h = ctl->height;
                 if (w > 0 && h > 0 && (size_t)w * h * 4 <= room && (w != width || h != height)) {

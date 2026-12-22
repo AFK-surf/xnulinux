@@ -72,6 +72,15 @@ gives them back a second after it stopped: at the clocks Linux's governor chose,
 MacBook missed one vertical sync in four. macOS moves WindowServer's one busy thread between the hosted CPUs, and the
 governor sees a load on each of them, not that thread.
 
+An Apple keyboard has its own modifiers on the VT: what `hid_apple` was told to swap for the desktop
+(`swap_fn_leftctrl`, `swap_opt_cmd`, `swap_ctrl_cmd`) is written 0 when the VT is entered and written back when it is
+left or `xnu-vt` ends, each time once every key is up. The chord that leaves is Ctrl-Option-F<n> as the keys are
+printed, and also the keys that are Ctrl-Alt-F<n> on the desktop: with fn and Control, and Option and Command swapped
+there, fn-Command-F<n>, which macOS then does not get (Command-F<n> without fn it does). fn may be held with the first
+or not: `hid_apple`'s `fnmode`, which is left as it is, decides what the top row sends, and `xnu-vt` goes by the key.
+An `xnu-vt` that crashed or was killed (`SIGKILL`) on the VT leaves the swaps off: write them to
+`/sys/module/hid_apple/parameters` again. A swap made elsewhere (keyd, a udev hwdb) is not undone.
+
 ## In a window: `xnu-vt --serve` and `tools/hosted/xnu-view.py`
 
 The window is a program of the desktop's user, and `/dev/xnu-hostcall` and the hosted memory behind it are root's. So
