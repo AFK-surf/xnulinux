@@ -170,6 +170,8 @@ static const void *tc_data; static unsigned long tc_size; static void *tc_blob;
 static int fb_width = 1280, fb_height = 800;
 module_param(fb_width, int, 0444);
 module_param(fb_height, int, 0444);
+static int fb_density = 1;	/* 2: twice the pixel density, as fb_mode's @2 */
+module_param(fb_density, int, 0444);
 static int fb_max_width, fb_max_height;
 module_param(fb_max_width, int, 0444);
 module_param(fb_max_height, int, 0444);
@@ -328,6 +330,11 @@ module_param(soc_name, charp, 0444);
 /* /product/product-name: a Mac's marketing name there, e.g. "MacBook Pro (14-inch, M2 Pro, 2023)". */
 static char *product_name = "xnulinux";
 module_param(product_name, charp, 0444);
+/* /product/artwork-device-subtype and partially-occluded-display, on a MacBook whose panel is shown with its notch: the
+ * panel's height, by which macOS knows the screen's shape (e.g. 1964: a 14-inch MacBook Pro's).
+ * XnuDisplay is the built-in display then. 0: neither, a plain rectangle. */
+static unsigned int notched_panel;
+module_param(notched_panel, uint, 0444);
 /* XNU's CPUs (bit c: XNU CPU c) of cluster-type 'E' in the device tree: the host's efficiency cores (e.g. the N1X's
  * Cortex-A725s), so the AMP scheduler keeps foreground threads on the 'P' ones. 0: every CPU 'P'. */
 static unsigned long ecpus;
@@ -1530,7 +1537,7 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 	}
 	adt_node(&a, 1, 0);				/* /defaults: XNU looks these up without checking */
 	adt_prop_str(&a, "name", "defaults");
-	adt_node(&a, 5 + (soc_name && soc_name[0] ? 1 : 0), 0);	/* /product */
+	adt_node(&a, 5 + (soc_name && soc_name[0] ? 1 : 0) + (notched_panel ? 2 : 0), 0);	/* /product */
 	adt_prop_str(&a, "name", "product");
 	/*
 	 * MobileGestalt's product type in sandboxed processes: their profiles let them read only these two /product
@@ -1543,6 +1550,10 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 	adt_prop_u32(&a, "udid-version", 2);
 	if (soc_name && soc_name[0])
 		adt_prop_str(&a, "product-soc-name", soc_name);
+	if (notched_panel) {
+		adt_prop_u32(&a, "artwork-device-subtype", notched_panel);
+		adt_prop_u32(&a, "partially-occluded-display", 1);
+	}
 	/* /sgx: System Information describes the GPU from the first child of the service of this name (kexts/XnuCpuMetal) */
 	adt_node(&a, 3 + (gpu_model && gpu_model[0] ? 1 : 0), 0);
 	adt_prop_str(&a, "name", "sgx");
@@ -1600,7 +1611,7 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 		ctl->max_height = (unsigned int)FB_MAX_HEIGHT;
 		ctl->want_width = ctl->width = (unsigned int)fb_width;
 		ctl->want_height = ctl->height = (unsigned int)fb_height;
-		ctl->want_density = 1;
+		ctl->want_density = (unsigned int)fb_density;
 		ba->Video.v_baseAddr = phys + off_fb + FB_CTL_SIZE;
 		fb_pa = phys + off_fb;
 		ba->Video.v_display = 0;	/* no boot console drawn into it (the console is the serial line) */
@@ -2748,6 +2759,7 @@ static int __init xnu_init(void)
 	pg_shift = fki_page_shift();
 	if (pg_shift != 12 && pg_shift != 14) { logkv("xnu: no kernel for this host's page size (its shift)", pg_shift); return -22; }
 	if (pg_shift == 14 && !vm16k) { logs("xnu: vm16k=0 (4 KB VM pages) on a host with 16 KB pages: its kernel has none"); return -22; }
+	if (fb_density != 1 && fb_density != 2) { logkv("xnu: fb_density must be 1 or 2, not", (u64_t)fb_density); return -22; }
 	/* (up to 65536 was taken, and the hosted kernel panicked on the memory once the host had found it) */
 	if (ram_mb <= 0 || (u64_t)ram_mb << 20 >= XNU_MEM_MAX) {
 		logkv("xnu: ram_mb must be 1 or more, and less than (MiB)", XNU_MEM_MAX >> 20);

@@ -6,7 +6,7 @@ WindowServer's frames reach the host in one of two ways, and the display's mode 
 
 ## Modes
 
-`xnu.ko` starts the display at `fb_width` x `fb_height` (1280 x 800) and reserves room for modes up to `fb_max_width` x
+`xnu.ko` starts the display at `fb_width` x `fb_height` (1280 x 800), at twice the density with `fb_density=2`, and reserves room for modes up to `fb_max_width` x
 `fb_max_height`. A mode is asked for by writing it to the module's `fb_mode` parameter, as root:
 
     echo 1920x1200 > /sys/module/xnu/parameters/fb_mode
@@ -18,6 +18,11 @@ points (1920 x 1200). A mode is at least 640 x 480 and no larger than the room; 
 To WindowServer a new mode is a new display: XnuDisplay unplugs the display, publishes the new timing and plugs it in a
 second later. Windows keep their place in points. The display has no scaler, so
 System Settings offers the current mode only.
+
+With `notched_panel=` the display is macOS's built-in one, and it keeps the mode it started with: WindowServer does not
+follow a built-in display that is plugged in again. In the first boot with a notch the mode was changed so, WindowServer
+stayed at 1280 x 800 and nothing was shown. XnuDisplay logs another mode that is asked for and leaves it, so such a run
+starts in the panel's mode (`tools/asahi/host/run.sh` does).
 
 ## The frames on the host
 

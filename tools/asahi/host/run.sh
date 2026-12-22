@@ -13,7 +13,9 @@
 #   GPU (auto where drm/xnudrmd and a render node are there; off: the hosted system renders on its CPUs) the GPU
 #              bridge: drm/xnudrmd on the host's render node
 #   MODEL, SOC_NAME, PRODUCT_NAME (this Mac's, identity.sh) what the hosted system takes itself for.
-#              MODEL=VirtualMac2,1 SOC_NAME="Apple Virtual" PRODUCT_NAME=xnulinux: a virtual Mac, as without them
+#              MODEL=VirtualMac2,1 SOC_NAME="Apple Virtual" PRODUCT_NAME=xnulinux NOTCH=0: a virtual Mac
+#   NOTCH (identity.sh: the panel's mode, 3024x1964, where Linux shows it with its notch, else 0) the hosted system's
+#              screen is that panel, from its boot on and at twice the density; 0: a plain rectangle of any mode
 #   FB_MS (33) how often the screen is written to /dev/shm/xnu-fb.raw, for fb2png.py and xnu-stream.py
 #   FB_MAX (3840x2400) the largest display mode xnu-vt --mode or fb_mode may ask for (a MacBook's panel: native@2)
 # The hosted system's memory, by what this boot's command line has (boot-once.sh):
@@ -34,12 +36,18 @@ for m in fki xnu; do
 done
 . "$V/mac.conf"
 DISK=${DISK:-$V/mac.img}; [ -f "$DISK" ] || { echo "no disk at $DISK (DISK=)" >&2; exit 1; }
-if [ -z "${MODEL:-}" ] || [ -z "${SOC_NAME:-}" ] || [ -z "${PRODUCT_NAME:-}" ]; then
+if [ -z "${MODEL:-}" ] || [ -z "${SOC_NAME:-}" ] || [ -z "${PRODUCT_NAME:-}" ] || [ -z "${NOTCH:-}" ]; then
   IDENTITY=$(bash "$(dirname "$(readlink -f "$0")")/identity.sh")	# beside this script itself, linked here or not
-  { read -r M; read -r S; read -r P; } <<< "$IDENTITY"
-  MODEL=${MODEL:-$M}; SOC_NAME=${SOC_NAME:-$S}; PRODUCT_NAME=${PRODUCT_NAME:-$P}
+  { read -r M; read -r S; read -r P; read -r N; } <<< "$IDENTITY"
+  MODEL=${MODEL:-$M}; SOC_NAME=${SOC_NAME:-$S}; PRODUCT_NAME=${PRODUCT_NAME:-$P}; NOTCH=${NOTCH:-$N}
 fi
-echo "the hosted system's machine: $MODEL, $SOC_NAME, $PRODUCT_NAME"
+# a panel with its notch is the built-in display, whose mode macOS takes at its boot and never again
+case $NOTCH in
+  0) SCREEN=(notched_panel=0) ;;
+  [1-9]*x[1-9]*) SCREEN=(notched_panel="${NOTCH#*x}" fb_width="${NOTCH%x*}" fb_height="${NOTCH#*x}" fb_density=2) ;;
+  *) echo "NOTCH=$NOTCH: 0 or the panel's mode, WIDTHxHEIGHT" >&2; exit 1 ;;
+esac
+echo "the hosted system's machine: $MODEL, $SOC_NAME, $PRODUCT_NAME, notch: $NOTCH"
 if [ -z "${CPU_LIST:-}" ]; then
   CPU_LIST=$(for d in /sys/devices/system/cpu/cpu[0-9]*; do
       [ "$(cat "$d/online" 2>/dev/null || echo 1)" = 1 ] && echo "$(cat "$d/cpu_capacity" 2>/dev/null || echo 0) ${d##*cpu}"
@@ -70,6 +78,7 @@ BOOTARGS=${BOOTARGS:-amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override
 FB=/dev/shm/xnu-fb.raw; FB_MS=${FB_MS:-33}
 FB_MAX=${FB_MAX:-3840x2400}
 FB_MB=$(( (${FB_MAX%x*} * ${FB_MAX#*x} * 4 + 1048575) >> 20 ))	# the room for that mode, in the boot data beside the RAM
+[ "$NOTCH" = 0 ] || [ $(( ${NOTCH%x*} <= ${FB_MAX%x*} && ${NOTCH#*x} <= ${FB_MAX#*x} )) = 1 ] || { echo "NOTCH=$NOTCH is larger than FB_MAX=$FB_MAX" >&2; exit 1; }
 mkdir -p "$H/run"; : > "$H/run/input"; rm -f "$H/run/fb.raw" "$FB"; : > "$FB"; ln -s "$FB" "$H/run/fb.raw"	# (removed first: in /dev/shm root may not open another user's file to create it)
 chown "${SUDO_UID:-0}:${SUDO_GID:-0}" "$FB"; chmod 644 "$FB"
 rm -f "$H/run/keystore.bin"; truncate -s 1M "$H/run/keystore.bin"
@@ -178,7 +187,7 @@ for try in 1 2 3; do
     disk="$DISK" root_uuid="$ROOT_UUID" boot_uuid="$BOOT_UUID" preboot_uuid="$BOOT_UUID" \
     input_in="$H/run/input" fb_dump="$FB" fb_dump_ms="$FB_MS" fb_max_width="${FB_MAX%x*}" fb_max_height="${FB_MAX#*x}" keystore="$H/run/keystore.bin" bootargs="\"$BOOTARGS\"" \
     serial="XN${ID:0:10}" ecid="0x${ID:10:12}" ecpus="$ECPUS" \
-    model="$MODEL" soc_name="\"$SOC_NAME\"" product_name="\"$PRODUCT_NAME\"" > "$H/run/insmod.log" 2>&1 < /dev/null &
+    model="$MODEL" soc_name="\"$SOC_NAME\"" product_name="\"$PRODUCT_NAME\"" "${SCREEN[@]}" > "$H/run/insmod.log" 2>&1 < /dev/null &
   sleep 6
   LOG=$(journalctl -k -b -q --no-pager -o cat --since "@$T0")
   echo "$LOG" | grep -q "contiguous allocation failed" || break

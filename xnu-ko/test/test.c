@@ -444,9 +444,11 @@ static struct {
 	int cpus; unsigned long ecpus;
 	const char *model, *soc, *product, *gpu, *root_uuid, *boot_uuid, *preboot_uuid, *args;
 	int fb_w, fb_h, vm16k, md0;	/* md0: the root is a RAM disk or a host disk (rd=md0) */
+	int fb_density;			/* 0: the default, 1 */
 	int fb_max_w, fb_max_h;		/* the largest mode there is room for, when larger than fb_w x fb_h */
 	const char *serial, *dram_type, *dram_vendor, *disk_medium;
 	unsigned long ecid;
+	unsigned int notched;
 } want = { 1, 0, "VirtualMac2,1", "Apple Virtual", "xnulinux", 0, 0, 0, 0, 0, 1280, 800, 1, 0 };
 
 static const struct xr_node *dt_root;
@@ -712,6 +714,13 @@ static int boot_data(uint64_t image_end)
 	str(n, "/product", "product-name", want.product);
 	u32(n, "/product", "udid-version", 2);
 	if (want.soc) str(n, "/product", "product-soc-name", want.soc); else none(n, "/product", "product-soc-name");
+	if (want.notched) {
+		u32(n, "/product", "artwork-device-subtype", want.notched);
+		u32(n, "/product", "partially-occluded-display", 1);
+	} else {
+		none(n, "/product", "artwork-device-subtype");
+		none(n, "/product", "partially-occluded-display");
+	}
 	/* /sgx: kexts/XnuCpuMetal matches "xnulinux,gpu" and takes a "model" of up to 64 bytes with its terminator */
 	n = at("/sgx");
 	str(n, "/sgx", "compatible", "xnulinux,gpu");
@@ -740,11 +749,12 @@ static int boot_data(uint64_t image_end)
 		    want.fb_w, want.fb_h);
 		if (fb > ctl_bytes && place("the display's control words and framebuffer", fb - ctl_bytes, ctl_bytes + bytes, lo, top)) {
 			const unsigned char *px = virt + (fb - phys);
-			const uint32_t *ctl = (const uint32_t *)(px - ctl_bytes), is[8] = { 0x4d424658, max_w, max_h, want.fb_w, want.fb_h, 1, want.fb_w, want.fb_h };
+			const uint32_t *ctl = (const uint32_t *)(px - ctl_bytes), density = want.fb_density ? want.fb_density : 1,
+			    is[8] = { 0x4d424658, max_w, max_h, want.fb_w, want.fb_h, density, want.fb_w, want.fb_h };
 			uint64_t k;
 
-			CK(!memcmp(ctl, is, sizeof(is)), "the control words are %#x, %u x %u at most, %u x %u @%u asked, %u x %u: not \"XFBM\", %u x %u, %d x %d @1 twice",
-			    ctl[0], ctl[1], ctl[2], ctl[3], ctl[4], ctl[5], ctl[6], ctl[7], max_w, max_h, want.fb_w, want.fb_h);
+			CK(!memcmp(ctl, is, sizeof(is)), "the control words are %#x, %u x %u at most, %u x %u @%u asked, %u x %u: not \"XFBM\", %u x %u, %d x %d @%u twice",
+			    ctl[0], ctl[1], ctl[2], ctl[3], ctl[4], ctl[5], ctl[6], ctl[7], max_w, max_h, want.fb_w, want.fb_h, density);
 			for (k = 8; k < ctl_bytes / 4 && !ctl[k]; k++) ;
 			CK(k == ctl_bytes / 4, "the control words are not 0 after the mode, at word %llu", X(k));
 			CK(fb_pa == fb - ctl_bytes, "fb_pa is %#lx, not the control words' address %#llx", fb_pa, X(fb - ctl_bytes));
@@ -1052,6 +1062,7 @@ static int c_names(void)
 	return insmod(0, handed);
 }
 static int c_names_empty(void) { small(); soc_name = ""; want.soc = 0; gpu_model = ""; return insmod(0, handed); }
+static int c_notched(void) { small(); notched_panel = want.notched = 1964; return insmod(0, handed); }
 static int c_hardware(void)
 {
 	small(); serial = (char *)(want.serial = "XN0123456789"); dram_type = (char *)(want.dram_type = "LPDDR5");
@@ -1454,6 +1465,8 @@ static int c_vm4k_16k(void) { small(); host_page_shift = 14; vm16k = 0; return i
 /* the framebuffer; the VM page size; the counter's rate; the user's boot-args */
 static int c_fb_none(void) { small(); fb_height = want.fb_h = 0; return insmod(0, handed); }
 static int c_fb_odd(void) { small(); fb_width = want.fb_w = 1366; fb_height = want.fb_h = 767; return insmod(0, handed); }
+static int c_fb_density(void) { small(); fb_density = want.fb_density = 2; return insmod(0, handed); }
+static int c_fb_density_3(void) { small(); fb_density = 3; return insmod(-22, 0) || !strstr(last_log, "fb_density"); }
 static int c_fb_neg(void) { small(); fb_width = want.fb_w = -1280; return insmod(0, handed); }
 static int c_fb_room(void)
 {
@@ -1959,6 +1972,7 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "EL0 host: a boot CPU whose MPIDR does not round-trip through 4+4+4 slot is refused", c_el0_mpidr_non_roundtrip_boot },
 	{ "model, soc_name, product_name and gpu_model: in the root, /product and /sgx", c_names },
 	{ "soc_name and gpu_model given empty: no property", c_names_empty },
+	{ "notched_panel: the shape's number and the notch in /product", c_notched },
 	{ "serial, ecid, dram_type, dram_vendor and disk_medium: in the root and /chosen", c_hardware },
 	{ "serial, dram_type, dram_vendor and disk_medium given empty: no property", c_hardware_empty },
 	{ "model=xnulinux: listed once in the root's compatible", c_model_own },
@@ -1987,6 +2001,8 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "fb_height=0: no framebuffer, no Video, no /arm-io/gpu", c_fb_none },
 	{ "fb_width=-1280: none either", c_fb_neg },
 	{ "a 1366 x 767 framebuffer", c_fb_odd },
+	{ "fb_density=2: the display starts at twice the density", c_fb_density },
+	{ "fb_density=3 is refused, and said", c_fb_density_3 },
 	{ "fb_max_width, fb_max_height: room for an 800 x 600 mode behind a 640 x 480 display", c_fb_room },
 	{ "a largest mode smaller than the display's: the display's", c_fb_room_less },
 	{ "fb_dump: the mode's rows and tail, fb_mode asked of XnuDisplay, nothing written while a host program shows the frames", c_fb_dump },
