@@ -25,6 +25,7 @@
 #include <asm/arch_timer.h>
 #include <asm/barrier.h>
 #include <asm/cpufeature.h>
+#include <asm/daifflags.h>
 #include <asm/neon.h>
 #include <asm/pgtable-hwdef.h>
 #include <asm/simd.h>
@@ -797,6 +798,12 @@ void fki_arch_linux_runs(void (*fn)(void *), void *arg)
 	unsigned long sp = current_stack_pointer;
 	int cpu = smp_processor_id();
 
+	/*
+	 * Linux's own state with interrupts off: the foreign context masks debug exceptions and SError too, and Linux runs
+	 * here up to a task switch, which warns of any other mask ("Unexpected DAIF value: 0x3c0 (expected 0xc0)", from
+	 * debug_switch_state in a newer kernel)
+	 */
+	write_sysreg(DAIF_PROCCTX_NOIRQ, daif);
 	if (on_task_stack(current, sp, 1))
 		fn(arg);
 	else
