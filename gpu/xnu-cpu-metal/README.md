@@ -72,6 +72,11 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
 - Every new texture was zeroed by the GPU ahead of its first use: 100 MB a frame in WindowServer at 3024x1964, most of
   them targets that their first pass clears or does not load. `patches/metal2vulkan/0008` leaves it to that pass.
 - A video's picture is a `420v` or `420f` surface opened as one texture of its two planes (`patches/metal2vulkan/0009`).
-- Not there: a 2D array texture over a buffer, pipeline states in argument buffers (`gpuResourceID`), and `getBytes` of a
-  multisampled texture in other formats than a stencil, a 16-bit or float depth, `RGBA8Unorm` and `BGRA8Unorm`. Each fails
+- A 2D array over a buffer (`newLinearTextureWithDescriptor:offset:bytesPerRow:bytesPerImage:`) is an image of its own,
+  which the runtime copies the slices into and back (`patches/metal2vulkan/0011`): Vulkan lays the layers of a linear
+  image out at the driver's own pitch.
+- Not there: indirect command buffers, whose creation answers nil, so no kernel encodes one either. A pipeline state in
+  an argument buffer has no other use, and is not written there; the pipeline of a kernel that encodes with one fails
   with a message that says so.
+- Not there: `getBytes` of a multisampled texture in other formats than a stencil, a 16-bit or float depth, `RGBA8Unorm`
+  and `BGRA8Unorm`, which fails with a message that says so.

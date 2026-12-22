@@ -18,6 +18,11 @@
 - (id)initWithAcceleratorPort:(unsigned)port;
 @end
 
+@protocol LinearTextureSPI <MTLBuffer>
+- (id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)offset
+                                     bytesPerRow:(NSUInteger)bytesPerRow bytesPerImage:(NSUInteger)bytesPerImage;
+@end
+
 static int run_render_pass_test(id<MTLDevice> dev, NSString *triMetallibPath) {
     printf("\n=== [Test A] Render Pass (clear blue + orange triangle -> 64x64 RGBA8) ===\n");
     NSError *err = nil;
@@ -703,6 +708,48 @@ static int run_browser_pass_test(id<MTLDevice> dev, NSString *triMetallibPath) {
         [color getBytes:px bytesPerRow:8 * 16 fromRegion:MTLRegionMake2D(7, 3, 1, 1) mipmapLevel:0];
         CHECK(px[0] == 0x44332211 && px[1] == px[0] && px[2] == px[0] && px[3] == px[0] && px[4] == 0xeeeeeeee,
               "a texel of a 4-sample RGBA8Unorm texture reads %08x %08x %08x %08x, then %08x", px[0], px[1], px[2], px[3], px[4]);
+    }
+
+    // 14. A 2D array over a buffer: each slice starts its rows' bytes, rounded up to 128, after the one before, whatever the
+    // bytes per image say. A pass that clears one slice leaves every other byte of the buffer.
+    {
+        const NSUInteger w = 4, h = 3, slices = 3, bpr = 20, stride = 128, offset = 16, length = 512;
+        id<MTLBuffer> b = [dev newBufferWithLength:length options:MTLResourceStorageModeShared];
+        uint8_t *bytes = (uint8_t *)b.contents, want[length];
+        for (NSUInteger i = 0; i < length; i++) want[i] = bytes[i] = (uint8_t)(i * 7 + 3);
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:NO];
+        td.textureType = MTLTextureType2DArray;
+        td.arrayLength = slices;
+        td.storageMode = MTLStorageModeShared;
+        td.usage = kTarget;
+        id<MTLTexture> t = [(id<LinearTextureSPI>)b newLinearTextureWithDescriptor:td offset:offset bytesPerRow:bpr bytesPerImage:bpr * h];
+        CHECK(t, "no 2D array over a buffer");
+        if (t) {
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = t;
+            rp.colorAttachments[0].slice = 1;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            rp.colorAttachments[0].clearColor = MTLClearColorMake(0x11 / 255.0, 0x22 / 255.0, 0x33 / 255.0, 0x44 / 255.0);
+            id<MTLBuffer> last = [dev newBufferWithLength:w * h * 4 options:MTLResourceStorageModeShared];
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            [[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit copyFromTexture:t sourceSlice:2 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+                         toBuffer:last destinationOffset:0 destinationBytesPerRow:w * 4 destinationBytesPerImage:w * h * 4];
+            [blit endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            const uint8_t cleared[4] = { 0x11, 0x22, 0x33, 0x44 };
+            for (NSUInteger y = 0; y < h; y++) {
+                CHECK(!memcmp((const uint8_t *)last.contents + y * w * 4, want + offset + 2 * stride + y * bpr, w * 4),
+                      "row %lu of an array's last slice is not the buffer's bytes", (unsigned long)y);
+                for (NSUInteger x = 0; x < w; x++) memcpy(want + offset + stride + y * bpr + x * 4, cleared, 4);
+            }
+            NSUInteger wrong = 0;
+            while (wrong < length && bytes[wrong] == want[wrong]) wrong++;
+            CHECK(wrong == length, "after a clear of slice 1 of an array over a buffer, byte %lu is %02x", (unsigned long)wrong, bytes[wrong]);
+        }
     }
     #undef CHECK
     printf("Browser passes verdict: %s\n", failed ? "FAIL" : "PASS");

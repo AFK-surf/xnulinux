@@ -353,7 +353,8 @@ pub extern "C" fn xm2v_buffer_new_texture(
 
 /// `newLinearTextureWithDescriptor:offset:bytesPerRow:bytesPerImage:` (SPI): `newTextureWithDescriptor:offset:
 /// bytesPerRow:`, and a 2D array too, whose slices Metal lays out itself, ignoring `bytesPerImage` (its validation
-/// alone checks it). The runtime makes no 2D array over a buffer and refuses one (`Gap::TextureOverBuffer`).
+/// alone checks it). An array is always an image of its own that the runtime copies the slices into and back
+/// (`patches/metal2vulkan/0011`).
 #[no_mangle]
 pub extern "C" fn xm2v_buffer_new_linear_texture(
     buf: *mut XBuffer,
@@ -362,7 +363,17 @@ pub extern "C" fn xm2v_buffer_new_linear_texture(
     bytes_per_row: u64,
     _bytes_per_image: u64,
 ) -> *mut XTexture {
-    xm2v_buffer_new_texture(buf, desc, offset, bytes_per_row)
+    guard(std::ptr::null_mut(), || {
+        let b = get(buf)?;
+        let d = get(desc)?;
+        let td = build_texture_descriptor(d)?;
+        let index = index_for(&b.0.dev, td.pixel_format, td.usage)?;
+        let tex = b
+            .buf()
+            .new_linear_texture(&td, index.as_ref().map(|i| i.value), offset, bytes_per_row)
+            .map_err(|e| format!("buffer.new_linear_texture(off={offset}, bpr={bytes_per_row}): {e}"))?;
+        Ok(texture_handle(tex, index, Some(b.clone()), None, Arc::clone(&b.0.dev), d.resource_options))
+    })
 }
 
 /// Whether `pixel_format` is a two-plane YCbCr format the translator holds, which Metal makes a texture of only over an
