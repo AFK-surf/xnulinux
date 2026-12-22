@@ -7,13 +7,14 @@
 
 #define VKP_SOURCES 8
 
-/* `width` x `height` BGRA pixels at `offset` of source `source`, rows `row_pixels` apart, shown `scale` times as large at
- * (x, y). arrow: rows of 'X' outline, '.' body and ' ', ended by NULL, in dots of `cell` output pixels. */
+/* `width` x `height` BGRA pixels at `offset` of source `source`, rows `row_pixels` apart, shown `out_width` x `out_height`
+ * large at (x, y). arrow: rows of 'X' outline, '.' body and ' ', ended by NULL, in dots of `cell` output pixels. */
 struct vkp_view {
     unsigned source;
     uint64_t offset;
-    uint32_t row_pixels, width, height, scale;
+    uint32_t row_pixels, width, height;
     int32_t x, y;
+    uint32_t out_width, out_height;
     const char *const *arrow;
     int32_t arrow_x, arrow_y;
     uint32_t cell;

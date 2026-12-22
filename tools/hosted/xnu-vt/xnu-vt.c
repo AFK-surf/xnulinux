@@ -77,7 +77,7 @@ struct dev {
 };
 
 static int tty = -1, drm = -1, input = -1, old_kbmode = K_UNICODE, vt_num;
-static int width, height;
+static int width, height;   /* the desktop's: where the pointer may go */
 static size_t room;
 static const char *ask;
 static uint32_t crtc_id, conn_id, mode_w, mode_h, scale;
@@ -88,7 +88,9 @@ struct fb_ctl {
     uint32_t magic, max_width, max_height, want_width, want_height, want_density, width, height, present_beat;
     uint32_t frame_seq, frame_id, frame_width, frame_height, frame_row_bytes;
     uint64_t frame_offset;
-    uint32_t frame_ranges, frame_submits, frame_serial, reserved[13];
+    uint32_t frame_ranges, frame_submits, frame_serial;
+    uint32_t desktop[4];   /* x, y, width, height on the display; width 0: all of it */
+    uint32_t reserved[9];
     struct { uint64_t pa, len; } ranges[];
 };
 #define FB_CTL_MAGIC 0x4d424658u
@@ -96,6 +98,10 @@ struct fb_ctl {
 #define HOLD_US 4500   /* and copying and presenting take up to 2.5 ms, of a frame's 8.3 at 120 Hz */
 #define FB_CTL_RANGES ((FB_CTL_SIZE - 128) / 16)
 static volatile struct fb_ctl *ctl;
+/* The display, and where on it macOS's desktop is: not all of it in a mode that leaves a notch's rows out. The pointer's
+ * positions are the desktop's, and so is a frame. width 0: there is no display. */
+struct desk { uint32_t x, y, width, height, display_w, display_h; };
+static struct desk pointed;   /* width and height's */
 static struct { uint32_t id; void *map; size_t len; unsigned long used; int dmabuf; } surfaces[VKP_SOURCES];   /* dmabuf: -1 none */
 static unsigned long surface_clock, waits, recopies, forced, imported;
 static pthread_mutex_t gpu_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -707,8 +713,28 @@ static const char *const arrow[] = {
 };
 #define ARROW_H ((int)(sizeof arrow / sizeof arrow[0]))
 
-static void resize(int w, int h)
+/* 0: it changed meanwhile, or a frame is being drawn; `d` is as it was. */
+static int desk_now(struct desk *d)
 {
+    uint32_t seq = __atomic_load_n(&ctl->frame_seq, __ATOMIC_ACQUIRE);
+    struct desk n = {ctl->desktop[0], ctl->desktop[1], ctl->desktop[2], ctl->desktop[3], ctl->width, ctl->height};
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if ((seq & 1) || ctl->frame_seq != seq)
+        return 0;
+    if (!n.width) {
+        n.x = n.y = 0;
+        n.width = n.display_w;
+        n.height = n.display_h;
+    }
+    if (n.width < 2 || n.height < 2 || (uint64_t)n.x + n.width > n.display_w || (uint64_t)n.y + n.height > n.display_h)
+        n = (struct desk){0};
+    *d = n;
+    return 1;
+}
+
+static void resize(struct desk d)
+{
+    int w = d.width, h = d.height;
     if (width) {
         px = px * (w - 1) / (width - 1);
         py = py * (h - 1) / (height - 1);
@@ -722,8 +748,10 @@ static void resize(int w, int h)
     path_timer();
     width = w;
     height = h;
-    scale = mode_w / width < mode_h / height ? mode_w / width : mode_h / height;
-    fprintf(stderr, "xnu-vt: hosted %dx%d x%u on %ux%u\n", width, height, scale, mode_w, mode_h);
+    pointed = d;
+    scale = mode_w / d.display_w < mode_h / d.display_h ? mode_w / d.display_w : mode_h / d.display_h;
+    fprintf(stderr, "xnu-vt: hosted %ux%u x%u on %ux%u, the desktop %dx%d at %u,%u\n", d.display_w, d.display_h, scale, mode_w, mode_h,
+            width, height, d.x, d.y);
     if (!scale)
         fprintf(stderr, "xnu-vt: the output's mode is smaller than the hosted display's: nothing is drawn\n");
 }
@@ -764,19 +792,23 @@ static int foreign_dmabuf(const struct range *ranges, unsigned count)
     return fd;
 }
 
-/* The frame XnuDisplay names at `seq` as a view (of width 0 when it cannot be shown). 0: it changed meanwhile. */
-static int frame_view(struct vkp_view *v, uint32_t seq, const char *const *rows)
+/* The frame XnuDisplay names at `seq` as a view (of width 0 when it cannot be shown), and its desktop's place. 0: it changed
+ * meanwhile. */
+static int frame_view(struct vkp_view *v, struct desk *d, uint32_t seq, const char *const *rows)
 {
     static struct range ranges[FB_CTL_RANGES];
+    static struct desk last;
     uint32_t id = ctl->frame_id, w = ctl->frame_width, h = ctl->frame_height, row = ctl->frame_row_bytes, count = ctl->frame_ranges;
     uint64_t offset = ctl->frame_offset;
     unsigned source = 0;
     size_t len = FB_CTL_SIZE + room;
-    if (!id) {
-        w = ctl->width;
-        h = ctl->height;
-        row = w * 4;
-        offset = FB_CTL_SIZE;
+    desk_now(&last);
+    *d = last;   /* (the one before, while a frame is drawn) */
+    if (!id) {   /* the display's framebuffer, with the desktop where it is */
+        w = d->width;
+        h = d->height;
+        row = d->display_w * 4;
+        offset = FB_CTL_SIZE + ((uint64_t)d->y * d->display_w + d->x) * 4;
     } else {
         unsigned oldest = 1;
         for (unsigned i = 1; i < VKP_SOURCES; i++) {
@@ -817,15 +849,17 @@ static int frame_view(struct vkp_view *v, uint32_t seq, const char *const *rows)
     }
     if (ctl->frame_seq != seq)
         return 0;
-    uint32_t s = w && h ? (mode_w / w < mode_h / h ? mode_w / w : mode_h / h) : 0;
-    if (!s || (row & 3) || row < (uint64_t)w * 4 || offset + (uint64_t)(h - 1) * row + (uint64_t)w * 4 > len) {
+    uint32_t s = !w || !h || !d->width ? 0 : mode_w / d->display_w < mode_h / d->display_h ? mode_w / d->display_w : mode_h / d->display_h;
+    if (!s || (row & 3) || row < (uint64_t)w * 4 || (uint64_t)w * h * 4 > room ||
+        offset + (uint64_t)(h - 1) * row + (uint64_t)w * 4 > len) {
         *v = (struct vkp_view){0};
         return 1;
     }
-    int32_t x = (mode_w - w * s) / 2, y = (mode_h - h * s) / 2;
-    *v = (struct vkp_view){.source = source, .offset = offset, .row_pixels = row / 4, .width = w, .height = h, .scale = s, .x = x, .y = y,
-        .arrow = rows, .arrow_x = x + (int)(px * (w - 1) / (width > 1 ? width - 1 : 1)) * s,
-        .arrow_y = y + (int)(py * (h - 1) / (height > 1 ? height - 1 : 1)) * s, .cell = cell};
+    int32_t x = (mode_w - d->display_w * s) / 2 + d->x * s, y = (mode_h - d->display_h * s) / 2 + d->y * s;
+    *v = (struct vkp_view){.source = source, .offset = offset, .row_pixels = row / 4, .width = w, .height = h, .x = x, .y = y,
+        .out_width = d->width * s, .out_height = d->height * s,
+        .arrow = rows, .arrow_x = x + (int)(px * (d->width - 1) / (width > 1 ? width - 1 : 1)) * s,
+        .arrow_y = y + (int)(py * (d->height - 1) / (height > 1 ? height - 1 : 1)) * s, .cell = cell};
     return 1;
 }
 
@@ -851,24 +885,28 @@ static void kms_frame_copy(const struct vkp_view *v)
 {
     static uint32_t line[16384];
     uint8_t *to = screens[!front].map;
-    uint32_t pitch = screens[!front].pitch, s = v->scale;
+    uint32_t pitch = screens[!front].pitch;
     struct vkp_view *was = &screens[!front].drawn;
-    if (was->width != v->width || was->height != v->height || was->scale != s)
+    if (was->x != v->x || was->y != v->y || was->out_width != v->out_width || was->out_height != v->out_height)
         memset(to, 0, screens[!front].size);   /* what is beside the picture */
     *was = *v;
     if (!v->width)
         return;
     const uint8_t *from = (const uint8_t *)surfaces[v->source].map + v->offset;
-    for (uint32_t y = 0; y < v->height; y++) {
-        const uint32_t *row = (const uint32_t *)(from + (size_t)y * v->row_pixels * 4);
-        if (s > 1) {
-            for (uint32_t x = 0; x < v->width; x++)
-                for (uint32_t k = 0; k < s; k++)
-                    line[x * s + k] = row[x];
-            row = line;
+    const uint32_t *row = NULL;
+    for (uint32_t y = 0, drawn = 0; y < v->out_height; y++) {
+        uint32_t of = (uint64_t)y * v->height / v->out_height;
+        if (!row || of != drawn) {
+            row = (const uint32_t *)(from + (size_t)of * v->row_pixels * 4);
+            drawn = of;
+            if (v->out_width != v->width) {
+                uint64_t at = 0, step = ((uint64_t)v->width << 32) / v->out_width;
+                for (uint32_t x = 0; x < v->out_width; x++, at += step)
+                    line[x] = row[(at + step / 2) >> 32];
+                row = line;
+            }
         }
-        for (uint32_t k = 0; k < s; k++)
-            memcpy(to + (size_t)(v->y + y * s + k) * pitch + v->x * 4, row, (size_t)v->width * s * 4);
+        memcpy(to + (size_t)(v->y + y) * pitch + v->x * 4, row, (size_t)v->out_width * 4);
     }
 }
 
@@ -886,7 +924,7 @@ static void serve_copy(const struct vkp_view *v)
 
 static void kms_arrow(const struct vkp_view *v)
 {
-    uint32_t right = v->x + v->width * v->scale, bottom = v->y + v->height * v->scale;
+    uint32_t right = v->x + v->out_width, bottom = v->y + v->out_height;
     for (int y = 0; v->width && y < ARROW_H; y++)
         for (int x = 0; arrow[y][x]; x++) {
             if (arrow[y][x] == ' ')
@@ -919,7 +957,7 @@ static int kms_flip_done(int ms)
  * newer one is named. Waiting until no swap was under way as well (frame_submits == frame_serial) missed the vertical sync,
  * as at 120 frames a second one nearly always is. The framebuffer is drawn over where it is: that one is copied again when
  * it changed meanwhile, and after 12 ms shown as it is. */
-static struct named take_frame(struct vkp_view *v)
+static struct named take_frame(struct vkp_view *v, struct desk *d)
 {
     static const char *rows[ARROW_H + 1];
     if (!rows[0])
@@ -932,7 +970,7 @@ static struct named take_frame(struct vkp_view *v)
             usleep(300);
             continue;
         }
-        if (!frame_view(v, n.seq, rows) && !final)
+        if (!frame_view(v, d, n.seq, rows) && !final)
             continue;
         if (gpu)
             vkp_frame_copy(v);
@@ -952,6 +990,7 @@ static struct named take_frame(struct vkp_view *v)
 static void present_gpu(struct named *shown, uint64_t *last_new)
 {
     struct vkp_view v = {0};
+    struct desk d;
     vkp_frame_begin();
     uint64_t came = now_us();
     /* The image came at a vertical sync, and the one drawn now is shown a sync or two later. macOS's frames come at a
@@ -959,7 +998,7 @@ static void present_gpu(struct named *shown, uint64_t *last_new)
      * that twice and then dropped one of the two that came in the next frame's time. Not on a still screen. */
     while (came - *last_new < 100000 && !is_new(named_now(), *shown) && now_us() - came < HOLD_US)
         usleep(100);
-    struct named n = take_frame(&v);
+    struct named n = take_frame(&v, &d);
     if (is_new(n, *shown)) {
         *last_new = came;
         __atomic_store_n(&last_change, came, __ATOMIC_RELAXED);
@@ -995,10 +1034,11 @@ static void present_kms(struct named *shown)
             return;
     }
     struct vkp_view v = {0};
+    struct desk d;
     now = now_us();
     arrow_x = px;
     arrow_y = py;
-    n = take_frame(&v);
+    n = take_frame(&v, &d);
     kms_arrow(&v);
     uint64_t took = now_us() - now;
     copying = took > copying ? took : copying - (copying - took) / 16;
@@ -1025,7 +1065,8 @@ static void ask_mode(const char *text)
 }
 
 /* The frames to a window's program, one client at a time. It gets a descriptor of SLOTS slots that it can only read, with their
- * size, then one frame {slot, width, height} for each "n" it sends: the newest there is, or the next one named. It asks as
+ * size, then one frame for each "n" it sends, the newest there is, or the next one named: {slot, width, height} of its
+ * pixels, {x, y, width, height} of their place on the display, and the display's {width, height}. It asks as
  * it draws the one before, so nothing is copied for a window that is not seen; and a slot is written again only after
  * two others, when the client no longer reads it. "m" and a mode (WIDTHxHEIGHT[@2]) asks for that display mode. */
 static void serve(const char *path, int sfd)
@@ -1105,14 +1146,15 @@ static void serve(const char *path, int sfd)
         if ((n.seq & 1) || n.seq == shown.seq || (n.id == shown.id && now_us() - asked < HOLD_US))
             continue;
         struct vkp_view v = {0};
+        struct desk d;
         slot = (slot + 1) % SLOTS;
-        n = take_frame(&v);
+        n = take_frame(&v, &d);
         if (is_new(n, shown))
             last_change = now_us();
         shown = n;
         if (!v.width)
             continue;
-        const uint32_t frame[3] = {slot, v.width, v.height};
+        const uint32_t frame[9] = {slot, v.width, v.height, d.x, d.y, d.width, d.height, d.display_w, d.display_h};
         if (send(client, frame, sizeof frame, MSG_NOSIGNAL) < 0) {
             close(client);
             client = -1;
@@ -1421,10 +1463,10 @@ int main(int argc, char **argv)
             clocks(active && now_us() - __atomic_load_n(&last_change, __ATOMIC_RELAXED) < CLOCKS_US);
             follow_swaps();
             if (active) {
-                int w = ctl->width, h = ctl->height;
-                if (w > 0 && h > 0 && (size_t)w * h * 4 <= room && (w != width || h != height)) {
+                struct desk d;
+                if (desk_now(&d) && d.width && memcmp(&d, &pointed, sizeof d)) {
                     gpu_hold();
-                    resize(w, h);
+                    resize(d);
                     pthread_mutex_unlock(&gpu_lock);
                 }
             }

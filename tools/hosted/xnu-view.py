@@ -42,8 +42,8 @@ class Screen(Gtk.Widget):
 
     def __init__(self, path):
         super().__init__(focusable=True, hexpand=True, vexpand=True)
-        self.w, self.h = 0, 0	# the display's mode, from the frame
-        self.box = (0, 0, 1.0)	# where the picture is in the window: x, y, scale
+        self.w, self.h = 0, 0	# the desktop's size, from the frame: all the display's, or less (a notch's rows left out)
+        self.box = (0, 0, 1.0)	# where the desktop is in the window: x, y, scale
         self.texture = None
         self.server = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         self.server.connect(path)
@@ -62,14 +62,14 @@ class Screen(Gtk.Widget):
         self.server.send(b'm' + text.encode())
 
     def frame(self, *_):
-        said = self.server.recv(12)
+        said = self.server.recv(36)
         if not said:
             sys.exit('xnu-view: the hosted system gives no more frames')
-        slot, self.w, self.h = struct.unpack('<III', said)
+        slot, w, h, self.x, self.y, self.w, self.h, *self.display = struct.unpack('<9I', said)
         self.asked = False
         # BGRA in memory; what is under the picture is black, so that its alpha changes nothing
-        pixels = GLib.Bytes.new_from_bytes(self.slots, slot * self.room, self.w * self.h * 4)
-        self.texture = Gdk.MemoryTexture.new(self.w, self.h, Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED, pixels, self.w * 4)
+        pixels = GLib.Bytes.new_from_bytes(self.slots, slot * self.room, w * h * 4)
+        self.texture = Gdk.MemoryTexture.new(w, h, Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED, pixels, w * 4)
         self.queue_draw()
         return True
 
@@ -80,8 +80,9 @@ class Screen(Gtk.Widget):
         snapshot.append_color(black, Graphene.Rect().init(0, 0, width, height))
         if not self.texture:
             return
-        scale = min(width / self.w, height / self.h)
-        x, y = (width - self.w * scale) / 2, (height - self.h * scale) / 2
+        across, down = self.display
+        scale = min(width / across, height / down)
+        x, y = (width - across * scale) / 2 + self.x * scale, (height - down * scale) / 2 + self.y * scale
         self.box = (x, y, scale)
         snapshot.append_scaled_texture(self.texture, Gsk.ScalingFilter.LINEAR, Graphene.Rect().init(x, y, self.w * scale, self.h * scale))
         if not self.asked:

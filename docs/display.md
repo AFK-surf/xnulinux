@@ -24,6 +24,12 @@ follow a built-in display that is plugged in again. In the first boot with a not
 stayed at 1280 x 800 and nothing was shown. XnuDisplay logs another mode that is asked for and leaves it, so such a run
 starts in the panel's mode (`tools/asahi/host/run.sh` does).
 
+For a built-in display macOS also offers modes of its own, such as 1512 x 945 points on a panel of 1512 x 982: the
+desktop without the rows beside the notch. The panel's mode stays; WindowServer's frame is of another size, and its swap
+says which part of the display it takes. XnuDisplay passes that on, and the viewers draw the frame there, scaled if it has
+to be, and send the pointer's positions as parts of the desktop, which is how macOS takes them. (Drawn at the display's
+top left corner, with positions as parts of the display, every click landed above the arrow, more so further down.)
+
 ## The frames on the host
 
 - **The dump.** With `fb_dump=FILE` and `fb_dump_ms=N`, XnuDisplay copies each frame into the framebuffer and a thread
@@ -36,8 +42,8 @@ starts in the panel's mode (`tools/asahi/host/run.sh` does).
   (`/dev/xnu-hostcall`, `XNU_HOSTCALL_FOREIGN`), starting at the control words at `fb_pa` (another parameter of the
   module, root only), and counts its frames there. While it does, XnuDisplay copies nothing: it names the pages of the
   surface WindowServer swapped, and the dump stands still. `FramebufferControl` in `kexts/XnuDisplay/XnuDisplay.cpp` is
-  the layout and says when a reader has a whole frame. Surfaces that are not 8-bit BGRA of the mode's size (a deep
-  framebuffer) are still copied, and named as the framebuffer.
+  the layout and says when a reader has a whole frame. Surfaces that are not 8-bit BGRA (a deep
+  framebuffer) or larger than the room are still copied, and named as the framebuffer.
 
 While protected video plays (Widevine in a browser), WindowServer does not draw the video into the desktop: it swaps
 the video's own surface ('420v') as a layer under a desktop surface that is transparent there, and its framebuffers

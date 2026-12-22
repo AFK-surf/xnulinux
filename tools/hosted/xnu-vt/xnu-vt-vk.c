@@ -348,7 +348,7 @@ void vkp_frame_copy(const struct vkp_view *v)
 {
     VkImage image = images[current];
     VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    int32_t x1 = v->x + v->width * v->scale, y1 = v->y + v->height * v->scale;
+    int32_t x1 = v->x + v->out_width, y1 = v->y + v->out_height;
     begin();
     layout(image, copies ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     if (v->x || v->y || (uint32_t)x1 != out_w || (uint32_t)y1 != out_h) {
@@ -358,7 +358,7 @@ void vkp_frame_copy(const struct vkp_view *v)
     VkBufferImageCopy copy = {.bufferOffset = v->offset, .bufferRowLength = v->row_pixels, .bufferImageHeight = v->height,
         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {v->width, v->height, 1}};
     if (!v->width) {
-    } else if (v->scale == 1) {
+    } else if (v->out_width == v->width && v->out_height == v->height) {
         copy.imageOffset = (VkOffset3D){v->x, v->y, 0};
         vkCmdCopyBufferToImage(cmd, sources[v->source].buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
     } else {
@@ -374,7 +374,8 @@ void vkp_frame_copy(const struct vkp_view *v)
         layout(mid, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         VkImageBlit b = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .srcOffsets = {{0, 0, 0}, {v->width, v->height, 1}},
             .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffsets = {{v->x, v->y, 0}, {x1, y1, 1}}};
-        vkCmdBlitImage(cmd, mid, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_NEAREST);
+        VkFilter filter = v->out_width % v->width || v->out_height % v->height ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+        vkCmdBlitImage(cmd, mid, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, filter);
     }
     CHECK(vkEndCommandBuffer(cmd));
     VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -391,7 +392,7 @@ void vkp_frame_end(const struct vkp_view *v)
     /* the arrow's runs of a colour, as rectangles: two clears in one pass, where a blit each took 3 to 4 ms a frame */
     VkClearRect rects[2][4 * 32];
     uint32_t count[2] = {0, 0};
-    int32_t x1 = v->x + v->width * v->scale, y1 = v->y + v->height * v->scale;
+    int32_t x1 = v->x + v->out_width, y1 = v->y + v->out_height;
     for (int row = 0; v->arrow && v->arrow[row]; row++) {
         const char *line = v->arrow[row];
         int32_t top = v->arrow_y + row * (int32_t)v->cell, bottom = top + v->cell;
