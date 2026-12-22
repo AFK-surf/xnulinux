@@ -2559,9 +2559,32 @@ static int run_m2a(void)
  */
 #define XNU_WINDOW_BASE (img.vmlow & ~(L2_SIZE - 1))	/* on a block's boundary (2 MiB, or 32 MiB), at or below the image's vmlow */
 
+/*
+ * The kernel's translation granule (linux64_page_shift, read from the file before the image is placed) must be the
+ * host's: XNU's tables are walked by the hardware under the host's TTBR1. Its link address alone does not tell, a
+ * 16 KB kernel's range being inside a 4 KB host's window.
+ */
+static int xnu_granule(void)
+{
+	u32_t shift;
+
+	if (macho_file_u32(&img, "_linux64_page_shift", &shift)) {
+		logs("xnu: _linux64_page_shift missing (a kernel from before LINUX64_ABI_VERSION 11?)");
+		return -22;
+	}
+	if (shift != pg_shift) {
+		logkv("xnu: the kernel's translation granule (shift)", shift);
+		logkv("xnu: is not the host's", pg_shift);
+		return -95;
+	}
+	return 0;
+}
+
 static int run_m2b(void)
 {
 	u64_t image_size = img.vmhigh - img.vmlow;
+	int gerr = xnu_granule();
+	if (gerr) return gerr;
 	if (img.vmlow < XNU_VA_LO || img.vmhigh > XNU_VA_HI) {
 		logkv("xnu: the kernel is not linked in this host's window (a collection built for another page size?), at", img.vmlow);
 		return -22;

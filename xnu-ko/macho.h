@@ -38,3 +38,4 @@ int macho_rebase(struct xnu_image *img);
 int macho_slide_header(struct xnu_image *img, u64_t *mh_unslid);
 int macho_va_to_loaded(const struct xnu_image *img, u64_t unslid, u64_t len, u64_t *out_va);
 u64_t macho_sym(struct xnu_image *img, const char *name);	/* runtime address or 0 */
+int macho_file_u32(struct xnu_image *img, const char *name, u32_t *out);	/* a symbol's word in the file: 0 or -ENOENT */

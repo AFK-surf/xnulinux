@@ -1,0 +1,23 @@
+From: xnulinux
+Subject: [PATCH] linux64: the kernel tells xnu.ko its translation granule
+
+linux64_page_shift is ARM_PGSHIFT: xnu.ko reads it from the image before it builds the bootstrap window, and
+refuses a kernel whose granule is not the host's (LINUX64_ABI_VERSION 11). The kernel's link address alone does not tell:
+a 16 KB kernel's range is inside a 4 KB host's window.
+---
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index 6c10f36..a7941b0 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -235,6 +235,11 @@ uintptr_t linux64_slide;
+ unsigned int linux64_el0;
+ unsigned int linux64_el0_caps;
+ const unsigned int linux64_abi_version = LINUX64_ABI_VERSION;
++/*
++ * LINUX64 (xnulinux): the translation granule this kernel's tables are built for (12: 4 KB, 14: 16 KB), read by xnu.ko
++ * from the image before XNU runs: the host's TTBR1 granule must be the same, since its tables hang under the host's.
++ */
++const unsigned int linux64_page_shift = ARM_PGSHIFT;
+ unsigned int linux64_host_abi_version;
+ unsigned int linux64_vint[LINUX64_CPU_SLOTS];
+ unsigned int linux64_ipi_pending[LINUX64_CPU_SLOTS];
