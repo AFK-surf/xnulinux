@@ -33,12 +33,14 @@ struct xnu_hostcall_range { uint64_t va, len; };
 struct xnu_hostcall_foreign { uint64_t ranges, count; };
 #define XNU_HOSTCALL_FOREIGN _IOW('X', 4, struct xnu_hostcall_foreign)
 #define XNU_HOSTCALL_FOREIGN_HELD _IOW('X', 5, struct xnu_hostcall_foreign)
+#define XNU_HOSTCALL_FOREIGN_DMABUF _IOW('X', 6, struct xnu_hostcall_foreign)
 
 #define MAX_CLIENTS 256
 #define MAX_MAPS 65536
 #define MAX_FENCES 65536
 
 static const char *node = "/dev/dri/renderD128";
+int guest_blob_dmabuf;
 static int hc = -1;
 int verbose;
 static int virgl;
@@ -142,6 +144,13 @@ int xnudrmd_foreign(const struct xnudrm_range *rg, uint32_t nr)
 {
 	struct xnu_hostcall_foreign a = { (uintptr_t)rg, nr };
 	int fd = ioctl(hc, XNU_HOSTCALL_FOREIGN, &a);
+	return fd < 0 ? -errno : fd;
+}
+
+int xnudrmd_foreign_dmabuf(const struct xnudrm_range *rg, uint32_t nr)
+{
+	struct xnu_hostcall_foreign a = { (uintptr_t)rg, nr };
+	int fd = ioctl(hc, XNU_HOSTCALL_FOREIGN_DMABUF, &a);
 	return fd < 0 ? -errno : fd;
 }
 
@@ -305,11 +314,15 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "--virgl")) virgl = 1;
 		else node = argv[a];
 	}
-	if (!virgl) {	/* a render node that is not virtio-gpu: be the virtio-gpu device */
+	{
 		char name[32] = "";
 		struct drm_version v = { .name = name, .name_len = sizeof(name) - 1 };
 		int f = open(node, O_RDWR | O_CLOEXEC);
-		if (f >= 0 && !ioctl(f, DRM_IOCTL_VERSION, &v) && strcmp(name, "virtio_gpu")) virgl = 1;
+		if (f >= 0 && !ioctl(f, DRM_IOCTL_VERSION, &v)) {
+			if (strcmp(name, "virtio_gpu")) virgl = 1;	/* a render node that is not virtio-gpu: be the device */
+			/* Honeykrisp imports dma-bufs and no host pointers (VK_EXT_external_memory_host) */
+			guest_blob_dmabuf = !strcmp(name, "asahi");
+		}
 		if (f >= 0) close(f);
 	}
 #ifdef XNUDRM_VIRGL

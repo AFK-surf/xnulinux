@@ -314,16 +314,17 @@ void vg_serve(const struct xnudrm_hdr *h, const uint8_t *payload, struct xnudrm_
 		for (i = 0; i < nr; i++) size += rg[i].len;
 		for (id = 1; id < VG_RES && res[id].client; id++) ;
 		if (id == VG_RES) { st = -ENOMEM; break; }
-		if ((fd = xnudrmd_foreign(rg, nr)) < 0) { st = fd; break; }
+		if ((fd = guest_blob_dmabuf ? xnudrmd_foreign_dmabuf(rg, nr) : xnudrmd_foreign(rg, nr)) < 0) { st = fd; break; }
 		struct virgl_renderer_resource_import_blob_args b = {
-			.res_handle = id, .blob_mem = VIRGL_RENDERER_BLOB_MEM_GUEST_VRAM, .fd_type = VIRGL_RENDERER_BLOB_FD_TYPE_SHM,
+			.res_handle = id, .blob_mem = VIRGL_RENDERER_BLOB_MEM_GUEST_VRAM,
+			.fd_type = guest_blob_dmabuf ? VIRGL_RENDERER_BLOB_FD_TYPE_DMABUF : VIRGL_RENDERER_BLOB_FD_TYPE_SHM,
 			.fd = fd, .size = size,
 		};
 		if ((r = virgl_renderer_resource_import_blob(&b))) { close(fd); st = vgerr(r); break; }
 		virgl_renderer_ctx_attach_resource(c, id);
 		res[id] = (struct res){ .client = c, .blob_mem = VIRTGPU_BLOB_MEM_GUEST, .size = size };
 		rh->arg0 = rh->arg1 = id;
-		if (verbose) fprintf(stderr, "guest blob: client %u resource %u, %llu bytes in %u ranges\n", c, id, (unsigned long long)size, nr);
+		if (verbose) fprintf(stderr, "guest blob: client %u resource %u, %llu bytes in %u ranges, as %s\n", c, id, (unsigned long long)size, nr, guest_blob_dmabuf ? "a dma-buf" : "a mapping");
 		break;
 	}
 	case XNUDRM_GUEST_BLOB_HELD: {
