@@ -14,7 +14,8 @@
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IONetworkMedium.h>
-#include <IOKit/network/IOOutputQueue.h>   // kIOReturnOutputSuccess, kIOReturnOutputDropped
+#include <IOKit/network/IOOutputQueue.h>
+#include <IOKit/network/IONetworkStack.h>   // kIOReturnOutputSuccess, kIOReturnOutputDropped
 #pragma clang diagnostic pop
 #include <kern/thread.h>
 #include <net/ethernet.h>
@@ -40,6 +41,7 @@ class XnuEthernet : public IOEthernetController {
     volatile bool fEnabled = false, fActive = false;
     UInt64 fRxPackets = 0, fTxPackets = 0, fRxDrops = 0, fTxDrops = 0;
 
+    void registerWithStack();
     void pollReceive();
     static void pollThread(void *self, wait_result_t);
 
@@ -60,6 +62,33 @@ public:
 };
 
 OSDefineMetaClassAndStructors(XnuEthernet, IOEthernetController)
+
+// IONetworkStack names an interface (en0) and attaches it to BSD when a client with its entitlement asks: configd's interface
+// namer on a Mac. A hosted system's configd does not carry it (nothing signs it), but the kernel task needs none, so the driver asks
+// for what that client would: every interface that has not been named.
+void XnuEthernet::registerWithStack()
+{
+    OSDictionary *match = IOService::serviceMatching("IONetworkStack");
+    // from the driver's own thread: the stack's registration waits for the thread that started this driver
+    IOService *stack = match ? IOService::waitForMatchingService(match, 30ULL * NSEC_PER_SEC) : nullptr;
+    if (stack)
+        stack->retain();
+    OSSafeReleaseNULL(match);
+    OSDictionary *command = OSDictionary::withCapacity(1);
+    OSNumber *all = OSNumber::withNumber((UInt64)kIONetworkStackRegisterInterfaceAll, 32);
+    IOReturn r = kIOReturnNoMemory;
+    if (!stack) {
+        IOLog("XnuEthernet: no IONetworkStack to name en0\n");
+    } else if (command && all) {
+        command->setObject(kIONetworkStackUserCommandKey, all);
+        r = stack->setProperties(command);
+        if (r != kIOReturnSuccess)
+            IOLog("XnuEthernet: IONetworkStack would not name en0: 0x%x\n", r);
+    }
+    OSSafeReleaseNULL(all);
+    OSSafeReleaseNULL(command);
+    OSSafeReleaseNULL(stack);
+}
 
 bool XnuEthernet::start(IOService *provider)
 {
@@ -187,6 +216,7 @@ void XnuEthernet::pollReceive()
 void XnuEthernet::pollThread(void *self, wait_result_t)
 {
     XnuEthernet *ethernet = static_cast<XnuEthernet *>(self);
+    ethernet->registerWithStack();
     for (unsigned quiet = fastPollTicks;;) {
         ethernet->pollReceive();
         if (ethernet->fActive) {

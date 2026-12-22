@@ -17,6 +17,9 @@ configuration from it (HFS, IOStorageFamily's virtual methods); the code is the 
 
 Objects (named after their path below the current directory) and OUTDIR/objects.json, the list scripts/kclink/kclink.py
 --native reads.
+
+The kernel is the arm64e one of macOS-DroidVM's tree (DVM) unless KCC_TREE names another build's object tree (its compile
+records, as for the x86_64 port's kernel), with KCC_XNU its XNU source and KERNEL_FRAMEWORK its Kernel.framework.
 """
 import argparse, json, os, subprocess, sys
 from pathlib import Path
@@ -29,7 +32,8 @@ _LINES = _FLAGS.read_text().splitlines() if _FLAGS.is_file() else []
 if len(_LINES) != 1 or not _LINES[0].split():
     sys.exit(f'{_FLAGS}: missing, empty, or not a single line')
 TARGET_FLAGS = _LINES[0].split()
-tree = DVM / 'out/x12377/build/xnu/k27-obj/DEVELOPMENT_ARM64_BCM2837'
+tree = Path(os.environ.get('KCC_TREE', DVM / 'out/x12377/build/xnu/k27-obj/DEVELOPMENT_ARM64_BCM2837'))
+XNU_SRC = Path(os.environ.get('KCC_XNU', DVM / 'out/k27/xnu'))
 p = argparse.ArgumentParser()
 p.add_argument('out'); p.add_argument('sources', nargs='+')
 p.add_argument('-I', dest='inc', action='append', default=[]); p.add_argument('-D', dest='defs', action='append', default=[])
@@ -41,6 +45,7 @@ p.add_argument('--kext-view', action='store_true', help='drop the kernel-interna
 a = p.parse_args()
 INTERNAL = {'XNU_KERNEL_PRIVATE', 'MACH_KERNEL_PRIVATE', 'BSD_KERNEL_PRIVATE', 'IOKIT_KERNEL_PRIVATE', 'LIBKERN_KERNEL_PRIVATE', 'XNU_KERN_EVENT_DATA_IS_VLA'}
 rec = {k: json.JSONDecoder().raw_decode((tree / n).read_text())[0] for k, n in (('cpp', 'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json'), ('c', a.c_recipe))}
+if any('x86_64' in v for v in rec['c']['arguments']): TARGET_FLAGS = []   # the file's flags are the Arm target's; the recipe has x86's
 out = Path(a.out).resolve(); out.mkdir(parents=True, exist_ok=True)
 def one(src):
     src = Path(src).resolve(); kind = 'cpp' if src.suffix in ('.cpp', '.cc') else 'c'
@@ -70,7 +75,7 @@ def one(src):
     # the kext's own headers first (they may shadow the kernel's copies of the same family headers)
     extra = [f'-I{d}' for d in a.inc] + [f'-D{d}' for d in a.defs] + TARGET_FLAGS + a.cflag + (a.cxxflag if kind == 'cpp' else []) + ['-w'] + [x for d in a.after for x in ('-idirafter', d)]
     if a.kext_view:   # the kernel's own include paths are gone: the headers a kext builds against (Kernel.framework of this kernel)
-        extra += [f'-I{KF}/PrivateHeaders', f'-I{KF}/Headers', '-idirafter', str(DVM / 'out/k27/xnu/EXTERNAL_HEADERS'), '-idirafter', str(NETINC), '-D__startup_func=', '-DDRIVER_PRIVATE', '-DNeXT']
+        extra += [f'-I{KF}/PrivateHeaders', f'-I{KF}/Headers', '-idirafter', str(XNU_SRC / 'EXTERNAL_HEADERS'), '-idirafter', str(NETINC), '-D__startup_func=', '-DDRIVER_PRIVATE', '-DNeXT']
     cmd[1:1] = extra
     env = dict(os.environ, CCC_OVERRIDE_OPTIONS='+-Wno-error')
     res = subprocess.run(cmd, cwd=r['directory'], capture_output=True, text=True, env=env)
