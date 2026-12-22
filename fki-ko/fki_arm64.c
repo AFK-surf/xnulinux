@@ -398,14 +398,64 @@ static struct dev_pagemap carve_pgmap;
 static void *carve_va;
 static DEFINE_SPINLOCK(carve_lock);
 static unsigned long carve_live;	/* bytes of it a foreign kernel has now */
+/*
+ * The foreign kernel's memory from the host's own pages (the reservation, CMA, a contiguous allocation), each page with
+ * its one reference from the allocator: given to host services like the carve-out's. A region from the reservation
+ * stays fki's until fki goes; one that goes back to Linux goes only when no one holds its pages (fki_contig_free).
+ */
+#define FKI_LIVE_MAX 4
+static struct { unsigned long pa, len; } fki_live[FKI_LIVE_MAX];
 
-/* The foreign kernel's page at pa, with a reference; NULL for an address outside the carve-out it has now. */
+static void fki_live_set(unsigned long pa, unsigned long len)
+{
+	int i;
+
+	spin_lock(&carve_lock);
+	for (i = 0; i < FKI_LIVE_MAX && fki_live[i].len; i++)
+		;
+	if (i < FKI_LIVE_MAX) {
+		fki_live[i].pa = pa;
+		fki_live[i].len = len;
+	}
+	spin_unlock(&carve_lock);
+	if (i == FKI_LIVE_MAX)
+		pr_warn("fki: more than %d regions of the foreign kernel's: the one at %#lx is not given to host services\n",
+			FKI_LIVE_MAX, pa);
+}
+
+static void fki_live_clear(unsigned long pa)
+{
+	int i;
+
+	spin_lock(&carve_lock);
+	for (i = 0; i < FKI_LIVE_MAX; i++)
+		if (fki_live[i].len && fki_live[i].pa == pa)
+			fki_live[i].len = 0;
+	spin_unlock(&carve_lock);
+}
+
+/* Whether pa is a page of the foreign kernel's memory now (the carve-out's or the host's pages); under carve_lock. */
+static bool fki_foreign_live(unsigned long pa)
+{
+	int i;
+
+	if (pa & ~PAGE_MASK)
+		return false;
+	if (pa >= carve_base && pa - carve_base < carve_live)
+		return true;
+	for (i = 0; i < FKI_LIVE_MAX; i++)
+		if (fki_live[i].len && pa >= fki_live[i].pa && pa - fki_live[i].pa < fki_live[i].len)
+			return true;
+	return false;
+}
+
+/* The foreign kernel's page at pa, with a reference; NULL for an address outside the memory it has now. */
 struct page *fki_foreign_page(unsigned long pa)
 {
 	struct page *pg = NULL;
 
 	spin_lock(&carve_lock);
-	if (!(pa & ~PAGE_MASK) && pa >= carve_base && pa - carve_base < carve_live) {
+	if (fki_foreign_live(pa)) {
 		pg = pfn_to_page(PHYS_PFN(pa));
 		get_page(pg);
 	}
@@ -419,17 +469,15 @@ int fki_foreign_held(unsigned long pa)
 	int held = -EFAULT;
 
 	spin_lock(&carve_lock);
-	if (!(pa & ~PAGE_MASK) && pa >= carve_base && pa - carve_base < carve_live)
+	if (fki_foreign_live(pa))
 		held = page_count(pfn_to_page(PHYS_PFN(pa))) > 1;
 	spin_unlock(&carve_lock);
 	return held;
 }
 
-static bool fki_carve_held(void)
+static bool fki_pages_held(unsigned long pfn, unsigned long end)
 {
-	unsigned long pfn;
-
-	for (pfn = PHYS_PFN(carve_pgmap.range.start); pfn <= PHYS_PFN(carve_pgmap.range.end); pfn++)
+	for (; pfn <= end; pfn++)
 		if (page_count(pfn_to_page(pfn)) > 1)
 			return true;
 	return false;
@@ -464,8 +512,8 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 
 	if (err)
 		return err;
-	if (carve_mb && !carve_used && ALIGN(size, SZ_2M) <= carve_mb << 20 && !(carve_base & (PMD_SIZE - 1))) {
-		unsigned long clen = ALIGN(size, SZ_2M);
+	if (carve_mb && !carve_used && ALIGN(size, PMD_SIZE) <= carve_mb << 20 && !(carve_base & (PMD_SIZE - 1))) {
+		unsigned long clen = ALIGN(size, PMD_SIZE);
 		void *va;
 
 		err = fki_carve_check(carve_base, clen);
@@ -500,18 +548,21 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 		memset(r->va, 0, r->size);
 		r->pa = page_to_phys(resv_pg) + skip;
 		r->handle = (void *)((unsigned long)resv_pg | 2);	/* bit 1: the reservation, kept when freed */
+		fki_live_set(r->pa, r->size);
 		return 0;
 	}
 	if (size >= (64UL << 20) && p_cma_area && *p_cma_area && p_cma_alloc && p_cma_release) {
-		unsigned long cnt = ALIGN(size, SZ_2M) >> PAGE_SHIFT;
-		pg = p_cma_alloc(*p_cma_area, cnt, get_order(SZ_2M), true);
+		unsigned long cnt = ALIGN(size, PMD_SIZE) >> PAGE_SHIFT;
+		/* aligned to a block of the host's granule (32 MiB with 16 KiB pages): the foreign kernel maps it in blocks */
+		pg = p_cma_alloc(*p_cma_area, cnt, get_order(PMD_SIZE), true);
 		if (pg) {
 			r->va = page_address(pg);
 			memset(r->va, 0, cnt << PAGE_SHIFT);
 			r->pa = page_to_phys(pg);
 			r->size = cnt << PAGE_SHIFT;
 			r->handle = (void *)((unsigned long)pg | 1);
-				return 0;
+			fki_live_set(r->pa, r->size);
+			return 0;
 		}
 	}
 	if (!p_alloc_contig)
@@ -526,12 +577,15 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 	r->pa = page_to_phys(pg);
 	r->size = n << PAGE_SHIFT;
 	r->handle = pg;
+	fki_live_set(r->pa, r->size);
 	return 0;
 }
 EXPORT_SYMBOL(fki_contig_alloc);
 
 void fki_contig_free(struct fki_region *r)
 {
+	unsigned int n;
+
 	if ((unsigned long)r->handle == 4) {
 		spin_lock(&carve_lock);
 		carve_live = 0;
@@ -539,9 +593,16 @@ void fki_contig_free(struct fki_region *r)
 		carve_used = false;
 		return;
 	}
+	fki_live_clear(r->pa);	/* no new holders from here */
 	if ((unsigned long)r->handle & 2) {
 		resv_used = false;	/* back to the reservation, for the next run */
 		return;
+	}
+	n = 0;
+	while (fki_pages_held(PHYS_PFN(r->pa), PHYS_PFN(r->pa + r->size) - 1)) {	/* back to Linux only unheld */
+		if (n++ % 100 == 0)
+			pr_warn("fki: the host still holds pages of the foreign kernel's memory at %#lx; waiting for them\n", r->pa);
+		msleep(100);
 	}
 	if ((unsigned long)r->handle & 1) {
 		p_cma_release(*p_cma_area, (struct page *)((unsigned long)r->handle & ~1UL), r->size >> PAGE_SHIFT);
@@ -906,12 +967,21 @@ int fki_arch_init(void)
 
 void fki_arch_exit(void)
 {
-	if (resv_pg && !resv_used)
+	if (resv_pg && !resv_used) {
+		unsigned int n = 0;
+
+		/* a driver's pin outlives the file that gave it the page: CMA takes back only pages no one holds */
+		while (fki_pages_held(page_to_pfn(resv_pg), page_to_pfn(resv_pg) + resv_cnt - 1)) {
+			if (n++ % 100 == 0)
+				pr_warn("fki: the host still holds pages of the reservation; waiting for them\n");
+			msleep(100);
+		}
 		p_cma_release(*p_cma_area, resv_pg, resv_cnt);
+	}
 	if (carve_va) {
 		unsigned int n = 0;
 
-		while (fki_carve_held()) {	/* a driver's pin outlives the file that gave it the page */
+		while (fki_pages_held(PHYS_PFN(carve_pgmap.range.start), PHYS_PFN(carve_pgmap.range.end))) {
 			if (n++ % 100 == 0)
 				pr_warn("fki: the host still holds pages of the carve-out; waiting for them\n");
 			msleep(100);
