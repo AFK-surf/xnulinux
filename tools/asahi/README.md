@@ -82,7 +82,7 @@ the same in each case (`view.sh`, below).
 |---|---|---|---|
 | no Metal | nothing | nothing | `sudo bash ~/xnuvm/host/run.sh` |
 | CPU rendering | `/Library/GPUBundles/XnuCpuMetal.bundle` | nothing | the same |
-| the Mac's GPU | the bundle built with the Venus driver | a `cma=` boot, virglrenderer 1.3.0 with the repository's patch, `drm/xnudrmd` | `sudo GPU=auto bash ~/xnuvm/host/run.sh` |
+| the Mac's GPU | the bundle built with the Venus driver | a `cma=` boot, virglrenderer with the repository's patches, `drm/xnudrmd` | `sudo GPU=auto bash ~/xnuvm/host/run.sh` |
 
 - **No Metal.** A disk without the bundle has no Metal device at all. Not run here: every disk had the bundle.
 - **CPU rendering.** The bundle (`gpu/xnu-cpu-metal/README.md`, built on macOS; `scripts/mk-macvm-disk.sh` puts it
@@ -90,11 +90,16 @@ the same in each case (`view.sh`, below).
   hosted system falls back to whenever the bridge is not there, with the GPU's bundle too.
 - **The Mac's GPU.** The hosted Venus driver talks to `xnudrmd` on the host, which hands the commands to
   virglrenderer's render server on Honeykrisp ("Memory without `mem=`, and the GPU" below for what it needed).
-  - virglrenderer, into a prefix of its own (Fedora's package is built without Venus's render server):
+  - virglrenderer, into a prefix of its own (Fedora's package is built without Venus's render server): the commit of its
+    main branch and the Venus protocol that `tools/dgx-spark/gpu/build-virglrenderer.sh` names (`V`, `PROTO`), with every
+    patch of `gpu/venus/virglrenderer-patches`. The release 1.3.0 is too old for the patches, and passes
+    `VK_EXT_shader_tile_image` on to no guest (the point on Honeykrisp below). In a directory with the two unpacked, the
+    protocol as `subprojects/venus-protocol-1.1.3`:
 
-        sudo dnf install meson ninja-build libdrm-devel libepoxy-devel vulkan-headers vulkan-loader-devel
-        cd virglrenderer-1.3.0 && git apply /path/to/xnulinux/gpu/venus/virglrenderer-patches/0002-*.patch
-        meson setup build --prefix ~/xnuvm/host/virgl/prefix -Dvenus=true -Dtests=false && ninja -C build install
+        sudo dnf install meson ninja-build libdrm-devel libepoxy-devel vulkan-headers vulkan-loader-devel python3-mako
+        for p in /path/to/xnulinux/gpu/venus/virglrenderer-patches/*.patch; do patch -p1 < $p; done
+        meson setup build --prefix ~/xnuvm/host/virgl/prefix --buildtype=release --wrap-mode=nodownload -Dvenus=true \
+          -Drender-server-worker=process && ninja -C build install
 
   - `xnudrmd`, against that prefix and finding it at run time:
 
@@ -106,6 +111,17 @@ the same in each case (`view.sh`, below).
 
   - On the disk: the bundle with `libvulkan_virtio.dylib` in it (`gpu/venus/build-darwin.sh`, then the bundle's own
     build), and nothing beside it.
+  - Honeykrisp with `gpu/honeykrisp/patches` (Mesa 26.3.1), for `xnudrmd` alone. The desktop is drawn right without it;
+    it is for speed. In a Fedora toolbox, `bash gpu/honeykrisp/build.sh` installs it into `~/xnuvm/host/mesa` and checks
+    that the reads below compile to reads of the tile. `run.sh` points `xnudrmd` at it (`VK_DRIVER_FILES`) when it is
+    there; the desktop's other Vulkan programs keep the system's. WindowServer blends in its shaders over their own
+    read of the target (`[[color(n)]]`). On Fedora's Honeykrisp each such draw ends the render, which stores the target and
+    loads it again: 92 times a frame while a window is dragged on an M2 Pro, 10 ms of the GPU's time where a frame at
+    120 Hz has 8.3. The patch adds `VK_EXT_shader_tile_image`, with which the Metal layer reads the tile and the render
+    goes on: under 6 ms.
+  - Icons drawn while the rendering was wrong stay wrong after it is fixed: the Dock showed them across restarts of
+    the system and of the Dock, and after the IconServices caches under `/private/var/folders` were removed. System
+    Settings → Appearance → Icon & widget style, changed and changed back, draws every icon again.
   - `run.sh` starts `xnudrmd` before `xnu.ko`, on the cores the hosted system does not have, and says
     `xnudrmd: serving virglrenderer (Venus)`; its log is `run/xnudrmd.log`. In the hosted system
     `Virtio-GPU Venus (Apple M1 Pro (G13S C0))` is the device.
@@ -378,8 +394,7 @@ only, which `fki.ko reserve_mb=5888` takes whole when it loads (after `drop_cach
 try: Linux has pages of its own there by then). `fki_contig_alloc` hands the reservation out from its first 32 MiB
 boundary, which CMA does not align to. The GPU driver is up beside the hosted system, which has 5.7 GiB.
 
-With that, `xnudrmd` on virglrenderer (1.3.0 built with `gpu/venus/virglrenderer-patches/0002`; Fedora's package is
-without it) serves the Mac's GPU (Honeykrisp) to the hosted Venus driver, `GPU=auto`: WindowServer draws the login
+With that, `xnudrmd` on virglrenderer serves the Mac's GPU (Honeykrisp) to the hosted Venus driver, `GPU=auto`: WindowServer draws the login
 window with its picture on `Virtio-GPU Venus (Apple M1 Pro (G13S C0))`. `xnudrmd` took the host's pages for 4 KiB
 ones when it listed a mapping's physical ranges (fki answers one address a page of the host's): every client's first
 mapping came out as 36 ranges of which 27 were not addresses, and the hosted driver's `vkCreateInstance` failed
@@ -387,7 +402,9 @@ mapping came out as 36 ranges of which 27 were not addresses, and the hosted dri
 
 WindowServer blends in its shaders over their own read of the target, an extended-range one at its login. Honeykrisp has
 neither the pixel interlock nor rasterization-order attachment access; metal2vulkan reads the target there through the
-attachment feedback loop, with a barrier before each such draw.
+attachment feedback loop, with a barrier before each such draw, and with `gpu/honeykrisp/patches` from the tile. Icons
+that an earlier stage without either had drawn broken were kept by the Dock until the icon style was changed and changed
+back.
 
 ## Open
 
