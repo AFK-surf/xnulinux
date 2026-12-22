@@ -128,9 +128,10 @@ static void t_enter(void)
 	u64 k0[2] = {}, k1[2] = {};
 
 	CHECK(fki_version() == FKI_VERSION, "fki_version() = %d, fki.h is version %d", fki_version(), FKI_VERSION);
+	CHECK(fki_page_shift() == PAGE_SHIFT, "fki_page_shift() = %u: Linux's pages are %lu KiB", fki_page_shift(), PAGE_SIZE >> 10);
 	CHECK(!(caps & (FKI_CAP_EL0 | FKI_CAP_HIGH_WINDOW)) && !!(caps & FKI_CAP_PAC) == pac,
-	      "fki_caps() = %#lx: a host at EL1, per-context pointer authentication keys %s (this CPU has %s)",
-	      caps, caps & FKI_CAP_PAC ? "offered" : "not offered", pac ? "them" : "none");
+	      "fki_caps() = %#lx: a native host (Linux at EL%d), per-context pointer authentication keys %s (this CPU has %s)",
+	      caps, is_kernel_in_hyp_mode() ? 2 : 1, caps & FKI_CAP_PAC ? "offered" : "not offered", pac ? "them" : "none");
 	if (pac) {
 		k0[0] = read_sysreg_s(SYS_APIAKEYLO_EL1);
 		k0[1] = read_sysreg_s(SYS_APIAKEYHI_EL1);
@@ -1016,10 +1017,73 @@ static void t_fp(void)
 	pr_info("ifacetest: inside fki_enter() every FP/SIMD register, FPSR and FPCR were written three times, with fki_yield() and fki_idle_until() between\n");
 }
 
+/*
+ * The top foreign window as xnu.ko's mode 3 uses it (run_m2b): the level-1 table that maps XNU's kernel range, that
+ * range's entries in it left empty by Linux, and a level-2 table of blocks plugged into one of them, through which
+ * memory reads back what Linux's own map of it holds (and the other way). In the host's granule: 4K (an L1 entry maps
+ * 1 GiB, L2 blocks are 2 MiB, 512 entries a table) or 16K (64 GiB, 32 MiB, 2048 entries).
+ */
+/* xnu-ko's XNU_VA_LO..XNU_VA_HI for the host's granule: a 16 KB kernel's range is 64 GiB lower (Linux holds L1[2047]) */
+#define XNU_KVA_LO (PAGE_SHIFT == 14 ? 0xffffffd000000000UL : 0xffffffe000000000UL)
+#define XNU_KVA_HI (PAGE_SHIFT == 14 ? 0xffffffec00000000UL : 0xfffffffc00000000UL)
+static void t_window(void)
+{
+	const unsigned int bits = PAGE_SHIFT - 3, l1_shift = PAGE_SHIFT + 2 * bits, l2_shift = PAGE_SHIFT + bits;
+	const unsigned long n = 1UL << bits, block = 1UL << l2_shift;
+	const unsigned int first = (XNU_KVA_LO >> l1_shift) & (n - 1), last = ((XNU_KVA_HI - 1) >> l1_shift) & (n - 1);
+	struct fki_region t = {}, m = {};
+	unsigned long long *l1 = NULL, *l2;
+	volatile u64 *w;
+	fki_u64 l1_pa = 0;
+	unsigned int i, used = 0;
+	int err, err2 = -1, back = 0, fwd = 0;
+
+	err = fki_window_l1(XNU_KVA_LO, &l1, &l1_pa);
+	CHECK(!err && l1 && l1_pa == virt_to_phys(l1),
+	      "fki_window_l1(XNU's kernel range) = %d: the level-1 table at pa %#llx (%lu KiB pages: %lu entries of %lu GiB)",
+	      err, l1_pa, PAGE_SIZE >> 10, n, (1UL << l1_shift) >> 30);
+	if (err)
+		return;
+	for (i = first; i <= last; i++)
+		used += !!READ_ONCE(l1[i]);
+	CHECK(!used, "L1[%u..%u], XNU's kernel range: %u of them in use by Linux", first, last, used);
+	for (i = 0; i < n; i++)	/* what Linux has in that table, for the record */
+		if (READ_ONCE(l1[i]))
+			pr_info("ifacetest: L1[%u] (from %#lx) is Linux's: %#llx\n", i, (XNU_KVA_LO & ~((1UL << l1_shift) * n - 1)) | ((unsigned long)i << l1_shift), l1[i]);
+	if (READ_ONCE(l1[first]))	/* the round trip below needs the range's first entry */
+		return;
+	err = fki_contig_alloc(PAGE_SIZE, &t);
+	if (!err)
+		err2 = fki_contig_alloc(block, &m);
+	CHECK(!err && !err2 && !(m.pa & (block - 1)),
+	      "a table page and a block of memory (%lu MiB) from fki_contig_alloc() = %d, %d: the block at pa %#llx, %saligned to its size",
+	      block >> 20, err, err2, m.pa, m.pa & (block - 1) ? "NOT " : "");
+	if (!err && !err2 && !(m.pa & (block - 1))) {
+		l2 = t.va;
+		/* a block: normal memory (Linux's MAIR index 0), inner shareable, accessed, EL1 read-write, never executable */
+		l2[(XNU_KVA_LO >> l2_shift) & (n - 1)] = m.pa | BIT_ULL(54) | BIT_ULL(53) | BIT_ULL(10) | (3ULL << 8) | 1;
+		fki_window_set(&l1[first], t.pa | 3);
+		w = (volatile u64 *)XNU_KVA_LO;
+		w[0] = 0x5eed0001;
+		w[block / 8 - 1] = 0x5eed0002;
+		back = ((u64 *)m.va)[0] == 0x5eed0001 && ((u64 *)m.va)[block / 8 - 1] == 0x5eed0002;
+		((u64 *)m.va)[1] = 0x5eed0003;
+		fwd = w[1] == 0x5eed0003;
+		fki_window_set(&l1[first], 0);
+		CHECK(back && fwd, "L1[%u] -> an L2 table with one %lu MiB block: written through the window, %s in Linux's map; written there, %s through the window",
+		      first, block >> 20, back ? "read back" : "NOT read back", fwd ? "read back" : "NOT read back");
+		CHECK(!READ_ONCE(l1[first]), "L1[%u] empty again after fki_window_set(0)", first);
+	}
+	if (!err2)
+		fki_contig_free(&m);
+	if (!err)
+		fki_contig_free(&t);
+}
+
 static const struct { const char *name; void (*fn)(void); } tests[] = {
 	{ "enter", t_enter }, { "clock", t_clock }, { "idle", t_idle }, { "cpus", t_cpus }, { "net", t_net }, { "netwake", t_netwake },
 	{ "chan", t_chan }, { "shm", t_shm },
-	{ "file", t_file }, { "blob", t_blob }, { "mem", t_mem }, { "carve", t_carve }, { "fault", t_fault }, { "undef", t_undef }, { "fp", t_fp },
+	{ "file", t_file }, { "blob", t_blob }, { "mem", t_mem }, { "carve", t_carve }, { "fault", t_fault }, { "undef", t_undef }, { "window", t_window }, { "fp", t_fp },
 };
 
 static int __init ifacetest_init(void)

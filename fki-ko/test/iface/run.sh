@@ -6,22 +6,34 @@
 # (and loads the module for that group) and fpload.c the process whose FP/SIMD registers a foreign entry must not touch.
 # On an arm64 Linux host of the project: root (sudo), fki.ko built in ../.. and not in use (no hosted system: the test
 # loads and unloads fki.ko itself, with the parameters each group of checks needs, and at the end loads it again with
-# those it found), the kernel's headers, cc, ip, losetup.
+# those it found), the kernel's headers (KDIR: /lib/modules/$(uname -r)/build by default), cc, ip, losetup. It runs as
+# the user and asks sudo itself: sudo before it would drop KDIR.
 #   run.sh            every group but the last
-#   run.sh NAME...    only these: enter clock idle cpus mem fault fp file blob net netq netwake chan shm unload reload
-#                     cpulist cpulist-bad reserve carve carve-hole
+#   run.sh NAME...    only these: enter clock idle cpus mem window fault fp file blob net netq netwake chan shm unload
+#                     reload cpulist cpulist-bad reserve carve carve-hole
+# On a host that cannot build (an image-based system, whose compilers are in a container that may not load modules:
+# SELinux denies module_load to a container's spc_t), the two halves apart:
+#   run.sh --build DIR            the test module and the helpers into DIR, where the kernel tree and cc are
+#   BUILT=DIR run.sh [NAME...]    the checks with those, as root on the host (insmod, ip, losetup, dmesg; no compiler)
+# The helpers are dynamically linked: built in a container of the host's own distribution, they run on it.
 # carve-hole loads fki.ko with a carve-out where the machine has no memory at all. An fki.ko that does not refuse that
 # one maps it, and the machine stops at the first access: ask for it by name, where that can be afforded.
 # Exit status 0: all as fki.h says; 1: not; 2: could not run.
 set -u
 D=$(cd "$(dirname "$0")" && pwd); P=$(cd "$D/../../.." && pwd); K=${KDIR:-/lib/modules/$(uname -r)/build}
 S=sudo; [ "$(id -u)" = 0 ] && S=
-all="enter clock idle cpus mem fault fp file blob net netq netwake chan shm unload reload cpulist cpulist-bad reserve carve"
-[ $# = 0 ] || all="$*"
-[ ! -d /sys/module/xnu ] || { echo "a hosted system is running: not beside it" >&2; exit 2; }
+all="enter clock idle cpus mem window fault fp file blob net netq netwake chan shm unload reload cpulist cpulist-bad reserve carve"
+build=
+if [ "${1:-}" = --build ]; then
+  [ $# = 2 ] || { echo "usage: run.sh --build DIR" >&2; exit 2; }
+  build=$2; mkdir -p "$build" || exit 2
+else
+  [ $# = 0 ] || all="$*"
+  [ ! -d /sys/module/xnu ] || { echo "a hosted system is running: not beside it" >&2; exit 2; }
+fi
 [ -f "$P/fki-ko/fki.ko" ] && [ -f "$P/fki-ko/Module.symvers" ] || { echo "no fki-ko/fki.ko: build fki-ko first (make -C $K M=$P/fki-ko modules)" >&2; exit 2; }
 was=no
-if [ -d /sys/module/fki ]; then		# as it was loaded: put back at the end
+if [ -z "$build" ] && [ -d /sys/module/fki ]; then		# as it was loaded: put back at the end
   was=
   for f in /sys/module/fki/parameters/*; do v=$(tr -d '\n' < "$f"); [ -z "$v" ] || [ "$v" = 0 ] || was="$was ${f##*/}=$v"; done
 fi
@@ -29,6 +41,7 @@ fi
 W=$(mktemp -d) || exit 2
 loop=; peer=; fwdir=
 cleanup() {
+  [ -z "$build" ] || { rm -rf "$W"; return; }	# (a build touches no module)
   [ -z "$peer" ] || $S kill "$peer" 2>/dev/null
   [ -z "$loop" ] || $S losetup -d "$loop" 2>/dev/null
   $S rm -f /lib/firmware/fki-ifacetest.bin
@@ -38,12 +51,24 @@ cleanup() {
   rm -rf "$W"
 }
 trap cleanup EXIT
-cp "$D/main.c" "$D/asm.S" "$D/Makefile" "$W/"; mkdir "$W/fki-ko"; cp "$P/fki-ko/fki.h" "$W/fki-ko/"
-log=$(make -s -C "$K" M="$W" KBUILD_EXTRA_SYMBOLS="$P/fki-ko/Module.symvers" modules 2>&1) && [ -e "$W/ifacetest.ko" ] ||
-  { echo "$log" | grep -iE "error|\*\*\*" | head -10 >&2; echo "the test module did not build" >&2; exit 2; }
-cc -O2 -Wall -o "$W/netpeer" "$D/netpeer.c" && cc -O2 -Wall -o "$W/fpload" "$D/fpload.c" && cc -O2 -Wall -o "$W/chanpeer" "$D/chanpeer.c" &&
-  cc -O2 -Wall -o "$W/shmpeer" "$D/shmpeer.c" ||
-  { echo "the helpers did not build" >&2; exit 2; }
+B=${BUILT:-$W}	# the test module and the helpers
+if [ -z "${BUILT:-}" ]; then
+  cp "$D/main.c" "$D/asm.S" "$D/Makefile" "$W/"; mkdir "$W/fki-ko"; cp "$P/fki-ko/fki.h" "$W/fki-ko/"
+  log=$(make -s -C "$K" M="$W" KBUILD_EXTRA_SYMBOLS="$P/fki-ko/Module.symvers" modules 2>&1) && [ -e "$W/ifacetest.ko" ] ||
+    { echo "$log" | grep -iE "error|\*\*\*" | head -10 >&2; echo "the test module did not build against $K (KDIR: the tree fki.ko was built with)" >&2; exit 2; }
+  cc -O2 -Wall -o "$W/netpeer" "$D/netpeer.c" && cc -O2 -Wall -o "$W/fpload" "$D/fpload.c" && cc -O2 -Wall -o "$W/chanpeer" "$D/chanpeer.c" &&
+    cc -O2 -Wall -o "$W/shmpeer" "$D/shmpeer.c" ||
+    { echo "the helpers did not build" >&2; exit 2; }
+  if [ -n "$build" ]; then
+    cp "$W/ifacetest.ko" "$W/netpeer" "$W/fpload" "$W/chanpeer" "$W/shmpeer" "$build/" || exit 2
+    echo "built in $build: on the host, as root, BUILT=$build bash $0 [NAME...]"
+    exit 0
+  fi
+else
+  for f in ifacetest.ko netpeer fpload chanpeer shmpeer; do [ -f "$B/$f" ] || { echo "no $B/$f: run.sh --build $B first" >&2; exit 2; }; done
+  v=$(modinfo -F vermagic "$B/ifacetest.ko" | cut -d' ' -f1)
+  [ "$v" = "$(uname -r)" ] || { echo "$B/ifacetest.ko is built for $v, and this kernel is $(uname -r)" >&2; exit 2; }
+fi
 
 status=0; cur=none
 fail() { [ $status = 2 ] || status=1; }
@@ -58,7 +83,7 @@ load() {	# fki.ko with these parameters (as it is, when it is loaded with them a
 }
 mod() {		# the test module once: mod TEST [parameter=value...]; prints its lines
   mark "$1"
-  $S insmod "$W/ifacetest.ko" t="$@" 2>/dev/null		# (its init reports and returns an error: it never stays loaded)
+  $S insmod "$B/ifacetest.ko" t="$@" 2>/dev/null		# (its init reports and returns an error: it never stays loaded)
   out=$(since | grep '^ifacetest: ')
   [ -n "$out" ] || { echo "the test module did not run (the kernel log has no line of it)" >&2; exit 2; }
   echo "$out" | sed 's/^ifacetest: /  /'
@@ -76,14 +101,14 @@ last=$(echo $online | awk '{ print $NF }'); prev=$(echo $online | awk '{ if (NF 
 for t in $all; do
   echo "== $t"
   case $t in
-  enter|clock|idle|cpus|mem)
+  enter|clock|idle|cpus|mem|window)
     load; mod $t;;
   fault)
     load; mod fault
     if since | grep -q 'no die() probe'; then echo "  skipped: an exception that is not an abort (this kernel gave fki no probe of die())"; else mod undef; fi;;
   fp)
     load; mark fp
-    $S "$W/fpload" "$W/ifacetest.ko" | sed 's/^/  /'; r=${PIPESTATUS[0]}
+    $S "$B/fpload" "$B/ifacetest.ko" | sed 's/^/  /'; r=${PIPESTATUS[0]}
     since | grep '^ifacetest: ' | sed 's/^ifacetest: /  (the module: /; s/$/)/'
     [ "$r" = 0 ] || { fail; [ "$r" = 1 ] || status=2; };;
   file)
@@ -104,8 +129,8 @@ for t in $all; do
     [ -z "$fwdir" ] || { $S rmdir /lib/firmware 2>/dev/null; fwdir=; };;
   net)		# 8 frames from Linux's raw socket to the foreign side, 12 back
     cur=none; load; up
-    $S "$W/netpeer" xnu0 send 8 | sed 's/^/  Linux: /'
-    $S "$W/netpeer" xnu0 recv 12 10 > "$W/peer.out" 2>&1 &
+    $S "$B/netpeer" xnu0 send 8 | sed 's/^/  Linux: /'
+    $S "$B/netpeer" xnu0 recv 12 10 > "$W/peer.out" 2>&1 &
     peer=$!
     for _ in $(seq 1 50); do grep -q '^listening$' "$W/peer.out" 2>/dev/null && break; sleep 0.1; done
     mod net pending=8 send=12
@@ -113,7 +138,7 @@ for t in $all; do
     grep -v '^listening$' "$W/peer.out" | sed 's/^/  Linux: /';;
   netq)		# more frames than the link's queue holds (1024)
     cur=none; load; up
-    $S "$W/netpeer" xnu0 send 1100 | sed 's/^/  Linux: /'
+    $S "$B/netpeer" xnu0 send 1100 | sed 's/^/  Linux: /'
     mod net pending=1024 send=0
     d=$(cat /sys/class/net/xnu0/statistics/tx_dropped); p=$(cat /sys/class/net/xnu0/statistics/tx_packets)
     [ "$d" = 76 ] && [ "$p" = 1024 ]; line $? "xnu0's counters after 1100 frames nobody took: $p sent, $d dropped (the queue holds 1024)";;
@@ -121,7 +146,7 @@ for t in $all; do
     load; up; mod netwake;;
   chan)		# byte channel 1: a Linux process on its device, the module at the foreign kernel's end
     load
-    $S "$W/chanpeer" /dev/xnu-chan1 > "$W/peer.out" 2>&1 &
+    $S "$B/chanpeer" /dev/xnu-chan1 > "$W/peer.out" 2>&1 &
     peer=$!
     for _ in $(seq 1 50); do grep -q '^open$' "$W/peer.out" 2>/dev/null && break; sleep 0.1; done
     mod chan
@@ -132,12 +157,12 @@ for t in $all; do
     [ -n "$cv" ] || { echo "  skipped: fki.ko was not loaded with a carve-out (only its memory is the foreign kernel's to publish)"; continue; }
     load $cv
     mark shm
-    $S "$W/shmpeer" /dev/xnu-shm "$W/ifacetest.ko" 2>&1 | sed 's/^/  Linux: /'; r=${PIPESTATUS[0]}
+    $S "$B/shmpeer" /dev/xnu-shm "$B/ifacetest.ko" 2>&1 | sed 's/^/  Linux: /'; r=${PIPESTATUS[0]}
     out=$(since | grep '^ifacetest: '); echo "$out" | sed 's/^ifacetest: /  /'
     [ "$r" = 0 ] && echo "$out" | grep -q '^ifacetest: shm: ok$' || fail;;
   unload)	# frames still in the link's queue when fki.ko is unloaded: freed (no longer charged to the socket that sent them)
     cur=none; load; up
-    $S "$W/netpeer" xnu0 hold 500 15 > "$W/peer.out" 2>&1 &
+    $S "$B/netpeer" xnu0 hold 500 15 > "$W/peer.out" 2>&1 &
     peer=$!
     for _ in $(seq 1 50); do grep -q '^holding' "$W/peer.out" 2>/dev/null && break; sleep 0.1; done
     $S rmmod fki; r=$?; cur=none
