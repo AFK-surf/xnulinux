@@ -1,13 +1,14 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
 # `scripts/install-service.sh remove` and `scripts/vm-install-fki-service.sh remove` on a stand-in host. The scripts are
-# the repository's, with one change made here: /etc and /sys/module start under a temporary directory. sudo runs its
-# command; systemctl, update-grub and rmmod are stand-ins that write down how they were called (rmmod also "unloads").
+# the repository's, with one change made here: /etc, /sys/module and /lib/modules start under a temporary directory.
+# sudo runs its command; systemctl, update-grub, rmmod and apt-get are stand-ins that write down how they were called
+# (rmmod also "unloads").
 . "$(dirname "$0")/lib.sh"
 sandbox_repo
 P=$T/repo; R=$T/root; export R
 for s in install-service.sh vm-install-fki-service.sh; do
-  sed -e "s|/sys/module|$R/sys/module|g" -e "s|/etc/|$R/etc/|g" "$REPO/scripts/$s" > "$P/scripts/$s"
+  sed -e "s|/sys/module|$R/sys/module|g" -e "s|/etc/|$R/etc/|g" -e "s|/lib/modules|$R/lib/modules|g" "$REPO/scripts/$s" > "$P/scripts/$s"
 done
 cat > "$P/scripts/xnulinux-boot.sh" <<'EOF'
 #!/bin/bash
@@ -24,6 +25,9 @@ EOF
 stub update-grub < /dev/null
 stub make <<'EOF'
 echo "$*" >> "$T/make"
+EOF
+stub apt-get <<'EOF'
+echo "apt-get $*" >> "$T/calls"
 EOF
 stub rmmod <<'EOF'
 [ -d "$R/sys/module/$1" ] || { echo "rmmod: ERROR: Module $1 is not currently loaded" >&2; exit 1; }
@@ -70,4 +74,8 @@ host idle; rm "$U/xnulinux-fki.service" "$G"
 LINUX_MEM=3G CARVE_BASE=0x100000000 CARVE_MB=512 /bin/bash "$P/scripts/vm-install-fki-service.sh" > "$T/out" 2>&1; s=$?
 check 'vm-install-fki-service.sh (no argument) installs as before' \
   [ $s = 0 -a "$(grep -c 'carve_base=0x100000000 carve_mb=512' "$U/xnulinux-fki.service")$(grep -c 'mem=3G' "$G")" = 11 ]
+check "... and asks apt for the running kernel's headers, which it builds fki.ko against" called "^apt-get install .* linux-headers-$(uname -r)\$"
+host idle; rm "$U/xnulinux-fki.service" "$G"; mkdir -p "$R/lib/modules/$(uname -r)/build"
+LINUX_MEM=3G CARVE_BASE=0x100000000 CARVE_MB=512 /bin/bash "$P/scripts/vm-install-fki-service.sh" > "$T/out" 2>&1; s=$?
+check '... not when they are there' eval '[ $s = 0 ] && ! grep -q "^apt-get" "$T/calls"'
 finish

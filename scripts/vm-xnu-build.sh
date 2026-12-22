@@ -14,7 +14,7 @@ fi
 P7ZIP=; apt-cache policy p7zip-full 2>/dev/null | grep -q 'Candidate: [0-9]' && P7ZIP=p7zip-full
 sudo -E apt-get install -y -qq build-essential autoconf automake libtool pkg-config git python3 python3-yaml python3-packaging \
   cmake ninja-build meson bison flex m4 unifdef tcsh pax libbsd-dev uuid-dev libssl-dev zlib1g-dev cpio xz-utils zstd llvm-21 clang-21 lld-21 \
-  libmd-dev linux-headers-$(uname -r) 7zip $P7ZIP >/dev/null
+  libmd-dev 7zip $P7ZIP >/dev/null
 mkdir -p ~/w && cd ~/w
 [ -d dvm ] || git clone -q https://github.com/Droid-VM/macOS-DroidVM dvm
 cd dvm
@@ -44,6 +44,11 @@ patch_cctools() {
     grep -n -B3 'thread_state_data_t\[' "$T"
   done
 }
+# The pinned sources setup-linux.py checks must be clean: on a second run, take back patch_cctools' edits to them first
+# (patch_cctools puts them back after the toolchain step)
+for d in toolchains/linux-sources/*/; do
+  [ -d "$d/.git" ] && git -C "$d" checkout -q -- .
+done
 python3 scripts/setup-env.py toolchain --jobs 12
 patch_cctools
 # libclang_rt.cc_kext comes from the CLTools package (unpacked only; Darling is not needed for it)

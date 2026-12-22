@@ -24,6 +24,8 @@ if [ "${1:-}" = remove ]; then
 fi
 # the unit loads fki-ko/fki.ko at every boot, before anything else builds it (xnulinux-boot.sh, which runs from
 # xnulinux.service after this unit): build it now
+# against the running kernel's headers (Ubuntu's package of them; the XNU build itself needs none of the kernel's)
+[ -d /lib/modules/$(uname -r)/build ] || sudo apt-get install -y -qq linux-headers-$(uname -r) >/dev/null
 make -s -C /lib/modules/$(uname -r)/build M="$P/fki-ko" modules
 # nokaslr: arm64's EFI stub randomises the Linux kernel's physical load address across all EFI memory before mem=
 # takes effect, which otherwise places the kernel image inside the carve-out on some boots (fki then refuses to map it).
