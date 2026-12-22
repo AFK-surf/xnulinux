@@ -143,12 +143,13 @@ in the hosted console `ifconfig en0 inet 192.168.77.2 netmask 255.255.255.0 up`,
 
 `run.sh` takes `CPU_LIST` (every CPU, the fastest first; XNU's CPUs give theirs back to Linux while idle, and the
 Blizzard ones are XNU's efficiency cores; `CPU_LIST=6,7` for two Firestorm cores only), `CPUS` (`CPU_LIST`'s count), `RAM_MB`, `BOOTARGS`, `FB_MS` (33: how often the
-screen is written) and `FB_MAX` (3840x2400: the largest mode that may be asked for). The desktop is there about a
+screen is written to `/dev/shm/xnu-fb.raw`) and `FB_MAX` (3840x2400: the largest mode that may be asked for). The desktop is there about a
 minute after `started`. The screen is 1280x800 until another mode is asked for.
 
-- **The window.** `view.sh` is `tools/hosted/xnu-view.py`: the picture `xnu.ko` writes to `/dev/shm/xnu-fb.raw`,
-  scaled to the window, and the window's keys and pointer written to `run/input`. Full screen; F11 changes that, and
-  `view.sh --window` starts it as a window.
+- **The window.** `view.sh` is `tools/hosted/xnu-view.py`: the hosted system's frames, scaled to the window, and the
+  window's keys and pointer written to `run/input`. The frames come from `xnu-vt --serve run/frames`
+  (`docs/display.md`), which `run.sh` starts as root: build `tools/hosted/xnu-vt` first. Full screen; F11 changes that,
+  and `view.sh --window` starts it as a window.
 - **Beside Fedora.** Put the window on a workspace of its own (GNOME: Super+Shift+Page Down moves it). While it has
   the keyboard, GNOME's shortcuts go to the hosted system, and the Super key is its Command key; GNOME asks once
   whether the window may. Super+Alt+Left and Super+Alt+Right are not passed on: they give the shortcuts back, and
@@ -312,8 +313,8 @@ padded or not. Rendering is on the CPU.
 Boot-args beside the usual ones for this disk: `linux64_sandbox_lax=1 iomfb_set_block_debug=1 linux64_uc_pad=1
 xnuinput_fixed_axes=1`.
 
-On the host's desktop the hosted system is a window: `tools/hosted/xnu-view.py` shows xnu.ko's `fb_dump` file (in
-`/dev/shm`, with `fb_dump_ms=33`) and sends the keyboard and pointer to `input_in`. On a workspace of its own, the
+On the host's desktop the hosted system is a window: `tools/hosted/xnu-view.py` shows the frames
+`xnu-vt --serve` gives it and sends the keyboard and pointer to `input_in`. On a workspace of its own, the
 desktop's shortcut for switching workspaces goes between the two systems. The hosted cursor is not in that picture
 (it is a layer of its own), so the window keeps the desktop's.
 

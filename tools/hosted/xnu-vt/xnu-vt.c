@@ -3,9 +3,15 @@
  * and pointers (XnuInput's input_in). Runs as root; Ctrl-Alt-F<n> leaves for VT n.
  *
  *     xnu-vt --tty /dev/tty8 [--output kms|gpu] [--mode native|native@2|WIDTHxHEIGHT[@2]] [--card /dev/dri/card0]
- *            [--fb /dev/shm/xnu-fb.raw] [--fps 60] [--input /var/tmp/xnu-input]
+ *            [--input /var/tmp/xnu-input]
  *
- * kms copies xnu.ko's fb_dump into a dumb buffer; gpu shows each frame from the hosted system's own memory (xnu-vt-vk.c).
+ * Each frame is shown from the hosted system's own memory: gpu copies it on the GPU (xnu-vt-vk.c), kms on the CPU into one of
+ * two dumb buffers that take turns on the screen, which any KMS driver has.
+ *
+ *     xnu-vt --serve SOCKET
+ *
+ * takes no VT and shows nothing: it gives the frames to a window on the desktop (xnu-view.py), a user's program that has no
+ * business in the hosted system's memory (serve).
  * --mode asks xnu.ko for a display mode when the VT is entered. The hosted pointer image is not in the frame: an arrow is
  * drawn where the pointer was sent.
  */
@@ -13,6 +19,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <libgen.h>
 #include <linux/input.h>
 #include <linux/kd.h>
 #include <linux/vt.h>
@@ -25,12 +32,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/signalfd.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/timerfd.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 #include <xf86drm.h>
@@ -65,18 +75,13 @@ struct dev {
 };
 
 static int tty = -1, drm = -1, input = -1, old_kbmode = K_UNICODE, vt_num;
-struct fb_tail { uint64_t seq; uint32_t width, height; };
 static int width, height;
-static const uint8_t *src;
-static const struct fb_tail *tail;
 static size_t room;
-static uint8_t *prev, *frame;
 static const char *ask;
-static uint32_t fb_id, crtc_id, conn_id, pitch, mode_w, mode_h, scale, off_x, off_y;
+static uint32_t crtc_id, conn_id, mode_w, mode_h, scale;
 static uint32_t cell;
-static size_t dst_size;
 
-/* --output gpu: xnu.ko's struct fb_ctl at fb_pa (XnuDisplay's FramebufferControl), then the scanout, mapped through fki */
+/* xnu.ko's struct fb_ctl at fb_pa (XnuDisplay's FramebufferControl), then the scanout, mapped through fki */
 struct fb_ctl {
     uint32_t magic, max_width, max_height, want_width, want_height, want_density, width, height, present_beat;
     uint32_t frame_seq, frame_id, frame_width, frame_height, frame_row_bytes;
@@ -89,15 +94,16 @@ struct fb_ctl {
 #define HOLD_US 4500   /* and copying and presenting take up to 2.5 ms, of a frame's 8.3 at 120 Hz */
 #define FB_CTL_RANGES ((FB_CTL_SIZE - 128) / 16)
 static volatile struct fb_ctl *ctl;
-static uint64_t fb_pa;   /* where ctl is */
 static struct { uint32_t id; void *map; size_t len; unsigned long used; int dmabuf; } surfaces[VKP_SOURCES];   /* dmabuf: -1 none */
 static unsigned long surface_clock, waits, recopies, forced, imported;
 static pthread_mutex_t gpu_lock = PTHREAD_MUTEX_INITIALIZER;
-static int gpu, gpu_on, gpu_wanted;
+static int gpu, gpu_on, gpu_wanted;   /* gpu: --output gpu; the others hold the presenting thread of either output */
 static drmModeModeInfo mode;
-static uint8_t *dst;
+/* --output kms: the two buffers, what was last drawn in each, the one on the screen, and whether a flip to it is under way */
+static struct { uint32_t fb_id, pitch; uint8_t *map; size_t size; struct vkp_view drawn; } screens[2];
+static int front, flipping;
 static struct dev devs[MAX_DEV];
-static int ndev, active, full;
+static int ndev, active;
 static uint8_t held[KEY_MAX / 8 + 1];
 static double px, py;
 static struct rec out[256];
@@ -403,6 +409,9 @@ static void release(void);
 #define CPUFREQ "/sys/devices/system/cpu/cpufreq"
 #endif
 #define CLOCKS_US 1000000   /* a screen still for so long gives them back */
+#ifndef CLOCKS_LOCK
+#define CLOCKS_LOCK "/run/xnu-vt.clocks"   /* shared while a process of these holds them up: the last one gives them back */
+#endif
 static uint64_t last_change;   /* when the presenting thread last had a new frame */
 
 static void clock_write(const char *policy, const char *file, const char *value)
@@ -429,11 +438,19 @@ static void clock_read(const char *policy, const char *file, char *value, int si
 
 static void clocks(int up)
 {
-    static int raised;
+    static int raised, lock = -1;
     char value[32];
     if (up == raised)
         return;
     raised = up;
+    if (lock < 0 && (lock = open(CLOCKS_LOCK, O_RDWR | O_CREAT | O_CLOEXEC, 0600)) < 0)
+        die(CLOCKS_LOCK ": %s", strerror(errno));
+    if (flock(lock, up ? LOCK_SH : LOCK_EX | LOCK_NB)) {
+        if (up || errno != EWOULDBLOCK)
+            die(CLOCKS_LOCK ": %s", strerror(errno));
+        flock(lock, LOCK_UN);   /* another one's screen moves */
+        return;
+    }
     DIR *d = opendir(CPUFREQ);
     if (!d) {
         if (errno != ENOENT)   /* a host whose clocks are not Linux's to set */
@@ -446,6 +463,8 @@ static void clocks(int up)
             clock_write(e->d_name, "scaling_min_freq", value);
         }
     closedir(d);
+    if (!up)
+        flock(lock, LOCK_UN);
 }
 
 static void clocks_down(void)
@@ -586,22 +605,6 @@ static const char *const arrow[] = {
 };
 #define ARROW_H ((int)(sizeof arrow / sizeof arrow[0]))
 
-static void draw_arrow(int cx, int cy)
-{
-    uint32_t sx = off_x + cx * scale, sy = off_y + cy * scale, ex = off_x + width * scale, ey = off_y + height * scale;
-    for (int y = 0; y < ARROW_H; y++)
-        for (int x = 0; arrow[y][x]; x++) {
-            if (arrow[y][x] == ' ')
-                continue;
-            uint32_t color = arrow[y][x] == 'X' ? 0x00000000 : 0x00ffffff;
-            for (uint32_t j = 0; j < cell && sy + y * cell + j < ey; j++) {
-                uint32_t *d = (uint32_t *)(dst + (size_t)(sy + y * cell + j) * pitch) + sx + x * cell;
-                for (uint32_t k = 0; k < cell && sx + x * cell + k < ex; k++)
-                    d[k] = color;
-            }
-        }
-}
-
 static void resize(int w, int h)
 {
     if (width) {
@@ -618,10 +621,6 @@ static void resize(int w, int h)
     width = w;
     height = h;
     scale = mode_w / width < mode_h / height ? mode_w / width : mode_h / height;
-    off_x = (mode_w - width * scale) / 2;
-    off_y = (mode_h - height * scale) / 2;
-    memset(dst, 0, dst_size);
-    full = 1;
     fprintf(stderr, "xnu-vt: hosted %dx%d x%u on %ux%u\n", width, height, scale, mode_w, mode_h);
     if (!scale)
         fprintf(stderr, "xnu-vt: the output's mode is smaller than the hosted display's: nothing is drawn\n");
@@ -697,7 +696,8 @@ static int frame_view(struct vkp_view *v, uint32_t seq, const char *const *rows)
                 return 0;
             source = oldest;
             if (surfaces[source].map) {
-                vkp_source(source, NULL, -1, 0);
+                if (gpu)
+                    vkp_source(source, NULL, -1, 0);
                 munmap(surfaces[source].map, surfaces[source].len);
                 if (surfaces[source].dmabuf >= 0)
                     close(surfaces[source].dmabuf);
@@ -706,7 +706,8 @@ static int frame_view(struct vkp_view *v, uint32_t seq, const char *const *rows)
             surfaces[source].dmabuf = foreign_dmabuf(ranges, count);
             surfaces[source].len = len;
             surfaces[source].id = id;
-            vkp_source(source, surfaces[source].map, surfaces[source].dmabuf, len);
+            if (gpu)
+                vkp_source(source, surfaces[source].map, surfaces[source].dmabuf, len);
             imported++;
         }
         surfaces[source].used = ++surface_clock;
@@ -727,7 +728,8 @@ static int frame_view(struct vkp_view *v, uint32_t seq, const char *const *rows)
 }
 
 /* What tells one frame named from another: its surface, as WindowServer draws into another one each time. The name alone does
- * not: XnuDisplay names the frame on screen again on ticks without one. Nor do the swaps: the pointer's are among them. */
+ * not: XnuDisplay names the frame on screen again on ticks without one. Nor do the swaps: the pointer's are among them.
+ * (0 is the framebuffer, where frames that XnuDisplay copies follow one another.) */
 struct named { uint32_t seq, id; };
 
 static struct named named_now(void)
@@ -739,17 +741,273 @@ static struct named named_now(void)
 
 static int is_new(struct named n, struct named shown)
 {
-    return !(n.seq & 1) && n.id != shown.id;
+    return !(n.seq & 1) && (n.id != shown.id || (!n.id && n.seq != shown.seq));
+}
+
+/* --output kms: the view into the buffer that is not on the screen. */
+static void kms_frame_copy(const struct vkp_view *v)
+{
+    static uint32_t line[16384];
+    uint8_t *to = screens[!front].map;
+    uint32_t pitch = screens[!front].pitch, s = v->scale;
+    struct vkp_view *was = &screens[!front].drawn;
+    if (was->width != v->width || was->height != v->height || was->scale != s)
+        memset(to, 0, screens[!front].size);   /* what is beside the picture */
+    *was = *v;
+    if (!v->width)
+        return;
+    const uint8_t *from = (const uint8_t *)surfaces[v->source].map + v->offset;
+    for (uint32_t y = 0; y < v->height; y++) {
+        const uint32_t *row = (const uint32_t *)(from + (size_t)y * v->row_pixels * 4);
+        if (s > 1) {
+            for (uint32_t x = 0; x < v->width; x++)
+                for (uint32_t k = 0; k < s; k++)
+                    line[x * s + k] = row[x];
+            row = line;
+        }
+        for (uint32_t k = 0; k < s; k++)
+            memcpy(to + (size_t)(v->y + y * s + k) * pitch + v->x * 4, row, (size_t)v->width * s * 4);
+    }
+}
+
+/* --serve: the frame into the next slot, its rows one after the other. */
+#define SLOTS 3
+static uint8_t *slots;
+static uint32_t slot;
+
+static void serve_copy(const struct vkp_view *v)
+{
+    const uint8_t *from = (const uint8_t *)surfaces[v->source].map + v->offset;
+    for (uint32_t y = 0; y < v->height; y++)
+        memcpy(slots + slot * room + (size_t)y * v->width * 4, from + (size_t)y * v->row_pixels * 4, (size_t)v->width * 4);
+}
+
+static void kms_arrow(const struct vkp_view *v)
+{
+    uint32_t right = v->x + v->width * v->scale, bottom = v->y + v->height * v->scale;
+    for (int y = 0; v->width && y < ARROW_H; y++)
+        for (int x = 0; arrow[y][x]; x++) {
+            if (arrow[y][x] == ' ')
+                continue;
+            uint32_t color = arrow[y][x] == 'X' ? 0x00000000 : 0x00ffffff, left = v->arrow_x + x * cell, top = v->arrow_y + y * cell;
+            for (uint32_t j = top; j < top + cell && j < bottom; j++)
+                for (uint32_t k = left; k < left + cell && k < right; k++)
+                    ((uint32_t *)(screens[!front].map + (size_t)j * screens[!front].pitch))[k] = color;
+        }
+}
+
+static void kms_flipped(int fd, unsigned seq, unsigned sec, unsigned usec, void *data)
+{
+    (void)fd, (void)seq, (void)sec, (void)usec, (void)data;
+    flipping = 0;
+}
+
+/* Until the last flip is done, at a vertical sync, or `ms` have gone. 0: it is not done. */
+static int kms_flip_done(int ms)
+{
+    drmEventContext events = {.version = 2, .page_flip_handler = kms_flipped};
+    struct pollfd p = {drm, POLLIN, 0};
+    if (flipping && poll(&p, 1, ms) > 0 && drmHandleEvent(drm, &events))
+        die("the vertical sync's event: %s", strerror(errno));
+    return !flipping;
+}
+
+/* The frame named, copied for the output. The name is as good as the frame: XnuDisplay names a surface once its frame is
+ * finished, and the Metal layer changes a framebuffer's pages in one copy at the end of a later frame, which comes after a
+ * newer one is named. Waiting until no swap was under way as well (frame_submits == frame_serial) missed the vertical sync,
+ * as at 120 frames a second one nearly always is. The framebuffer is drawn over where it is: that one is copied again when
+ * it changed meanwhile, and after 12 ms shown as it is. */
+static struct named take_frame(struct vkp_view *v)
+{
+    static const char *rows[ARROW_H + 1];
+    if (!rows[0])
+        memcpy(rows, arrow, sizeof arrow);
+    for (int tries = 0;; tries++) {
+        int final = tries >= 40;
+        struct named n = named_now();
+        if (!final && (n.seq & 1)) {
+            waits++;
+            usleep(300);
+            continue;
+        }
+        if (!frame_view(v, n.seq, rows) && !final)
+            continue;
+        if (gpu)
+            vkp_frame_copy(v);
+        else if (slots)
+            serve_copy(v);
+        else
+            kms_frame_copy(v);
+        if (final)
+            forced++;
+        if (final || v->source || __atomic_load_n(&ctl->frame_seq, __ATOMIC_ACQUIRE) == n.seq)
+            return n;
+        recopies++;
+    }
+}
+
+/* One frame of the output's, `shown` the last one's. */
+static void present_gpu(struct named *shown, uint64_t *last_new)
+{
+    struct vkp_view v = {0};
+    vkp_frame_begin();
+    uint64_t came = now_us();
+    /* The image came at a vertical sync, and the one drawn now is shown a sync or two later. macOS's frames come at a
+     * rate of its own: one that is late by less than HOLD_US is waited for, where taking the last one again showed
+     * that twice and then dropped one of the two that came in the next frame's time. Not on a still screen. */
+    while (came - *last_new < 100000 && !is_new(named_now(), *shown) && now_us() - came < HOLD_US)
+        usleep(100);
+    struct named n = take_frame(&v);
+    if (is_new(n, *shown)) {
+        *last_new = came;
+        __atomic_store_n(&last_change, came, __ATOMIC_RELAXED);
+    }
+    *shown = n;
+    vkp_frame_end(&v);
+    frames++;
+}
+
+/* The same into the dumb buffer that a vertical sync took off the screen. A new frame goes in as soon as it is named, and is
+ * on the screen from the next sync. Where only the pointer moved, or the frame on the screen was named again (its last
+ * pixels may be new), a new frame is waited for as long as there is still time to copy it: drawn at once, the old one would
+ * take the next sync from it. Nothing is drawn on a still screen. */
+static void present_kms(struct named *shown)
+{
+    static uint64_t synced;   /* the flip before was found done; 0: not yet */
+    static uint64_t copying;  /* how long a copy takes: the longest lately */
+    static double arrow_x, arrow_y;
+    if (!kms_flip_done(20))
+        return;
+    if (!synced)
+        synced = now_us();
+    uint64_t period = (uint64_t)mode.htotal * mode.vtotal * 1000 / mode.clock, spare = copying + 1500;
+    uint64_t until = synced + (period > spare ? period - spare : 0), began = now_us(), now = began;
+    struct named n;
+    for (;; usleep(200), now = now_us()) {
+        n = named_now();
+        if (is_new(n, *shown))
+            break;
+        if (now >= until && ((!(n.seq & 1) && n.seq != shown->seq) || px != arrow_x || py != arrow_y))
+            break;
+        if (now - began > 10000 || __atomic_load_n(&gpu_wanted, __ATOMIC_ACQUIRE))
+            return;
+    }
+    struct vkp_view v = {0};
+    now = now_us();
+    arrow_x = px;
+    arrow_y = py;
+    n = take_frame(&v);
+    kms_arrow(&v);
+    uint64_t took = now_us() - now;
+    copying = took > copying ? took : copying - (copying - took) / 16;
+    if (is_new(n, *shown))
+        __atomic_store_n(&last_change, now, __ATOMIC_RELAXED);
+    *shown = n;
+    /* Busy: the mode set of acquire() is not on the screen yet. It has no event to wait for, as a flip has, and Asahi's
+     * display driver returns from it before; a frame that is there at once comes too early. */
+    for (began = now_us(); drmModePageFlip(drm, crtc_id, screens[!front].fb_id, DRM_MODE_PAGE_FLIP_EVENT, NULL); usleep(200))
+        if (errno != EBUSY || now_us() - began > 1000000)
+            die("drmModePageFlip: %s", strerror(errno));
+    front = !front;
+    flipping = 1;
+    synced = 0;
+    frames++;
+}
+
+/* The frames to a window's program, one client at a time. It gets a descriptor of SLOTS slots that it can only read, with their
+ * size, then one frame {slot, width, height} for each byte it sends: the newest there is, or the next one named. It asks as
+ * it draws the one before, so nothing is copied for a window that is not seen; and a slot is written again only after
+ * two others, when the client no longer reads it. */
+static void serve(const char *path, int sfd)
+{
+    struct sockaddr_un at = {.sun_family = AF_UNIX};
+    char dir[sizeof at.sun_path];
+    struct stat st;
+    if (strlen(path) >= sizeof at.sun_path)
+        die("%s: too long for a socket", path);
+    strcpy(at.sun_path, path);
+    strcpy(dir, path);
+    int l = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0), mem = memfd_create("xnu-frames", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    unlink(path);
+    umask(0177);
+    if (l < 0 || mem < 0 || bind(l, (struct sockaddr *)&at, sizeof at) || listen(l, 4))
+        die("%s: %s", path, strerror(errno));
+    if (stat(dirname(dir), &st) || lchown(path, st.st_uid, st.st_gid))   /* whose directory it is in may use it */
+        die("%s: its owner: %s", path, strerror(errno));
+    if (ftruncate(mem, SLOTS * room) ||
+        (slots = mmap(NULL, SLOTS * room, PROT_READ | PROT_WRITE, MAP_SHARED, mem, 0)) == MAP_FAILED ||
+        fcntl(mem, F_ADD_SEALS, F_SEAL_FUTURE_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL))
+        die("the frames' memory: %s", strerror(errno));
+    fprintf(stderr, "xnu-vt: frames at %s\n", path);
+    struct named shown = {0};
+    uint64_t asked = 0;   /* when; 0: not */
+    for (int client = -1;;) {
+        uint64_t now = now_us(), change = now - last_change;
+        clocks(client >= 0 && change < CLOCKS_US);
+        /* a frame is looked for every 250 us, on a still screen every 4 ms; without a question, only the clocks wait */
+        struct timespec wait = {0, asked ? change < CLOCKS_US ? 250000 : 4000000 : 100000000};
+        struct pollfd p[2] = {{sfd, POLLIN, 0}, {client < 0 ? l : client, POLLIN, 0}};
+        if (ppoll(p, 2, client >= 0 && (asked || change < CLOCKS_US) ? &wait : NULL, NULL) < 0)
+            die("poll: %s", strerror(errno));
+        if (p[0].revents) {
+            unlink(path);
+            return;
+        }
+        if (client < 0) {
+            uint64_t size = room;
+            union { char room[CMSG_SPACE(sizeof(int))]; struct cmsghdr head; } control = {0};
+            struct iovec io = {&size, sizeof size};
+            struct msghdr m = {.msg_iov = &io, .msg_iovlen = 1, .msg_control = &control, .msg_controllen = sizeof control};
+            control.head = (struct cmsghdr){.cmsg_len = CMSG_LEN(sizeof(int)), .cmsg_level = SOL_SOCKET, .cmsg_type = SCM_RIGHTS};
+            memcpy(CMSG_DATA(&control.head), &mem, sizeof mem);
+            client = accept4(l, NULL, NULL, SOCK_CLOEXEC);
+            if (client >= 0 && sendmsg(client, &m, MSG_NOSIGNAL) < 0) {   /* gone already */
+                close(client);
+                client = -1;
+            }
+            shown = (struct named){0};
+            asked = 0;
+            continue;
+        }
+        if (p[1].revents) {
+            char byte;
+            if (recv(client, &byte, 1, 0) <= 0) {
+                close(client);
+                client = -1;
+                asked = 0;
+                continue;
+            }
+            asked = now_us();
+        }
+        if (!asked)
+            continue;
+        ctl->present_beat = ctl->present_beat + 1;
+        struct named n = named_now();
+        /* the same surface named again may have its last pixels only now, but a new one is waited for first */
+        if ((n.seq & 1) || n.seq == shown.seq || (n.id == shown.id && now_us() - asked < HOLD_US))
+            continue;
+        struct vkp_view v = {0};
+        slot = (slot + 1) % SLOTS;
+        n = take_frame(&v);
+        if (is_new(n, shown))
+            last_change = now_us();
+        shown = n;
+        if (!v.width)
+            continue;
+        const uint32_t frame[3] = {slot, v.width, v.height};
+        if (send(client, frame, sizeof frame, MSG_NOSIGNAL) < 0) {
+            close(client);
+            client = -1;
+        }
+        asked = 0;
+    }
 }
 
 static void *present_main(void *arg)
 {
-    static const char *rows[ARROW_H + 1];
-    struct named last_named = {0};
+    struct named shown = {0};
     uint64_t last_new = 0;
     (void)arg;
-    for (int i = 0; i < ARROW_H; i++)
-        rows[i] = arrow[i];
     for (;;) {
         if (__atomic_load_n(&gpu_wanted, __ATOMIC_ACQUIRE)) {
             usleep(1000);
@@ -761,122 +1019,30 @@ static void *present_main(void *arg)
             usleep(10000);
             continue;
         }
-        struct vkp_view v = {0};
-        vkp_frame_begin();
-        uint64_t came = now_us();
-        /* The frame named, as it is: XnuDisplay names a surface once its frame is finished, and the Metal layer changes a
-         * framebuffer's pages in one copy at the end of a later frame, which comes after a newer one is named. Waiting
-         * until no swap was under way as well (frame_submits == frame_serial) missed the vertical sync, as at 120 frames
-         * a second one nearly always is. The framebuffer dump is drawn over where it is: that one is copied again when it
-         * changed meanwhile, and after 12 ms shown as it is. */
-        /* The image came at a vertical sync, and the one drawn now is shown a sync or two later. macOS's frames come at a
-         * rate of its own: one that is late by less than HOLD_US is waited for, where taking the last one again showed
-         * that twice and then dropped one of the two that came in the next frame's time. Not on a still screen. */
-        struct named n;
-        while (came - last_new < 100000 && !is_new(named_now(), last_named) && now_us() - came < HOLD_US)
-            usleep(100);
-        for (int tries = 0;; tries++) {
-            int final = tries >= 40;
-            n = named_now();
-            if (!final && (n.seq & 1)) {
-                waits++;
-                usleep(300);
-                continue;
-            }
-            if (!frame_view(&v, n.seq, rows) && !final)
-                continue;
-            vkp_frame_copy(&v);
-            if (final)
-                forced++;
-            if (final || v.source || __atomic_load_n(&ctl->frame_seq, __ATOMIC_ACQUIRE) == n.seq)
-                break;
-            recopies++;
-        }
-        if (is_new(n, last_named)) {
-            last_new = came;
-            __atomic_store_n(&last_change, came, __ATOMIC_RELAXED);
-        }
-        last_named = n;
-        vkp_frame_end(&v);
+        if (gpu)
+            present_gpu(&shown, &last_new);
+        else
+            present_kms(&shown);
         ctl->present_beat = ctl->present_beat + 1;
-        frames++;
         pthread_mutex_unlock(&gpu_lock);
     }
     return NULL;
-}
-
-/* The rows that differ from the screen's, or that the arrow left or entered, scaled into the dumb buffer and flushed. */
-static void draw(void)
-{
-    int w, h;
-    for (int tries = 0;; tries++) {
-        uint64_t before = __atomic_load_n(&tail->seq, __ATOMIC_ACQUIRE);
-        w = tail->width;
-        h = tail->height;
-        if (w > 0 && h > 0 && (size_t)w * h * 4 <= room) {
-            memcpy(frame, src, (size_t)w * h * 4);
-            if (!(before & 1) && before == __atomic_load_n(&tail->seq, __ATOMIC_ACQUIRE))
-                break;
-        }
-        if (tries == 100)
-            return;
-    }
-    if (w != width || h != height)
-        resize(w, h);
-    if (!scale)
-        return;
-    static int ax = -1, ay = -1;
-    int cx = (int)px, cy = (int)py, moved = cx != ax || cy != ay;
-    int first = -1, last = -1, arrow_rows = (ARROW_H * cell + scale - 1) / scale;
-    size_t row = (size_t)width * 4;
-    for (int y = 0; y < height; y++)
-        if (full || (moved && ((y >= ay && y < ay + arrow_rows) || (y >= cy && y < cy + arrow_rows))) ||
-            memcmp(frame + y * row, prev + y * row, row)) {
-            if (first < 0)
-                first = y;
-            last = y;
-        }
-    if (first < 0)
-        return;
-    for (int y = first; y <= last; y++) {
-        const uint32_t *s = (const uint32_t *)(frame + y * row);
-        uint32_t *d = (uint32_t *)(dst + (size_t)(off_y + y * scale) * pitch) + off_x;
-        for (int x = 0; x < width; x++)
-            for (uint32_t k = 0; k < scale; k++)
-                *d++ = s[x];
-        for (uint32_t k = 1; k < scale; k++)
-            memcpy(dst + (size_t)(off_y + y * scale + k) * pitch + off_x * 4, dst + (size_t)(off_y + y * scale) * pitch + off_x * 4, row * scale);
-    }
-    memcpy(prev + first * row, frame + first * row, (last - first + 1) * row);
-    if (cy <= last && cy + arrow_rows > first)
-        draw_arrow(cx, cy);
-    ax = cx;
-    ay = cy;
-    drmModeClip clip = {off_x, off_y + first * scale, off_x + width * scale, off_y + (last + 1) * scale};
-    if (full)
-        clip = (drmModeClip){0, 0, mode_w, mode_h};
-    int r = drmModeDirtyFB(drm, fb_id, &clip, 1);
-    if (r && r != -ENOSYS)   /* a driver that scans the buffer out itself has nothing to flush */
-        die("drmModeDirtyFB: %s", strerror(-r));
-    full = 0;
-    frames++;
 }
 
 static void acquire(void)
 {
     if (drmSetMaster(drm))
         die("drmSetMaster: %s", strerror(errno));
-    if (gpu) {
-        gpu_hold();
+    gpu_hold();
+    if (gpu)
         vkp_acquire();
-        gpu_on = 1;
-        pthread_mutex_unlock(&gpu_lock);
-    } else if (drmModeSetCrtc(drm, crtc_id, fb_id, 0, 0, &conn_id, 1, &mode))
+    else if (drmModeSetCrtc(drm, crtc_id, screens[front].fb_id, 0, 0, &conn_id, 1, &mode))
         die("drmModeSetCrtc: %s", strerror(errno));
-    active = full = 1;
+    gpu_on = 1;
+    pthread_mutex_unlock(&gpu_lock);
+    active = 1;
     grab_devices(1);
     open_devices();
-    memset(dst, 0, dst_size);
     if (ask) {
         char text[32];
         int n = !strncmp(ask, "native", 6) ? snprintf(text, sizeof text, "%ux%u%s", mode_w, mode_h, ask + 6) : snprintf(text, sizeof text, "%s", ask);
@@ -894,19 +1060,19 @@ static void release(void)
     path_timer();
     release_keys();
     grab_devices(0);
-    if (gpu) {
-        gpu_hold();
+    gpu_hold();
+    if (gpu)
         vkp_release();
-        gpu_on = 0;
-        pthread_mutex_unlock(&gpu_lock);
-    }
+    else if (!kms_flip_done(1000))
+        fprintf(stderr, "xnu-vt: no vertical sync in a second\n");
+    gpu_on = 0;
+    pthread_mutex_unlock(&gpu_lock);
     if (drmDropMaster(drm))
         die("drmDropMaster: %s", strerror(errno));
     active = 0;
     fprintf(stderr, "xnu-vt: left the VT: %lu frames drawn, %lu input records\n", frames, records);
-    if (gpu)
-        fprintf(stderr, "xnu-vt: %lu surfaces imported, %lu waits for a frame, %lu copies made again, %lu frames shown as they were\n",
-                imported, waits, recopies, forced);
+    fprintf(stderr, "xnu-vt: %lu surfaces imported, %lu waits for a frame, %lu copies made again, %lu frames shown as they were\n",
+            imported, waits, recopies, forced);
 }
 
 static void setup_drm(const char *card)
@@ -945,19 +1111,22 @@ static void setup_drm(const char *card)
     if (!crtc_id)
         die("%s: no CRTC for the output", card);
     cell = mode_w / 1280 ? mode_w / 1280 : 1;
-    struct drm_mode_create_dumb create = {.width = mode_w, .height = mode_h, .bpp = 32};
-    if (drmIoctl(drm, DRM_IOCTL_MODE_CREATE_DUMB, &create))
-        die("dumb buffer: %s", strerror(errno));
-    pitch = create.pitch;
-    if (drmModeAddFB(drm, mode_w, mode_h, 24, 32, pitch, create.handle, &fb_id))
-        die("drmModeAddFB: %s", strerror(errno));
-    struct drm_mode_map_dumb map = {.handle = create.handle};
-    if (drmIoctl(drm, DRM_IOCTL_MODE_MAP_DUMB, &map))
-        die("dumb buffer map: %s", strerror(errno));
-    dst = mmap(NULL, create.size, PROT_READ | PROT_WRITE, MAP_SHARED, drm, map.offset);
-    if (dst == MAP_FAILED)
-        die("dumb buffer mmap: %s", strerror(errno));
-    dst_size = create.size;
+    for (int i = 0; i < 2 && !gpu; i++) {
+        struct drm_mode_create_dumb create = {.width = mode_w, .height = mode_h, .bpp = 32};
+        if (drmIoctl(drm, DRM_IOCTL_MODE_CREATE_DUMB, &create))
+            die("dumb buffer: %s", strerror(errno));
+        screens[i].pitch = create.pitch;
+        screens[i].size = create.size;
+        if (drmModeAddFB(drm, mode_w, mode_h, 24, 32, create.pitch, create.handle, &screens[i].fb_id))
+            die("drmModeAddFB: %s", strerror(errno));
+        struct drm_mode_map_dumb map = {.handle = create.handle};
+        if (drmIoctl(drm, DRM_IOCTL_MODE_MAP_DUMB, &map))
+            die("dumb buffer map: %s", strerror(errno));
+        screens[i].map = mmap(NULL, create.size, PROT_READ | PROT_WRITE, MAP_SHARED, drm, map.offset);
+        if (screens[i].map == MAP_FAILED)
+            die("dumb buffer mmap: %s", strerror(errno));
+        memset(screens[i].map, 0, create.size);
+    }
     drmModeFreeConnector(conn);
     drmModeFreeResources(res);
 }
@@ -974,64 +1143,54 @@ static void leave_tty(void)
 
 int main(int argc, char **argv)
 {
-    const char *ttypath = NULL, *fbpath = "/dev/shm/xnu-fb.raw", *inpath = "/var/tmp/xnu-input", *card = "/dev/dri/card0";
+    const char *ttypath = NULL, *socket_path = NULL, *inpath = "/var/tmp/xnu-input", *card = "/dev/dri/card0";
     const char *output = "kms";
     /* blocked before any thread is made: the VT's signals are read from a descriptor */
     sigset_t mask;
     sigemptyset(&mask);
     sigaddset(&mask, SIGUSR1); sigaddset(&mask, SIGUSR2); sigaddset(&mask, SIGTERM); sigaddset(&mask, SIGINT);
     sigprocmask(SIG_BLOCK, &mask, NULL);
-    int fps = 60;
     for (int i = 1; i < argc; i += 2) {
         if (i + 1 >= argc)
             die("%s: needs a value", argv[i]);
         if (!strcmp(argv[i], "--tty")) ttypath = argv[i + 1];
-        else if (!strcmp(argv[i], "--fb")) fbpath = argv[i + 1];
         else if (!strcmp(argv[i], "--input")) inpath = argv[i + 1];
         else if (!strcmp(argv[i], "--card")) card = argv[i + 1];
-        else if (!strcmp(argv[i], "--fps")) fps = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--mode")) ask = argv[i + 1];
+        else if (!strcmp(argv[i], "--serve")) socket_path = argv[i + 1];
         else if (!strcmp(argv[i], "--output")) output = argv[i + 1];
         else die("unknown option %s", argv[i]);
     }
-    if (!ttypath || sscanf(ttypath, "/dev/tty%d", &vt_num) != 1 || vt_num < 1)
+    if (!socket_path && (!ttypath || sscanf(ttypath, "/dev/tty%d", &vt_num) != 1 || vt_num < 1))
         die("--tty /dev/tty<n>");
-    if (fps < 1 || fps > 240)
-        die("--fps 1..240");
-
     if (strcmp(output, "kms") && strcmp(output, "gpu"))
         die("--output kms|gpu");
-    if (!strcmp(output, "gpu")) {
-        struct range all = {0, FB_CTL_SIZE};
-        FILE *f = fopen("/sys/module/xnu/parameters/fb_pa", "r");
-        if (!f || fscanf(f, "%llu", (unsigned long long *)&all.pa) != 1 || !all.pa)
-            die("xnu.ko's fb_pa: is the hosted system up, with a display?");
-        fclose(f);
-        fb_pa = all.pa;
-        ctl = foreign(&all, 1, all.len);
-        if (ctl->magic != FB_CTL_MAGIC || !ctl->max_width || !ctl->max_height)
-            die("%#llx is not the hosted display's memory", (unsigned long long)all.pa);
-        room = ((size_t)ctl->max_width * ctl->max_height * 4 + 0x3fff) & ~(size_t)0x3fff;
-        munmap((void *)ctl, FB_CTL_SIZE);
-        all.len = FB_CTL_SIZE + room;
-        ctl = foreign(&all, 1, all.len);
-        surfaces[0].map = (void *)ctl;
-        surfaces[0].len = all.len;
-        gpu = 1;
-    } else {
-        int fb = open(fbpath, O_RDONLY | O_CLOEXEC);
-        struct stat st;
-        if (fb < 0 || fstat(fb, &st))
-            die("%s: %s", fbpath, strerror(errno));
-        if ((size_t)st.st_size <= sizeof *tail)
-            die("%s: %lld bytes: is the hosted system up, with xnu.ko fb_dump=%s?", fbpath, (long long)st.st_size, fbpath);
-        room = st.st_size - sizeof *tail;
-        src = mmap(NULL, st.st_size, PROT_READ, MAP_SHARED, fb, 0);
-        if (src == MAP_FAILED)
-            die("%s: mmap: %s", fbpath, strerror(errno));
-        tail = (const struct fb_tail *)(src + room);
-        if (!(prev = calloc(1, room)) || !(frame = malloc(room)))
-            die("out of memory");
+    gpu = !strcmp(output, "gpu");
+    struct range all = {0, FB_CTL_SIZE};
+    FILE *f = fopen("/sys/module/xnu/parameters/fb_pa", "r");
+    if (!f || fscanf(f, "%llu", (unsigned long long *)&all.pa) != 1 || !all.pa)
+        die("xnu.ko's fb_pa: is the hosted system up, with a display?");
+    fclose(f);
+    ctl = foreign(&all, 1, all.len);
+    int sfd = signalfd(-1, &mask, SFD_CLOEXEC);
+    struct pollfd ended = {sfd, POLLIN, 0};
+    while (socket_path && ctl->magic != FB_CTL_MAGIC)   /* started with the hosted system, before its display is there */
+        if (poll(&ended, 1, 500))
+            return 0;
+    if (ctl->magic != FB_CTL_MAGIC || !ctl->max_width || !ctl->max_height)
+        die("%#llx is not the hosted display's memory", (unsigned long long)all.pa);
+    room = ((size_t)ctl->max_width * ctl->max_height * 4 + 0x3fff) & ~(size_t)0x3fff;
+    munmap((void *)ctl, FB_CTL_SIZE);
+    all.len = FB_CTL_SIZE + room;
+    ctl = foreign(&all, 1, all.len);
+    surfaces[0].map = (void *)ctl;
+    surfaces[0].len = all.len;
+    if (socket_path) {
+        mode_w = ctl->max_width;
+        mode_h = ctl->max_height;
+        atexit(clocks_down);
+        serve(socket_path, sfd);
+        return 0;
     }
     input = open(inpath, O_WRONLY | O_APPEND | O_CLOEXEC);
     if (input < 0)
@@ -1041,19 +1200,17 @@ int main(int argc, char **argv)
         die("timerfd: %s", strerror(errno));
     setup_drm(card);
     if (gpu) {
-        pthread_t thread;
         vkp_init(drm, conn_id, mode_w, mode_h, (uint32_t)((uint64_t)mode.clock * 1000000 / ((uint64_t)mode.htotal * mode.vtotal)));
-        struct range all = {fb_pa, FB_CTL_SIZE + room};
         surfaces[0].dmabuf = foreign_dmabuf(&all, 1);
         vkp_source(0, (void *)ctl, surfaces[0].dmabuf, FB_CTL_SIZE + room);
-        if (pthread_create(&thread, NULL, present_main, NULL))
-            die("no presenting thread");
     }
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, present_main, NULL))
+        die("no presenting thread");
 
     tty = open(ttypath, O_RDWR | O_NOCTTY | O_CLOEXEC);
     if (tty < 0)
         die("%s: %s", ttypath, strerror(errno));
-    int sfd = signalfd(-1, &mask, SFD_CLOEXEC);
     struct vt_mode process = {.mode = VT_PROCESS, .relsig = SIGUSR1, .acqsig = SIGUSR2};
     if (ioctl(tty, KDGKBMODE, &old_kbmode) || ioctl(tty, KDSETMODE, KD_GRAPHICS) || ioctl(tty, KDSKBMODE, K_OFF) ||
         ioctl(tty, VT_SETMODE, &process))
@@ -1073,11 +1230,9 @@ int main(int argc, char **argv)
         acquire();
 
     int tfd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
-    struct itimerspec tick = {{0, 1000000000 / fps}, {0, 1000000000 / fps}};
-    if (fps == 1)
-        tick = (struct itimerspec){{1, 0}, {1, 0}};
+    struct itimerspec tick = {{0, 16666667}, {0, 16666667}};   /* the hosted display's mode and the clocks are looked at */
     timerfd_settime(tfd, 0, &tick, NULL);
-    fprintf(stderr, "xnu-vt: VT %d, %s, %s\n", vt_num, card, fbpath);
+    fprintf(stderr, "xnu-vt: VT %d, %s, %s\n", vt_num, card, output);
     for (;;) {
         struct pollfd p[4 + MAX_DEV] = {{sfd, POLLIN, 0}, {tfd, POLLIN, 0}, {path_fd, POLLIN, 0}, {plugged, POLLIN, 0}};
         int n = active ? ndev : 0;   /* the devices stay open between the VT's turns, unread */
@@ -1144,17 +1299,15 @@ int main(int argc, char **argv)
             uint64_t ticks;
             if (read(tfd, &ticks, sizeof ticks) != sizeof ticks)
                 die("timerfd: %s", strerror(errno));
-            if (gpu)
-                clocks(active && now_us() - __atomic_load_n(&last_change, __ATOMIC_RELAXED) < CLOCKS_US);
-            if (active && gpu) {
+            clocks(active && now_us() - __atomic_load_n(&last_change, __ATOMIC_RELAXED) < CLOCKS_US);
+            if (active) {
                 int w = ctl->width, h = ctl->height;
                 if (w > 0 && h > 0 && (size_t)w * h * 4 <= room && (w != width || h != height)) {
                     gpu_hold();
                     resize(w, h);
                     pthread_mutex_unlock(&gpu_lock);
                 }
-            } else if (active)
-                draw();
+            }
         }
     }
 }

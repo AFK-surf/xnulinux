@@ -12,7 +12,7 @@
 #   DISK (../mac.img): the disk elsewhere, e.g. on a drive whose filesystem cannot hold this directory's links
 #   GPU (auto where drm/xnudrmd and a render node are there; off: the hosted system renders on its CPUs) the GPU
 #              bridge: drm/xnudrmd on the host's render node
-#   FB_MS (33) how often the screen is written to /dev/shm/xnu-fb.raw, for view.sh
+#   FB_MS (33) how often the screen is written to /dev/shm/xnu-fb.raw, for fb2png.py and xnu-stream.py
 #   FB_MAX (3840x2400) the largest display mode xnu-vt --mode or fb_mode may ask for (a MacBook's panel: native@2)
 # The hosted system's memory, by what this boot's command line has (boot-once.sh):
 #   cma=6G@0x10180000000  fki.ko takes RESERVE_MB (5888) of that area when it loads; the Mac's GPU driver stays up.
@@ -21,6 +21,7 @@
 #   neither               2 GiB asked of Linux in one piece, which a desktop that has run for a while does not have
 set -euo pipefail
 H=$(cd "$(dirname "$0")" && pwd); V=$(dirname "$H")
+R=$(cd "$(dirname "$(readlink -f "$0")")/../../.." && pwd)	# this checkout
 [ "$(id -u)" = 0 ] || { echo "as root: sudo bash $0" >&2; exit 1; }
 [ ! -d /sys/module/xnu ] || { echo "xnu.ko is loaded: a hosted system is running (sudo bash $H/stop.sh)" >&2; exit 1; }
 if [ -e "$V/qemu.pid" ] && kill -0 "$(cat "$V/qemu.pid")" 2>/dev/null; then
@@ -57,7 +58,7 @@ case ${MACOS:-} in
   *) echo "$V/mac.conf has no MACOS= (mk-macvm-disk.sh writes it): BOOTARGS= for this disk" >&2; [ -n "${BOOTARGS:-}" ] || exit 1 ;;
 esac
 BOOTARGS=${BOOTARGS:-amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10${OLD_MACOS:+ $OLD_MACOS}}
-# the screen: written FB_MS milliseconds apart (33), in memory (/dev/shm), where tools/hosted/xnu-view.py reads it
+# the screen: written FB_MS milliseconds apart (33), in memory (/dev/shm), while no window and no xnu-vt shows it
 FB=/dev/shm/xnu-fb.raw; FB_MS=${FB_MS:-33}
 FB_MAX=${FB_MAX:-3840x2400}
 FB_MB=$(( (${FB_MAX%x*} * ${FB_MAX#*x} * 4 + 1048575) >> 20 ))	# the room for that mode, in the boot data beside the RAM
@@ -181,6 +182,10 @@ echo "$LOG" | grep -E '^fki: (xnu|carve|[0-9])' | tail -25 | cut -c1-160
 [ ! -e /dev/xnu-chan0 ] || chown "${SUDO_UID:-0}" /dev/xnu-chan0
 chmod a+r "$FB" 2>/dev/null || true
 [ -d /sys/module/xnu ] || { echo "xnu.ko is not loaded: $(cat "$H/run/insmod.log")" >&2; exit 1; }
+# the frames for view.sh: it runs as the user, and they are in the hosted system's memory, which is root's
+if [ -x "$R/tools/hosted/xnu-vt/xnu-vt" ]; then
+  setsid nohup "$R/tools/hosted/xnu-vt/xnu-vt" --serve "$H/run/frames" > "$H/run/frames.log" 2>&1 < /dev/null &
+else echo "no frames for view.sh: make -C $R/tools/hosted/xnu-vt, then sudo $R/tools/hosted/xnu-vt/xnu-vt --serve $H/run/frames" >&2; fi
 # No sleep while it runs: neither module takes the CPUs XNU is on through a suspend (README.md, "Start, look, stop"), and
 # the machine froze on resume. A block on logind's sleep (the lid and the menu's Suspend included) for as long as xnu.ko
 # is loaded; without logind the run goes on with a warning.

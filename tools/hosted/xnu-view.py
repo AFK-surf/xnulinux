@@ -2,15 +2,13 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """The hosted macOS in a window on the Linux desktop: its screen, and the keyboard and pointer while the window has them.
 
-    xnu-view.py [--fb /var/tmp/xnu-fb.raw] [--input /var/tmp/xnu-input] [--fps 30] [--window]
+    xnu-view.py --frames SOCKET [--input /var/tmp/xnu-input] [--window]
 
-The screen is xnu.ko's fb_dump file (raw BGRA, as fb2png.py reads it), read --fps times a second: xnu.ko writes it
-every fb_dump_ms milliseconds, one second by default, so start it with a matching fb_dump_ms and the file where
-writing it costs nothing (/dev/shm). The picture is in the display's mode, which the dump's last 16 bytes give (a
-counter, odd while xnu.ko writes the rows, then the width and the height), and follows it when it changes (fb_mode,
-xnu-vt --mode). Input goes where xnu-input.py's does: Linux evdev records appended to xnu.ko's
-input_in, the keys by the keyboard's own codes (GTK's hardware keycode is the evdev code plus 8), the pointer as
-absolute positions inside the picture.
+The screen comes from xnu-vt --serve (root, tools/hosted/xnu-vt), at the socket --frames: it puts a frame into memory this
+program can read when this program asks for one, which it does each time it has drawn the one before. So each frame of the
+hosted system's is drawn at the desktop's next refresh, by the desktop's GPU, and none is made while the window is not
+seen. Input goes where xnu-input.py's does: Linux evdev records appended to xnu.ko's input_in, the keys by the keyboard's
+own codes (GTK's hardware keycode is the evdev code plus 8), the pointer as absolute positions inside the picture.
 
 Full screen unless --window; F11 changes it. On a desktop with workspaces the window is one more window: move it to
 a workspace of its own and the desktop's shortcut for switching workspaces goes between the two systems. While the
@@ -19,31 +17,76 @@ Super+Alt+Left and Super+Alt+Right, which give them back to the desktop: GNOME's
 """
 import argparse
 import os
+import socket
 import struct
 import sys
 
 import gi
 gi.require_version('Gdk', '4.0')
+gi.require_version('Graphene', '1.0')
+gi.require_version('Gsk', '4.0')
 gi.require_version('Gtk', '4.0')
-from gi.repository import Gdk, GLib, Gtk  # noqa: E402
-import cairo  # noqa: E402
+from gi.repository import Gdk, GLib, Graphene, Gsk, Gtk  # noqa: E402
 
 EV_SYN, EV_KEY, EV_REL, EV_ABS = 0, 1, 2, 3
 BUTTONS = {1: 0x110, 2: 0x112, 3: 0x111}	# GDK's button numbers: left, middle, right
 
 
+class Screen(Gtk.Widget):
+    """The hosted system's frames, as xnu-vt --serve hands them over."""
+
+    def __init__(self, path):
+        super().__init__(focusable=True, hexpand=True, vexpand=True)
+        self.w, self.h = 0, 0	# the display's mode, from the frame
+        self.box = (0, 0, 1.0)	# where the picture is in the window: x, y, scale
+        self.texture = None
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.server.connect(path)
+        size, fds, _, _ = socket.recv_fds(self.server, 8, 1)
+        self.room, = struct.unpack('<Q', size)
+        self.slots = GLib.MappedFile.new_from_fd(fds[0], False).get_bytes()
+        os.close(fds[0])
+        GLib.unix_fd_add_full(GLib.PRIORITY_DEFAULT, self.server.fileno(), GLib.IOCondition.IN | GLib.IOCondition.HUP, self.frame)
+        self.ask()
+
+    def ask(self):
+        self.server.send(b'n')
+        self.asked = True
+
+    def frame(self, *_):
+        said = self.server.recv(12)
+        if not said:
+            sys.exit('xnu-view: the hosted system gives no more frames')
+        slot, self.w, self.h = struct.unpack('<III', said)
+        self.asked = False
+        # BGRA in memory; what is under the picture is black, so that its alpha changes nothing
+        pixels = GLib.Bytes.new_from_bytes(self.slots, slot * self.room, self.w * self.h * 4)
+        self.texture = Gdk.MemoryTexture.new(self.w, self.h, Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED, pixels, self.w * 4)
+        self.queue_draw()
+        return True
+
+    def do_snapshot(self, snapshot):
+        width, height = self.get_width(), self.get_height()
+        black = Gdk.RGBA()
+        black.alpha = 1
+        snapshot.append_color(black, Graphene.Rect().init(0, 0, width, height))
+        if not self.texture:
+            return
+        scale = min(width / self.w, height / self.h)
+        x, y = (width - self.w * scale) / 2, (height - self.h * scale) / 2
+        self.box = (x, y, scale)
+        snapshot.append_scaled_texture(self.texture, Gsk.ScalingFilter.LINEAR, Graphene.Rect().init(x, y, self.w * scale, self.h * scale))
+        if not self.asked:
+            self.ask()
+
+
 class View(Gtk.ApplicationWindow):
     def __init__(self, app, a):
         super().__init__(application=app, title='macOS (xnulinux)')
-        self.w, self.h = 0, 0	# the display's mode, from the dump
-        self.fb = open(a.fb, 'rb', buffering=0)
         self.out = open(a.input, 'ab', buffering=0)
-        self.frame = None
-        self.box = (0, 0, 1.0)	# where the picture is in the window: x, y, scale
         self.down = set()	# the keys and buttons held, released when the window loses the keyboard
-        area = Gtk.DrawingArea(focusable=True, hexpand=True, vexpand=True)
-        area.set_draw_func(self.draw)
-        # the desktop's own cursor stays: the hosted system's is not in the picture xnu.ko writes
+        # the desktop's own cursor stays: the hosted system's is not in the picture
+        area = Screen(a.frames)
         self.set_child(area)
         self.area = area
 
@@ -62,42 +105,8 @@ class View(Gtk.ApplicationWindow):
         scroll.connect('scroll', self.scroll)
         area.add_controller(scroll)
         self.connect('notify::is-active', self.active)
-        GLib.timeout_add(max(1000 // a.fps, 5), self.tick)
         if not a.window:
             self.fullscreen()
-
-    # --- the screen
-    def tick(self):
-        fd = self.fb.fileno()
-        size = os.fstat(fd).st_size
-        if size < 16:
-            return True		# no frame written yet
-        seq, w, h = struct.unpack('<QII', os.pread(fd, 16, size - 16))
-        if seq & 1 or not w or not h or w * h * 4 > size - 16:
-            return True		# being written, or no mode yet
-        data = os.pread(fd, w * h * 4, 0)
-        if struct.unpack('<Q', os.pread(fd, 8, size - 16))[0] != seq:
-            return True		# written over while it was read: the next tick
-        if (w, h) != (self.w, self.h) or data != self.frame:
-            self.w, self.h, self.frame = w, h, data
-            self.area.queue_draw()
-        return True
-
-    def draw(self, area, cr, width, height):
-        cr.set_source_rgb(0, 0, 0)
-        cr.paint()
-        if not self.frame:
-            return
-        scale = min(width / self.w, height / self.h)
-        x, y = (width - self.w * scale) / 2, (height - self.h * scale) / 2
-        self.box = (x, y, scale)
-        # BGRA in memory is cairo's RGB24 on a little-endian machine (the alpha byte unused)
-        surface = cairo.ImageSurface.create_for_data(bytearray(self.frame), cairo.FORMAT_RGB24, self.w, self.h, self.w * 4)
-        cr.translate(x, y)
-        cr.scale(scale, scale)
-        cr.set_source_surface(surface, 0, 0)
-        cr.get_source().set_filter(cairo.FILTER_BILINEAR)
-        cr.paint()
 
     # --- input
     def ev(self, t, c, v):
@@ -126,13 +135,14 @@ class View(Gtk.ApplicationWindow):
         return True
 
     def motion(self, ctl, px, py):
-        if self.w < 2 or self.h < 2:
+        w, h = self.area.w, self.area.h
+        if w < 2 or h < 2:
             return		# no picture yet: nowhere to point
-        x, y, scale = self.box
-        mx = min(max((px - x) / scale, 0), self.w - 1)
-        my = min(max((py - y) / scale, 0), self.h - 1)
-        self.ev(EV_ABS, 0, int(mx * 32767 / (self.w - 1)))
-        self.ev(EV_ABS, 1, int(my * 32767 / (self.h - 1)))
+        x, y, scale = self.area.box
+        mx = min(max((px - x) / scale, 0), w - 1)
+        my = min(max((py - y) / scale, 0), h - 1)
+        self.ev(EV_ABS, 0, int(mx * 32767 / (w - 1)))
+        self.ev(EV_ABS, 1, int(my * 32767 / (h - 1)))
         self.syn()
 
     def button(self, gesture, n, px, py, value):
@@ -177,11 +187,12 @@ class View(Gtk.ApplicationWindow):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-    p.add_argument('--fb', default='/var/tmp/xnu-fb.raw')
+    p.add_argument('--frames', required=True)
     p.add_argument('--input', default='/var/tmp/xnu-input')
-    p.add_argument('--fps', type=int, default=30)
     p.add_argument('--window', action='store_true')
     a = p.parse_args()
+    if not os.path.exists(a.frames):
+        sys.exit(f'xnu-view: no {a.frames}: is xnu-vt --serve {a.frames} running, as root?')
     app = Gtk.Application(application_id='org.xnulinux.view')
     app.connect('activate', lambda app: View(app, a).present())
     return app.run([sys.argv[0]])

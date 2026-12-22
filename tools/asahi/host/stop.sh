@@ -5,6 +5,7 @@
 set -uo pipefail
 H=$(cd "$(dirname "$0")" && pwd)
 [ "$(id -u)" = 0 ] || { echo "as root: sudo bash $0" >&2; exit 1; }
+pkill -f 'xnu-vt --serve ' 2>/dev/null || true	# it holds pages of the hosted system's
 if [ -d /sys/module/xnu ]; then
   # typed into the hosted console; a hosted kernel that no longer reads would keep the write waiting: 5 s
   printf 'sync\n' | timeout 5 tee -a /dev/xnu-chan0 > /dev/null 2>&1 && sleep 3

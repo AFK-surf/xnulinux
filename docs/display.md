@@ -24,7 +24,9 @@ System Settings offers the current mode only.
 - **The dump.** With `fb_dump=FILE` and `fb_dump_ms=N`, XnuDisplay copies each frame into the framebuffer and a thread
   of `xnu.ko` writes it to the file every N milliseconds: the raw BGRA rows of the current mode at offset 0, and in the
   file's last 16 bytes a 64-bit counter (odd while the rows are written), the mode's width and its height.
-  `tools/hosted/fb2png.py`, `tools/hosted/xnu-stream.py` and `xnu-vt --output kms` read it.
+  `tools/hosted/fb2png.py` and `tools/hosted/xnu-stream.py` read it. It is no way to show motion: the timer has nothing
+  to do with the frames, and one that is copied while the rows are written is torn, at 3024 x 1964 most of them once
+  macOS draws 120 a second.
 - **The surfaces themselves.** A host program that shows the frames maps the hosted system's memory through fki
   (`/dev/xnu-hostcall`, `XNU_HOSTCALL_FOREIGN`), starting at the control words at `fb_pa` (another parameter of the
   module, root only), and counts its frames there. While it does, XnuDisplay copies nothing: it names the pages of the
@@ -47,7 +49,8 @@ display shows macOS and its keyboards and pointers go to XnuInput. Ctrl-Alt-F<n>
     sudo tools/hosted/xnu-vt/xnu-vt --tty /dev/tty8 --card /dev/dri/card1 --output gpu --mode native@2
     sudo chvt 8
 
-- `--output kms` copies the dump into a KMS dumb buffer; any KMS driver will do.
+- `--output kms` copies the surfaces on the CPU into two KMS dumb buffers that take turns on the screen, flipped at the
+  vertical sync; any KMS driver will do.
 - `--output gpu` shows the surfaces themselves: the output is taken as a Vulkan display (`VK_KHR_display`,
   `VK_EXT_acquire_drm_display`) and each frame is copied on the GPU from the hosted system's pages
   (`VK_EXT_external_memory_host`, or, on a driver without it such as Asahi's Honeykrisp, as a dma-buf fki makes of
@@ -64,10 +67,24 @@ The pointer's positions go to XnuInput every 2 ms on the path between the device
 reports as they come (every 8 ms from a MacBook's pad) a frame at 120 Hz had one, two or no new position, and a dragged
 window went unevenly. Scrolling with two fingers goes the same way, in whole pixels.
 
-While macOS's screen moves, `xnu-vt --output gpu` keeps the host's CPUs at their highest clock (`scaling_min_freq`), and
+While macOS's screen moves, `xnu-vt` keeps the host's CPUs at their highest clock (`scaling_min_freq`), and
 gives them back a second after it stopped: at the clocks Linux's governor chose, a large window dragged on a 120 Hz
 MacBook missed one vertical sync in four. macOS moves WindowServer's one busy thread between the hosted CPUs, and the
 governor sees a load on each of them, not that thread.
+
+## In a window: `xnu-vt --serve` and `tools/hosted/xnu-view.py`
+
+The window is a program of the desktop's user, and `/dev/xnu-hostcall` and the hosted memory behind it are root's. So
+`xnu-vt --serve SOCKET`, as root, copies the surfaces into memory the window can only read, and the window draws them on
+the desktop's GPU:
+
+    sudo tools/hosted/xnu-vt/xnu-vt --serve $XDG_RUNTIME_DIR/xnu-frames &
+    python3 tools/hosted/xnu-view.py --frames $XDG_RUNTIME_DIR/xnu-frames --input /var/tmp/xnu-input
+
+The socket belongs to the owner of the directory it is in, here the user. The window asks for the next frame each time it has drawn one:
+it gets each new one at the desktop's own refresh, and while it is not seen (another workspace, another VT) none is copied.
+
+## Both
 
 With NVIDIA's driver both outputs need `nvidia-drm` loaded with `modeset=1`. The hosted pointer's image is a layer of
 its own that is in neither the dump nor the surfaces: `xnu-vt` draws an arrow where it sent the pointer.
