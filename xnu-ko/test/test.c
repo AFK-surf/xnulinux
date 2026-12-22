@@ -1657,12 +1657,13 @@ static int c_mode3_win_cleanup(void)
 
 	fake_l1[idx] = 0x40001000ULL | 3;
 	fake_l1[idx + 1] = 0x60000000ULL | 3;	/* Linux entry we do not own */
+	fake_l1[idx + 2] = 0x40002000ULL | 3;	/* another of ours: each is written through fki_window_set */
 	window_l1 = fake_l1;
 	window_slot = &fake_l1[idx];
-	window_owned[idx] = 1;
+	window_owned[idx] = window_owned[idx + 2] = 1;
 	xnu_cleanup();
-	if (fake_l1[idx] != 0 || fake_l1[idx + 1] != (0x60000000ULL | 3) ||
-	    win_set_calls != 1 || window_l1 != 0 || window_slot != 0) {
+	if (fake_l1[idx] != 0 || fake_l1[idx + 1] != (0x60000000ULL | 3) || fake_l1[idx + 2] != 0 ||
+	    win_set_calls != 2 || window_l1 != 0 || window_slot != 0) {
 		printf("test: mode 3 cleanup: owned=%#llx linux=%#llx set=%d\n",
 		       fake_l1[idx], fake_l1[idx + 1], win_set_calls);
 		return 1;

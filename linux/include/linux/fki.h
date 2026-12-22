@@ -98,9 +98,9 @@ void fki_contig_free(struct fki_region *r);
  * Linux's kernel half has no L0 (47 bits with 16 KiB pages). With an L0 whose top entry is empty, fki_window_l1()
  * asks Linux to allocate and install that PUD/L1 table; Linux owns the table permanently (one page) and later loads
  * reuse it. A foreign kernel may own L1 entries Linux leaves empty in that table; fki_window_set installs one (then a
- * full TLB flush). fki_page_shift is the host's translation granule (12: 4 KiB, 14: 16 KiB), which that table and
- * every table and page the foreign kernel hangs under it have: 512 entries of 1 GiB with the first, 2048 of 64 GiB
- * with the second.
+ * full TLB flush), and is the only way to write one: without an L0, the table is Linux's swapper_pg_dir, read-only.
+ * fki_page_shift is the host's translation granule (12: 4 KiB, 14: 16 KiB), which that table and every table and page
+ * the foreign kernel hangs under it have: 512 entries of 1 GiB with the first, 2048 of 64 GiB with the second.
  */
 unsigned int fki_page_shift(void);
 /*

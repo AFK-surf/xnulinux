@@ -69,6 +69,7 @@ static u64 *p_kimage_voffset;
 static struct mm_struct *p_init_mm;
 static pgd_t *p_swapper_pg_dir;
 static pud_alloc_fn p_pud_alloc;
+static void (*p_set_swapper_pgd)(pgd_t *pgdp, pgd_t pgd);	/* writes swapper_pg_dir, read-only, through the fixmap */
 static int (*p_efi_mem_type)(unsigned long);	/* the firmware's memory map: is the carve-out RAM at all */
 
 static int fki_resolve(void)
@@ -99,6 +100,7 @@ static int fki_resolve(void)
 	p_init_mm = (struct mm_struct *)lookup("init_mm");
 	p_swapper_pg_dir = (pgd_t *)lookup("swapper_pg_dir");
 	p_pud_alloc = (pud_alloc_fn)lookup("__pud_alloc");
+	p_set_swapper_pgd = (void *)lookup("set_swapper_pgd");
 	p_efi_mem_type = (void *)lookup("efi_mem_type");
 	return p_set_memory_x && p_set_memory_nx ? 0 : -ENOENT;
 }
@@ -571,8 +573,10 @@ EXPORT_SYMBOL(fki_stack_align);
  *   L1 entry maps 1 GiB.
  * - 16K granule, 48-bit VA, 4 levels: L0 has 2 entries and the window's L1 hangs off the top one, L0[1]; an L1
  *   entry maps 64 GiB.
- * - 16K granule, 47-bit VA, 3 levels: TTBR1 points at the L1 table itself, which always exists.
+ * - 16K granule, 47-bit VA, 3 levels: TTBR1 points at the L1 table itself, which always exists. That table is
+ *   swapper_pg_dir, which Linux maps read-only: fki_window_set() writes its entries through Linux's set_swapper_pgd().
  */
+static unsigned long long *fki_window_root;	/* the L1 table fki_window_l1() gave when it is swapper_pg_dir, or NULL */
 
 static bool fki_window_format(unsigned int *va_bits)
 {
@@ -623,9 +627,18 @@ int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa)
 	ttbr1 = read_sysreg(ttbr1_el1) & GENMASK_ULL(47, 1);
 	l0_pa = ttbr1 & oa_mask;
 	l0 = phys_to_virt(l0_pa);
-	if (va_bits <= l0_shift) {	/* no L0: the root is the L1 table */
+	if (va_bits <= l0_shift) {	/* no L0: the root is the L1 table, swapper_pg_dir */
+		err = fki_resolve();
+		if (err)
+			return err;
+		if (!p_swapper_pg_dir || !p_kimage_voffset || !p_set_swapper_pgd ||
+		    ((unsigned long)p_swapper_pg_dir - *p_kimage_voffset) != l0_pa) {
+			pr_err("fki: TTBR1 root %#llx is not swapper_pg_dir, or set_swapper_pgd is missing\n", l0_pa);
+			return -EOPNOTSUPP;
+		}
+		fki_window_root = (unsigned long long *)l0;
 		*l1_pa = l0_pa;
-		*l1_va = (unsigned long long *)l0;
+		*l1_va = fki_window_root;
 		return 0;
 	}
 	top = (1U << (va_bits - l0_shift)) - 1;
@@ -680,7 +693,10 @@ EXPORT_SYMBOL(fki_window_l1);
 
 void fki_window_set(unsigned long long *slot, fki_u64 desc)
 {
-	WRITE_ONCE(*slot, desc);
+	if (fki_window_root && slot >= fki_window_root && slot < fki_window_root + PAGE_SIZE / sizeof(*slot))
+		p_set_swapper_pgd(p_swapper_pg_dir + (slot - fki_window_root), __pgd(desc));
+	else
+		WRITE_ONCE(*slot, desc);
 	dsb(ishst);
 	__tlbi(vmalle1is);
 	dsb(ish);
