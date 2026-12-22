@@ -1817,14 +1817,14 @@ static int fb_mode_asked(unsigned int v[3])
  * counter odd while the rows are written. fb_mode is taken when read twice running: a write to it is not atomic. */
 struct fb_tail { u64_t seq; unsigned int width, height; };
 static void *fb_thread;
+static void *fb_file;	/* fb_dump, opened by xnu_init: a kernel thread's root need not be the loading process's */
 static int fb_fn(void *arg)
 {
-	void *f = fki_file_open(fb_dump, 1, 0);
+	void *f = fb_file;
 	volatile struct fb_ctl *ctl = (volatile struct fb_ctl *)((unsigned char *)img.region.va + fb_off - FB_CTL_SIZE);
 	struct fb_tail tail = { 0, 0, 0 };
 	unsigned int seen[3] = { 0, 0, 0 }, beat = ctl->present_beat, quiet_ms = 500;
 	(void)arg;
-	if (!f) { logs("xnu: cannot open fb_dump (create the file first)"); return 0; }
 	while (!fki_thread_should_stop()) {
 		unsigned int asked[3], width, height;
 
@@ -1862,7 +1862,6 @@ static int fb_fn(void *arg)
 		tail.seq++;
 		fki_file_pwrite(f, &tail, sizeof(tail), FB_SIZE);
 	}
-	fki_file_close(f);
 	return 0;
 }
 
@@ -2446,7 +2445,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 			monitor_cpu = host_cpu;
 		if (xnu_dbg && monitor_cpu >= 0)
 			monitor = fki_thread_start(monitor_fn, 0, monitor_cpu, "xnu-monitor");
-		if (fb_off && fb_dump && fb_dump_ms > 0 && img.region.va)
+		if (fb_off && fb_file && fb_dump_ms > 0 && img.region.va)
 			fb_thread = fki_thread_start(fb_fn, 0, monitor_cpu >= 0 ? monitor_cpu : host_cpu, "xnu-fb");
 	}
 	{
@@ -2729,6 +2728,7 @@ static void xnu_cleanup(void)
 	fki_shm_withdraw();	/* before XNU's memory goes: no process of the host maps it any more */
 	if (console_open) { fki_chan_close(CONSOLE_CHAN); console_open = 0; }
 	if (in_file) { fki_file_close(in_file); in_file = 0; }
+	if (fb_file) { fki_file_close(fb_file); fb_file = 0; }
 }
 
 static int __init xnu_init(void)
@@ -2737,8 +2737,11 @@ static int __init xnu_init(void)
 	u64_t extra;
 	int err;
 
-	if (fki_version() != FKI_VERSION)
+	if (fki_version() != FKI_VERSION) {	/* a fki.ko of another build: rmmod fki, and load this build's */
+		logkv("xnu: fki.ko's FKI version", fki_version());
+		logkv("xnu: FKI version xnu.ko was built for", FKI_VERSION);
 		return -22;
+	}
 	pg_shift = fki_page_shift();
 	if (pg_shift != 12 && pg_shift != 14) { logkv("xnu: no kernel for this host's page size (its shift)", pg_shift); return -22; }
 	if (pg_shift == 14 && !vm16k) { logs("xnu: vm16k=0 (4 KB VM pages) on a host with 16 KB pages: its kernel has none"); return -22; }
@@ -2782,6 +2785,10 @@ static int __init xnu_init(void)
 		in_file = fki_file_open(input_in, 0, &sz);
 		in_off = sz & ~7ULL;	/* only what is written after the load */
 		if (!in_file) logs("xnu: cannot open input_in");
+	}
+	if (fb_dump && fb_dump_ms > 0) {	/* here, as the other files: the thread that writes it runs with the kernel's root */
+		fb_file = fki_file_open(fb_dump, 1, 0);
+		if (!fb_file) logs("xnu: cannot open fb_dump (create the file first)");
 	}
 	if (disk) {
 		dk_file = fki_file_open(disk, 1, &dk_size);
