@@ -83,6 +83,8 @@ the desktop's GPU:
 
 The socket belongs to the owner of the directory it is in, here the user. The window asks for the next frame each time it has drawn one:
 it gets each new one at the desktop's own refresh, and while it is not seen (another workspace, another VT) none is copied.
+`--mode` asks for a display mode as `xnu-vt`'s does; `native` is the size of the full-screen window in the monitor's
+pixels, so that macOS's are not scaled.
 
 ## Both
 

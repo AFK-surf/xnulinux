@@ -144,12 +144,13 @@ in the hosted console `ifconfig en0 inet 192.168.77.2 netmask 255.255.255.0 up`,
 `run.sh` takes `CPU_LIST` (every CPU, the fastest first; XNU's CPUs give theirs back to Linux while idle, and the
 Blizzard ones are XNU's efficiency cores; `CPU_LIST=6,7` for two Firestorm cores only), `CPUS` (`CPU_LIST`'s count), `RAM_MB`, `BOOTARGS`, `FB_MS` (33: how often the
 screen is written to `/dev/shm/xnu-fb.raw`) and `FB_MAX` (3840x2400: the largest mode that may be asked for). The desktop is there about a
-minute after `started`. The screen is 1280x800 until another mode is asked for.
+minute after `started`. The screen is 1280x800 until another mode is asked for (`view.sh` does).
 
 - **The window.** `view.sh` is `tools/hosted/xnu-view.py`: the hosted system's frames, scaled to the window, and the
   window's keys and pointer written to `run/input`. The frames come from `xnu-vt --serve run/frames`
   (`docs/display.md`), which `run.sh` starts as root: build `tools/hosted/xnu-vt` first. Full screen; F11 changes that,
-  and `view.sh --window` starts it as a window.
+  and `view.sh --window` starts it as a window. Full screen it asks macOS for the panel's resolution at twice the density
+  (`native@2`); `view.sh --mode 1280x800` for another, which the window scales.
 - **Beside Fedora.** Put the window on a workspace of its own (GNOME: Super+Shift+Page Down moves it). While it has
   the keyboard, GNOME's shortcuts go to the hosted system, and the Super key is its Command key; GNOME asks once
   whether the window may. Super+Alt+Left and Super+Alt+Right are not passed on: they give the shortcuts back, and

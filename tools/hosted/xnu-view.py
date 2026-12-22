@@ -3,12 +3,16 @@
 """The hosted macOS in a window on the Linux desktop: its screen, and the keyboard and pointer while the window has them.
 
     xnu-view.py --frames SOCKET [--input /var/tmp/xnu-input] [--window]
+                [--mode native|native@2|WIDTHxHEIGHT[@2]]
 
 The screen comes from xnu-vt --serve (root, tools/hosted/xnu-vt), at the socket --frames: it puts a frame into memory this
 program can read when this program asks for one, which it does each time it has drawn the one before. So each frame of the
 hosted system's is drawn at the desktop's next refresh, by the desktop's GPU, and none is made while the window is not
 seen. Input goes where xnu-input.py's does: Linux evdev records appended to xnu.ko's input_in, the keys by the keyboard's
 own codes (GTK's hardware keycode is the evdev code plus 8), the pointer as absolute positions inside the picture.
+
+--mode asks for a display mode: native is as many pixels as the window has full screen, so that none is scaled, and @2 twice
+the density. native is asked for once the window is full screen, and again where that has another size (another monitor).
 
 Full screen unless --window; F11 changes it. On a desktop with workspaces the window is one more window: move it to
 a workspace of its own and the desktop's shortcut for switching workspaces goes between the two systems. While the
@@ -17,6 +21,7 @@ Super+Alt+Left and Super+Alt+Right, which give them back to the desktop: GNOME's
 """
 import argparse
 import os
+import re
 import socket
 import struct
 import sys
@@ -52,6 +57,9 @@ class Screen(Gtk.Widget):
     def ask(self):
         self.server.send(b'n')
         self.asked = True
+
+    def mode(self, text):
+        self.server.send(b'm' + text.encode())
 
     def frame(self, *_):
         said = self.server.recv(12)
@@ -105,8 +113,22 @@ class View(Gtk.ApplicationWindow):
         scroll.connect('scroll', self.scroll)
         area.add_controller(scroll)
         self.connect('notify::is-active', self.active)
+        self.mode, self.native = a.mode, None
+        if a.mode and not a.mode.startswith('native'):
+            area.mode(a.mode)
+        elif a.mode:
+            self.connect('realize', lambda _: self.get_surface().connect('layout', self.layout))
         if not a.window:
             self.fullscreen()
+
+    def layout(self, surface, width, height):
+        if not self.is_fullscreen():
+            return
+        # whole points at twice the density
+        size = tuple(round(n * surface.get_scale()) // 2 * 2 for n in (width, height))
+        if size != self.native:
+            self.native = size
+            self.area.mode('%dx%d' % size + self.mode[len('native'):])
 
     # --- input
     def ev(self, t, c, v):
@@ -190,7 +212,10 @@ def main():
     p.add_argument('--frames', required=True)
     p.add_argument('--input', default='/var/tmp/xnu-input')
     p.add_argument('--window', action='store_true')
+    p.add_argument('--mode')
     a = p.parse_args()
+    if a.mode and not re.fullmatch(r'(native|\d+x\d+)(@[12])?', a.mode):
+        sys.exit(f'xnu-view: --mode {a.mode}: native or WIDTHxHEIGHT, and @2 for twice the density')
     if not os.path.exists(a.frames):
         sys.exit(f'xnu-view: no {a.frames}: is xnu-vt --serve {a.frames} running, as root?')
     app = Gtk.Application(application_id='org.xnulinux.view')

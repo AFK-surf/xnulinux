@@ -914,10 +914,18 @@ static void present_kms(struct named *shown)
     frames++;
 }
 
+static void ask_mode(const char *text)
+{
+    int fd = open("/sys/module/xnu/parameters/fb_mode", O_WRONLY | O_CLOEXEC), n = strlen(text);
+    if (fd < 0 || write(fd, text, n) != n)
+        die("fb_mode %s: %s", text, strerror(errno));
+    close(fd);
+}
+
 /* The frames to a window's program, one client at a time. It gets a descriptor of SLOTS slots that it can only read, with their
- * size, then one frame {slot, width, height} for each byte it sends: the newest there is, or the next one named. It asks as
+ * size, then one frame {slot, width, height} for each "n" it sends: the newest there is, or the next one named. It asks as
  * it draws the one before, so nothing is copied for a window that is not seen; and a slot is written again only after
- * two others, when the client no longer reads it. */
+ * two others, when the client no longer reads it. "m" and a mode (WIDTHxHEIGHT[@2]) asks for that display mode. */
 static void serve(const char *path, int sfd)
 {
     struct sockaddr_un at = {.sun_family = AF_UNIX};
@@ -970,14 +978,22 @@ static void serve(const char *path, int sfd)
             continue;
         }
         if (p[1].revents) {
-            char byte;
-            if (recv(client, &byte, 1, 0) <= 0) {
+            char said[16] = "";   /* the longest that fb_mode takes, after the m */
+            unsigned w, h, density = 1, end = 0;
+            if (recv(client, said, sizeof said - 1, 0) <= 0) {
                 close(client);
                 client = -1;
                 asked = 0;
                 continue;
             }
-            asked = now_us();
+            if (said[0] == 'n') {
+                asked = now_us();
+            } else if (sscanf(said, "m%5ux%5u%n@%1u%n", &w, &h, &end, &density, &end) < 2 || said[end] || w > mode_w || h > mode_h) {
+                fprintf(stderr, "xnu-vt: the window asked for \"%s\": not a mode up to %ux%u\n", said, mode_w, mode_h);
+            } else {
+                fprintf(stderr, "xnu-vt: the window asked for the mode %s\n", said + 1);
+                ask_mode(said + 1);
+            }
         }
         if (!asked)
             continue;
@@ -1045,11 +1061,11 @@ static void acquire(void)
     open_devices();
     if (ask) {
         char text[32];
-        int n = !strncmp(ask, "native", 6) ? snprintf(text, sizeof text, "%ux%u%s", mode_w, mode_h, ask + 6) : snprintf(text, sizeof text, "%s", ask);
-        int fd = open("/sys/module/xnu/parameters/fb_mode", O_WRONLY | O_CLOEXEC);
-        if (fd < 0 || write(fd, text, n) != n)
-            die("fb_mode %s: %s", text, strerror(errno));
-        close(fd);
+        if (!strncmp(ask, "native", 6))
+            snprintf(text, sizeof text, "%ux%u%s", mode_w, mode_h, ask + 6);
+        else
+            snprintf(text, sizeof text, "%s", ask);
+        ask_mode(text);
     }
     fprintf(stderr, "xnu-vt: on the VT: %ux%u, %d input devices%s%s\n", mode_w, mode_h, ndev, ask ? ", asked for " : "", ask ? ask : "");
 }
