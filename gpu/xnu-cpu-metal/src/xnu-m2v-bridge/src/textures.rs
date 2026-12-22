@@ -354,7 +354,7 @@ pub extern "C" fn xm2v_buffer_new_texture(
 /// `newLinearTextureWithDescriptor:offset:bytesPerRow:bytesPerImage:` (SPI): `newTextureWithDescriptor:offset:
 /// bytesPerRow:`, and a 2D array too, whose slices Metal lays out itself, ignoring `bytesPerImage` (its validation
 /// alone checks it). An array is always an image of its own that the runtime copies the slices into and back
-/// (`patches/metal2vulkan/0011`).
+/// (`patches/metal2vulkan/0010`).
 #[no_mangle]
 pub extern "C" fn xm2v_buffer_new_linear_texture(
     buf: *mut XBuffer,

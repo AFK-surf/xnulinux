@@ -9,7 +9,7 @@ the block was freed and made again every minute, a stall each time.
 
 ---
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index 933610bc4..da83e810d 100644
+index 6dc0f154..a0550944 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
 @@ -56,7 +56,7 @@ pub(crate) const BASE_ADDRESS: u64 = 16;
@@ -35,26 +35,33 @@ index 933610bc4..da83e810d 100644
  
  /// The idle events: what the device keeps idle is passed over, and due, once this many of the
  /// device's events ([`Pool::event`]) have come since it went idle, as well as the idle age. The
-@@ -84,15 +89,16 @@ pub(crate) const IDLE_AGE_NANOS: u64 = 250_000_000;
+@@ -84,22 +89,23 @@ pub(crate) const IDLE_AGE_NANOS: u64 = 250_000_000;
  /// these events within the idle age frees nothing sooner than the idle age frees it.
  pub(crate) const IDLE_EVENTS: u64 = 1024;
  
 -/// The quiet time, in nanoseconds of [`host_time`](crate::host_time): a second. Once the device
 +/// The quiet time, in nanoseconds of [`host_time`](crate::host_time): 600 s. Once the device
  /// has had no command buffer in flight and no event ([`IDLE_EVENTS`]) for this long, it is quiet:
- /// the block-maker thread frees everything it keeps idle, each class's reserve, the staging
- /// region and the parameter ring's blocks past the first included, and makes nothing ahead of
--/// need until the device's next event. So a program that stops gives back what it held within a
--/// second of its last call; the clock runs only while nothing is in flight, so no device's frame
--/// time starts it. The price: the first take of each class after a quiet second, and the first
--/// copy, make their memory on their own thread.
+ /// the block-maker thread frees everything it keeps idle, the further staging regions and the
+ /// parameter ring's blocks past the first included, and makes nothing ahead of need until the
+ /// device's next event. A class that holds a block keeps its reserve, one unit of 16 MiB, and the
+ /// device keeps its first staging region, 16 MiB, while it holds a block of the pool: at most
+-/// 48 MiB a device kept through a quiet second, so the take that ends the quiet and the copy that
++/// 48 MiB a device kept through a quiet 600 s, so the take that ends the quiet and the copy that
+ /// ends it make nothing on their threads. A class's reserve goes once the device is quiet and
+ /// the class holds no block, and the first region once the device holds none. So a program that
+-/// stops and gives its blocks back gives back what it held within a second of its last call; the
++/// stops and gives its blocks back gives back what it held within 600 s of its last call; the
+ /// clock runs only while nothing is in flight, so no device's frame time starts it. The price:
+-/// the first take of a class that held no block, after a quiet second, and the first copy after
++/// the first take of a class that held no block, after a quiet 600 s, and the first copy after
+ /// one with no block held, make their memory on their own thread. A further staging region goes
+ /// once no span of it has been live for this long, whether or not the device is in use
+-/// ([`crate::submit::Work::idle_region`]).
 -pub(crate) const QUIET_NANOS: u64 = 1_000_000_000;
-+/// need until the device's next event. So a program that stops gives back what it held within
-+/// 600 s of its last call; the clock runs only while nothing is in flight, so no device's frame
-+/// time starts it. The price: the first take of each class after a quiet 600 s, and the first
-+/// copy, make their memory on their own thread. 600 s in xnulinux, where upstream waits a second,
-+/// for the reason of [`IDLE_AGE_NANOS`]: an idle desktop commits nothing for most of a minute.
++/// ([`crate::submit::Work::idle_region`]). 600 s in xnulinux, where upstream waits a second, for
++/// the reason of [`IDLE_AGE_NANOS`]: an idle desktop commits nothing for most of a minute.
 +pub(crate) const QUIET_NANOS: u64 = 600_000_000_000;
  
- /// How soon after a free of its class, in nanoseconds of [`host_time`](crate::host_time), an
- /// allocation of the pool is counted as one remade
+ /// The long bound: the bytes a class's idle long allocations, each made for a take longer than
+ /// [`ALLOCATION_LEN`], hold at most while the device is in use. Past it the idle rule frees the

@@ -8,10 +8,10 @@ driver lists them.
 
 ---
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index fd0651ca5..f9c5d5fc4 100644
+index 51617f71..e0eb7f0c 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
-@@ -16,19 +16,23 @@ use std::fmt;
+@@ -17,19 +17,23 @@ use std::fmt;
  /// device.
  pub const VERSION: u32 = vk::API_VERSION_1_3;
  
@@ -44,7 +44,7 @@ index fd0651ca5..f9c5d5fc4 100644
      ash::ext::robustness2::NAME,
      ash::ext::line_rasterization::NAME,
  ];
-@@ -77,6 +81,7 @@ pub(crate) const CALIBRATED_TIMESTAMP_EXTENSIONS: [&CStr; 2] = [
+@@ -80,6 +84,7 @@ pub(crate) const CALIBRATED_TIMESTAMP_EXTENSIONS: [&CStr; 2] = [
  /// a render pass rasterizes at the sample positions its descriptor sets, where its properties
  /// hold them ([`Device::programmable_sample_positions_supported`](crate::Device::programmable_sample_positions_supported)).
  pub const OPTIONAL_EXTENSIONS: &[&CStr] = &[
@@ -53,10 +53,10 @@ index fd0651ca5..f9c5d5fc4 100644
      ash::khr::shader_subgroup_uniform_control_flow::NAME,
      ash::khr::shader_quad_control::NAME,
 diff --git a/crates/metal2vulkan-runtime/src/instance.rs b/crates/metal2vulkan-runtime/src/instance.rs
-index 86ea85bb8..5ebe3c1ae 100644
+index fa2fdd32..68a1d3b5 100644
 --- a/crates/metal2vulkan-runtime/src/instance.rs
 +++ b/crates/metal2vulkan-runtime/src/instance.rs
-@@ -257,7 +257,10 @@ pub(crate) fn enabled(
+@@ -263,7 +263,10 @@ pub(crate) fn enabled(
          .collect();
      let lists =
          |list: &[CString], name: &CStr| list.iter().any(|offered| offered.as_c_str() == name);

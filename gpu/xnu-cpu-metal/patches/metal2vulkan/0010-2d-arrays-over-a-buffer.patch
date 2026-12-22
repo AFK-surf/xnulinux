@@ -12,10 +12,10 @@ back writes the other slices too.
 
 ---
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index 41fec61..668f9c3 100644
+index d90c3b14..dd773fc5 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
-@@ -2440,7 +2440,8 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
+@@ -2826,7 +2826,8 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
      uses the texture after a command wrote the buffer copies them in again first; a segment that
      leans on the leading copy for a buffer an earlier segment of the held group wrote leads a new
      group. A render pass whose load action writes the texture whole (`Clear` or `DontCare` over
@@ -25,10 +25,10 @@ index 41fec61..668f9c3 100644
      A command that wrote the texture leaves it to go back to the buffer before the next
      command of the segment that reaches the buffer, and at the segment's end, whose end barrier
      then reaches the host. Metal reads Shared memory when the command buffer executes; every member
-@@ -2514,6 +2515,14 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
-     (`crates/metal2vulkan-conformance/probes/managed_texture_stale_write.m`), and the macOS 27
-     SDK says Managed storage has no effect on Apple silicon; the documented contract, not that
-     answer, is the rule here.
+@@ -2933,6 +2934,14 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
+   `Metrics::rows_contents` the contents made (counted in `Metrics::translations_at_encode` too),
+   with `Metrics::rows_content_nanos` and `Metrics::rows_content_max_nanos`, and
+   `Metrics::rows_contents_unrun` those that read the rows table and do not run.
 +- `Buffer::new_linear_texture(descriptor, index, offset, bytes_per_row)` is the SPI
 +  `newLinearTextureWithDescriptor:offset:bytesPerRow:bytesPerImage:`. It makes what
 +  `Buffer::new_texture` does, and a 2D array of one level and sample too, whose slices Metal lays
@@ -41,10 +41,10 @@ index 41fec61..668f9c3 100644
    `minimumLinearTextureAlignmentForPixelFormat:` with the device's linear row rounding: the smallest
    power of two from the format's texel bytes to 4,096 at which the device lays the rows of a 3-row
 diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
-index aa13ded..7651937 100644
+index 263976a2..f66ef99e 100644
 --- a/crates/metal2vulkan-runtime/src/counters.rs
 +++ b/crates/metal2vulkan-runtime/src/counters.rs
-@@ -818,7 +818,8 @@ pub enum OverCause {
+@@ -929,7 +929,8 @@ pub enum OverCause {
      Surface,
      /// A block whose memory spilled ([`Metrics::over_copies_spilled`]).
      Spilled,
@@ -54,7 +54,7 @@ index aa13ded..7651937 100644
      Linear,
      /// A format feature the linear tiling lacks ([`Metrics::over_copies_linear_features`]).
      LinearFeatures,
-@@ -3883,7 +3884,8 @@ pub struct Metrics {
+@@ -4555,7 +4556,8 @@ pub struct Metrics {
      /// The bytes of those copies, which count in [`over_copy_bytes`](Self::over_copy_bytes) too.
      pub over_copy_bytes_spilled: u64,
      /// Of [`over_copies`](Self::over_copies), those of a texture over a buffer the device makes no linear image of, for its format, usage and
@@ -65,10 +65,10 @@ index aa13ded..7651937 100644
      /// The bytes of those copies, which count in [`over_copy_bytes`](Self::over_copy_bytes) too.
      pub over_copy_bytes_linear: u64,
 diff --git a/crates/metal2vulkan-runtime/src/error.rs b/crates/metal2vulkan-runtime/src/error.rs
-index fd4fcd1..89a735e 100644
+index 7372ae0d..28e6c7b5 100644
 --- a/crates/metal2vulkan-runtime/src/error.rs
 +++ b/crates/metal2vulkan-runtime/src/error.rs
-@@ -1600,17 +1600,18 @@ pub enum Gap {
+@@ -1683,19 +1683,20 @@ pub enum Gap {
          pixel_format: PixelFormat,
      },
      /// A texture over a buffer ([`Buffer::new_texture`](crate::Buffer::new_texture)) the runtime
@@ -85,7 +85,9 @@ index fd4fcd1..89a735e 100644
 +    /// offset alignment for its format, where the buffer's own place in its memory is not. Of `RGB10A8_2P_XR10`, a format
      /// with a second plane of its own, a texture over one buffer that shaders read or a pass
      /// renders, and a texture over a surface's two planes
-     /// ([`Buffer::new_ycbcr_texture`](crate::Buffer::new_ycbcr_texture)) that shaders write.
+     /// ([`Buffer::new_ycbcr_texture`](crate::Buffer::new_ycbcr_texture)) that shaders write. A
+     /// compressed, depth or stencil format is Metal's refusal ahead of this
+     /// ([`Refusal::BufferTextureFormat`]).
      ///
 -    /// Basis: ours (the in-place linear image and the copy form take one 2D color image, and a
 -    /// texture buffer's view the texel-buffer offset alignment of Vulkan 1.3).
@@ -95,7 +97,7 @@ index fd4fcd1..89a735e 100644
          /// The texture's pixel format.
          pixel_format: PixelFormat,
 diff --git a/crates/metal2vulkan-runtime/src/over.rs b/crates/metal2vulkan-runtime/src/over.rs
-index 41f7c9c..66f07cc 100644
+index 32a73f8c..22a87ed7 100644
 --- a/crates/metal2vulkan-runtime/src/over.rs
 +++ b/crates/metal2vulkan-runtime/src/over.rs
 @@ -2,10 +2,10 @@
@@ -127,9 +129,9 @@ index 41f7c9c..66f07cc 100644
  //! - **Across textures over the same bytes.** Two textures over one buffer whose bytes meet alias,
  //!   as in Metal: a write through one makes the other's image stale, and the other's next use
  //!   takes the first's copy back, then its own copy in. Textures over bytes that do not meet owe
-@@ -137,7 +138,8 @@ pub(crate) enum Reached<'a> {
-     /// A texture: one in place over a buffer reaches the buffer.
-     Texture(&'a Arc<TextureInner>),
+@@ -144,7 +145,8 @@ pub(crate) enum Reached<'a> {
+     /// use of it in the segment is such a draw's ([`OverCopy`]'s `draw_rows`).
+     Rows(&'a Arc<TextureInner>),
      /// A texture a render pass's load writes whole before anything reads it (`Clear` or
 -    /// `DontCare` over its level, the one level and slice of a texture over a buffer): as
 +    /// `DontCare` over its level, the one level and slice of a texture over a buffer, never a 2D
@@ -137,10 +139,10 @@ index 41f7c9c..66f07cc 100644
      /// `Texture`, but that one in an image of its own takes no copy in, its image's bytes
      /// overwritten, and its first use in a segment leans on no leading copy. Its second plane, if
      /// it has one, is `Whole` as well.
-@@ -479,9 +481,9 @@ pub(crate) unsafe fn record(
- 
- /// Records `copies` into `command`: each buffer's bytes into its image (`into`), or back, between
- /// one pair of barriers, counted in `cause`, one of the barrier causes. A copy into an image moves
+@@ -515,9 +517,9 @@ pub(crate) unsafe fn record(
+ /// one pair of barriers, counted in `cause`, one of the barrier causes; each copy counted, one
+ /// marked as a draw's at slots its rows would serve (`OverCopy::draw_rows`) in
+ /// `Metrics::over_copies_draw_rows` too. A copy into an image moves
 -/// it from the undefined layout, discarding what it held: its one region writes the image's whole
 -/// level and slice, of its only aspect, the colour one (`texture::over_texel` refuses any other
 -/// texture over a buffer). A copy back moves it from home, which keeps its texels. Answers how
@@ -150,7 +152,7 @@ index 41f7c9c..66f07cc 100644
  /// many barriers it recorded: none where `copies` is empty, else the two.
  ///
  /// # Safety
-@@ -516,7 +518,7 @@ pub(crate) unsafe fn record_side(
+@@ -559,7 +561,7 @@ pub(crate) unsafe fn record_side(
                  base_mip_level: 0,
                  level_count: 1,
                  base_array_layer: 0,
@@ -159,7 +161,7 @@ index 41f7c9c..66f07cc 100644
              })
      };
      let from = |copy: &OverCopy| match into {
-@@ -560,21 +562,23 @@ pub(crate) unsafe fn record_side(
+@@ -603,21 +605,23 @@ pub(crate) unsafe fn record_side(
                  .image_memory_barriers(&away),
          );
          for copy in copies {
@@ -168,13 +170,13 @@ index 41f7c9c..66f07cc 100644
 -                    command,
 -                    copy.buffer,
 -                    copy.image,
--                    layout,
+-                    layout(copy),
 -                    &[copy.region],
 -                ),
 -                false => device.cmd_copy_image_to_buffer(
 -                    command,
 -                    copy.image,
--                    layout,
+-                    layout(copy),
 -                    copy.buffer,
 -                    copy_out::regions(&copy.unit, copy.region).as_slice(),
 -                ),
@@ -184,25 +186,25 @@ index 41f7c9c..66f07cc 100644
 +                        command,
 +                        copy.buffer,
 +                        copy.image,
-+                        layout,
++                        layout(copy),
 +                        &[region],
 +                    ),
 +                    false => device.cmd_copy_image_to_buffer(
 +                        command,
 +                        copy.image,
-+                        layout,
++                        layout(copy),
 +                        copy.buffer,
 +                        copy_out::regions(&copy.unit, region).as_slice(),
 +                    ),
 +                }
              }
-             counters.over_copied(copy.bytes, copy.imported, copy.class, copy.kind);
-         }
+             counters.over_copied(
+                 Some(copy.image),
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 97f1fbd..ad356a0 100644
+index b83dc431..21ecc9d8 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -1170,7 +1170,7 @@ impl CommandBuffer {
+@@ -1322,7 +1322,7 @@ impl CommandBuffer {
  /// copy in.
  fn reached(t: &Target, reach: [u32; 2]) -> Reached<'_> {
      let texture = TextureObject::object(&t.texture);
@@ -211,7 +213,7 @@ index 97f1fbd..ad356a0 100644
          true => Reached::Whole(texture),
          false => Reached::Texture(texture),
      }
-@@ -1302,6 +1302,7 @@ fn begin(
+@@ -1531,6 +1531,7 @@ fn begin(
          (pass.targets()).any(|t| {
              let planes = t.ycbcr.as_deref().map_or(&[][..], |y| &y.planes[..]);
              t.writes_whole(pass.reach)
@@ -220,22 +222,22 @@ index 97f1fbd..ad356a0 100644
          })
      };
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index f8b4997..4294e8f 100644
+index 2a28517c..63b7005b 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -725,6 +725,7 @@ labels! {
+@@ -796,6 +796,7 @@ labels! {
      Over = "over",
      OverAliases = "over_aliases",
      OverAliveInstructions = "over_alive_instructions",
 +    OverArrays = "over_arrays",
      OverCauses = "over_causes",
+     OverCopiedLife = "over_copied_life",
      OverCopyLayouts = "over_copy_layouts",
-     OverDeclared = "over_declared",
 diff --git a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
-index 40feec2..0e90512 100644
+index 0fd01125..37e58da5 100644
 --- a/crates/metal2vulkan-runtime/src/tests/mod.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
-@@ -150,6 +150,7 @@ mod opencl_swizzles;
+@@ -162,6 +162,7 @@ mod opencl_swizzles;
  mod opengl_mode;
  mod over;
  mod over_aliases;
@@ -245,7 +247,7 @@ index 40feec2..0e90512 100644
  mod over_reads;
 diff --git a/crates/metal2vulkan-runtime/src/tests/over_arrays.rs b/crates/metal2vulkan-runtime/src/tests/over_arrays.rs
 new file mode 100644
-index 0000000..56a006e
+index 00000000..56a006e9
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/tests/over_arrays.rs
 @@ -0,0 +1,458 @@
@@ -708,11 +710,41 @@ index 0000000..56a006e
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 91d3610..909bc90 100644
+index 4b7ba341..41e176bd 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -562,7 +562,8 @@ struct Named {
+@@ -177,8 +177,8 @@ pub(crate) struct BytesPlace {
+     pub(crate) offset: u64,
+     /// The bytes from one row's start to the next's.
+     pub(crate) bytes_per_row: u64,
+-    /// The bytes from one image's start to the next's. Read only where a region has more than
+-    /// one image.
++    /// The bytes from one slice's start to the next's, of a 2D array
++    /// ([`Buffer::new_linear_texture`]); 0 of a texture of one slice.
+     pub(crate) bytes_per_image: u64,
+ }
+ 
+@@ -868,7 +868,7 @@ impl Attachment {
+ /// write and read there.
+ struct Named {
+     buffer: Arc<BufferInner>,
+-    /// Where its one level and slice lies in the buffer.
++    /// Where its one level lies in the buffer, from its first slice.
+     place: BytesPlace,
+     form: Form,
+     /// Of a tiled texture ([`Form::Tiled`]), shared by its views: whether its image owes a fill
+@@ -878,9 +878,18 @@ struct Named {
+ }
+ 
  impl Named {
++    /// Of a texture over a buffer of `d` and `unit`, the bytes from its first texel through the
++    /// last of its last slice's last row.
++    fn span(&self, unit: CopyUnit, d: &TextureDescriptor) -> u64 {
++        u64::from(slices(d) - 1) * self.place.bytes_per_image
++            + u64::from(d.height.max(1) - 1) * self.place.bytes_per_row
++            + u64::from(d.width) * u64::from(unit.bytes)
++    }
++
      /// Of a texture over a buffer of `d` and `unit`: the `VkBuffer` of the bytes shaders reach
      /// (the block's, or a Managed buffer's device copy's), and the copy between them and an image
 -    /// of the texture's whole level at its pitch; `None` where the pitch is past a `u32` of texels.
@@ -721,47 +753,52 @@ index 91d3610..909bc90 100644
      fn region(
          &self,
          unit: CopyUnit,
-@@ -2341,19 +2342,31 @@ impl Device {
-                 (Some(named), vk::ImageLayout::UNDEFINED, plan.home())
+@@ -2854,6 +2863,9 @@ impl Device {
+                 (None, vk::ImageLayout::UNDEFINED, plan.home())
              }
              Source::Over(buffer, offset, bytes_per_row, _) => {
--                let checked =
--                    check_over(core, &d, &shape, &mut plan, buffer, *offset, *bytes_per_row)?;
-+                let at = (*offset, *bytes_per_row);
-+                // A 2D array's slices, `stride` bytes apart.
-+                let (checked, stride) = match (d.texture_type, unplaced) {
-+                    (TextureType::Type2DArray, Unplaced::Linear) => {
-+                        let stride = check_linear_array(&d, &plan, buffer, at)?;
-+                        (Err(OverCause::Linear), stride)
++                let (at, pitch) = (*offset, *bytes_per_row);
++                // The bytes from a slice's start to the next's: a 2D array's alone.
++                let mut stride = 0;
+                 let form = match unplaced {
+                     // A tiled texture asks nothing of the linear image: its own image holds a copy.
+                     // Its buffer's rows hold its first level, from which it makes the rest.
+@@ -2862,14 +2874,17 @@ impl Device {
+                             mipmap_level_count: 1,
+                             ..d
+                         };
+-                        over_rows(&first, &plan, buffer, *offset, *bytes_per_row)?;
++                        over_rows(&first, &plan, buffer, at, pitch)?;
+                         if d.mipmap_level_count > 1 {
+                             tiled_levels(core, &d, &plan)?;
+                         }
+                         Form::Tiled
+                     }
+-                    Unplaced::Copy | Unplaced::Refuse => {
+-                        let (at, pitch) = (*offset, *bytes_per_row);
++                    Unplaced::Linear if d.texture_type == TextureType::Type2DArray => {
++                        stride = check_linear_array(&d, &plan, buffer, (at, pitch))?;
++                        Form::Copied(OverCause::Linear)
 +                    }
-+                    _ => {
-+                        let made = check_over(core, &d, &shape, &mut plan, buffer, at.0, at.1)?;
-+                        (made, 0)
-+                    }
-+                };
-                 if let (Err(cause), Unplaced::Refuse) = (checked, unplaced) {
-                     return Err(Error::Refused(Refusal::TextureNotInPlace { cause }));
-                 }
-                 laid = checked.ok();
++                    Unplaced::Copy | Unplaced::Refuse | Unplaced::Linear => {
+                         let checked = check_over(core, &d, &shape, &mut plan, buffer, at, pitch)?;
+                         if let (Err(cause), Unplaced::Refuse) = (checked, unplaced) {
+                             return Err(Error::Refused(Refusal::TextureNotInPlace { cause }));
+@@ -2884,9 +2899,9 @@ impl Device {
                  let named = Named {
                      buffer: Arc::clone(buffer.object()),
--                    places: vec![BytesPlace {
+                     place: BytesPlace {
 -                        offset: *offset,
 -                        bytes_per_row: *bytes_per_row,
 -                        bytes_per_image: 0,
--                    }],
-+                    places: (0..u64::from(d.array_length))
-+                        .map(|slice| BytesPlace {
-+                            offset: *offset + slice * stride,
-+                            bytes_per_row: *bytes_per_row,
-+                            bytes_per_image: 0,
-+                        })
-+                        .collect(),
-                     form: match checked {
-                         Ok(_) => Form::InPlace,
-                         Err(cause) => Form::Copied(cause),
-@@ -3377,6 +3390,50 @@ fn check_over(
-     })
++                        offset: at,
++                        bytes_per_row: pitch,
++                        bytes_per_image: stride,
+                     },
+                     form,
+                     owed: (form == Form::Tiled).then(|| Arc::new(AtomicBool::new(true))),
+@@ -4128,6 +4143,50 @@ fn over_rows(
+     Ok(texel)
  }
  
 +/// Checks a 2D array over `buffer`, its first slice from `offset`, rows `bytes_per_row` apart
@@ -811,7 +848,7 @@ index 91d3610..909bc90 100644
  /// Whether a linear image of `plan` keeps, in each format it lists for its views (its own where
  /// it lists none), every feature that format's optimal tiling has of those the image's usage is
  /// used by in a view of that format ([`kept_features`]). A view of a linear image has its own
-@@ -3486,8 +3543,20 @@ fn over_texel(d: &TextureDescriptor, plan: &Plan) -> Result<u64, Error> {
+@@ -4353,8 +4412,20 @@ fn over_texel(d: &TextureDescriptor, plan: &Plan) -> Result<u64, Error> {
              pixel_format: d.pixel_format,
          })
      };
@@ -834,17 +871,31 @@ index 91d3610..909bc90 100644
          return Err(gap());
      }
      let unit = (plan.unit)
-@@ -4912,6 +4981,9 @@ enum Unplaced {
-     Copy,
-     /// It refuses ([`Refusal::TextureNotInPlace`]): [`Buffer::new_texture_in_place`].
-     Refuse,
+@@ -6644,6 +6715,9 @@ enum Unplaced {
+     /// It makes none in place: a tiled texture is an image of its own whatever the linear image
+     /// would take ([`Form::Tiled`]): [`Buffer::new_tiled_texture`].
+     Tiled,
 +    /// As `Copy`, and it makes a 2D array too, whose slices lie as [`check_linear_array`] says:
 +    /// [`Buffer::new_linear_texture`].
 +    Linear,
  }
  
  /// Where [`make`] binds the image.
-@@ -6016,17 +6088,19 @@ impl Texture {
+@@ -7544,10 +7618,11 @@ impl TextureInner {
+         }
+         let place = named.place;
+         let host = (named.buffer.contents()).ok_or(Error::Refused(Refusal::TextureBytesPrivate))?;
+-        let [x, y, z] = copy.placed.origin.map(u64::from);
++        let [x, y, _] = copy.placed.origin.map(u64::from);
+         let [bw, bh] = copy.unit.block.map(u64::from);
++        let slice = u64::from(copy.placed.layer - self.base()[1]);
+         let start = place.offset
+-            + z * place.bytes_per_image
++            + slice * place.bytes_per_image
+             + y / bh * place.bytes_per_row
+             + x / bw * u64::from(copy.unit.bytes);
+         // SAFETY: the texture's creation checked that its texels lie in the buffer at its place,
+@@ -7853,8 +7928,8 @@ impl Texture {
  
      /// Of a texture over a Managed buffer that keeps a device copy ([`Buffer::new_texture`], in
      /// place or in an image of its own): the buffer, and the bytes of it its texels lie in, from
@@ -854,20 +905,63 @@ index 91d3610..909bc90 100644
 +    /// buffer. `None` for any other texture.
      pub(crate) fn over_device_copy(&self) -> Option<(Buffer, u64, u64)> {
          let inner = &self.inner;
-         let named = (inner.named.as_ref()).filter(|named| named.form != Form::Managed)?;
-         named.buffer.held().1?;
+         let named = inner.named.as_ref()?;
+@@ -7862,8 +7937,7 @@ impl Texture {
          let unit = inner.unit?;
-         let place = named.places[0];
-+        let last = named.places.last()?;
+         let place = named.place;
          let d = &inner.descriptor;
-         let rows = u64::from(d.height.max(1) - 1) * place.bytes_per_row;
+-        let rows = u64::from(d.height.max(1) - 1) * place.bytes_per_row;
 -        let span = rows + u64::from(d.width) * u64::from(unit.bytes);
-+        let slices = last.offset - place.offset;
-+        let span = slices + rows + u64::from(d.width) * u64::from(unit.bytes);
++        let span = named.span(unit, d);
          let bytes = Buffer::of(Arc::clone(&named.buffer), self.device.clone());
          let length = span.min(bytes.length().saturating_sub(place.offset));
          Some((bytes, place.offset, length))
-@@ -8269,10 +8343,22 @@ pub(crate) trait TextureObject {
+@@ -8405,10 +8479,14 @@ impl Texture {
+             Some(view) => Arc::clone(&view.parent),
+             None => Arc::clone(&self.inner),
+         };
+-        // A view names its parent's bytes: a texture over a buffer's, of one level and slice.
++        // A view names its parent's bytes: a texture over a buffer's, of one level, from the
++        // view's first slice.
+         let named = (inner.named.as_ref()).map(|named| Named {
+             buffer: named.buffer.clone(),
+-            place: named.place,
++            place: BytesPlace {
++                offset: named.place.offset + u64::from(slices.start) * named.place.bytes_per_image,
++                ..named.place
++            },
+             form: named.form,
+             owed: named.owed.clone(),
+         });
+@@ -8763,7 +8841,10 @@ impl Texture {
+             let [x, y, _] = region.origin.map(u64::from);
+             let [width, height, _] = region.size.map(u64::from);
+             let texel = u64::from(copy.unit.bytes);
+-            let start = place.offset + y * place.bytes_per_row + x * texel;
++            let start = place.offset
++                + u64::from(slice) * place.bytes_per_image
++                + y * place.bytes_per_row
++                + x * texel;
+             let span = (height - 1) * place.bytes_per_row + width * texel;
+             return named.buffer.did_modify_range(start, span);
+         }
+@@ -8843,12 +8924,10 @@ impl Texture {
+         if named.buffer.held().1.is_none() {
+             return Ok(());
+         }
+-        // Over a Managed buffer's device copy: its rows' span, from its first texel to its last.
++        // Over a Managed buffer's device copy: its rows' span, from its first texel to its last,
++        // every slice's.
+         let d = &inner.descriptor;
+-        let place = named.place;
+-        let span = u64::from(d.height - 1) * place.bytes_per_row
+-            + u64::from(d.width) * u64::from(unit.bytes);
+-        named.buffer.did_modify_range(place.offset, span)
++        (named.buffer).did_modify_range(named.place.offset, named.span(unit, d))
+     }
+ 
+     /// `getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:`: the image's bytes of
+@@ -10323,10 +10402,22 @@ pub(crate) trait TextureObject {
          named.buffer.held().1.map(|_| &named.buffer)
      }
  
@@ -892,30 +986,29 @@ index 91d3610..909bc90 100644
          let named = inner.named.as_ref()?;
          let Form::Copied(cause) = named.form else {
              return None;
-@@ -8282,9 +8368,12 @@ pub(crate) trait TextureObject {
+@@ -10336,9 +10427,9 @@ pub(crate) trait TextureObject {
          let d = &inner.descriptor;
          let (buffer, region) = named.region(unit, d)?;
          let (block, device_copy) = named.buffer.held();
 -        let end = place.offset
-+        let last = named.places.last()?;
-+        let end = last.offset
-             + u64::from(d.height - 1) * place.bytes_per_row
-             + u64::from(d.width) * u64::from(unit.bytes);
-+        let slices = named.places.len() as u32;
+-            + u64::from(d.height - 1) * place.bytes_per_row
+-            + u64::from(d.width) * u64::from(unit.bytes);
++        let end = place.offset + named.span(unit, d);
++        let slices = self::slices(d);
 +        let slice_bytes = u64::from(d.width) * u64::from(d.height) * u64::from(unit.bytes);
          let whole = named.buffer.span();
          let image = inner.imaged();
          let copy = OverCopy {
-@@ -8293,6 +8382,8 @@ pub(crate) trait TextureObject {
+@@ -10349,6 +10440,8 @@ pub(crate) trait TextureObject {
              aspects: image.aspects,
              buffer,
              region,
 +            slices,
-+            slice_stride: (named.places.get(1)).map_or(0, |next| next.offset - place.offset),
++            slice_stride: place.bytes_per_image,
              unit,
              range: (place.offset, end),
              memory: Span {
-@@ -8300,7 +8391,7 @@ pub(crate) trait TextureObject {
+@@ -10356,7 +10449,7 @@ pub(crate) trait TextureObject {
                  start: whole.start + place.offset,
                  end: whole.start + end,
              },
@@ -924,7 +1017,7 @@ index 91d3610..909bc90 100644
              shared: named.buffer.is_shared(),
              class: device_copy.is_none().then_some(block.memory.class),
              imported: device_copy.is_none() && block.memory.imported(),
-@@ -8565,6 +8656,34 @@ impl Buffer {
+@@ -10707,6 +10800,34 @@ impl Buffer {
          )
      }
  
@@ -959,7 +1052,7 @@ index 91d3610..909bc90 100644
      /// `newTextureWithDescriptor:offset:bytesPerRow:`, as [`Buffer::new_texture`] makes it, with
      /// the caller's `fence` around the save and write-back of a texture in place over host
      /// memory's import ([`RestoreFence`]). On that make alone the runtime calls the fence's
-@@ -9452,7 +9571,11 @@ pub(crate) struct OverCopy {
+@@ -11778,7 +11899,11 @@ pub(crate) struct OverCopy {
      pub(crate) aspects: vk::ImageAspectFlags,
      /// The `VkBuffer` of the bytes shaders reach: the block's, or a Managed buffer's device copy's.
      pub(crate) buffer: vk::Buffer,
@@ -971,7 +1064,7 @@ index 91d3610..909bc90 100644
      /// The texture's copy unit, which a copy back's regions take ([`copy_out::regions`]).
      pub(crate) unit: CopyUnit,
      /// The texels' bytes in the buffer, from its start: `start..end`.
-@@ -9479,6 +9602,19 @@ pub(crate) struct OverCopy {
+@@ -11810,6 +11935,19 @@ pub(crate) struct OverCopy {
      pub(crate) kind: OverCopyKind,
  }
  
@@ -992,10 +1085,10 @@ index 91d3610..909bc90 100644
      type Kept = Arc<TextureInner>;
  
 diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
-index 96bdc76..f299ae9 100644
+index 2ab40797..5e3efeab 100644
 --- a/crates/metal2vulkan/tests/api_signatures.tsv
 +++ b/crates/metal2vulkan/tests/api_signatures.tsv
-@@ -6161,6 +6161,7 @@ method	metal2vulkan-runtime::Buffer::contents	pub fn contents(&self) -> Option<N
+@@ -6270,6 +6270,7 @@ method	metal2vulkan-runtime::Buffer::contents	pub fn contents(&self) -> Option<N
  method	metal2vulkan-runtime::Buffer::did_modify_range	pub fn did_modify_range(&self, start: u64, length: u64) -> Result<(), Error>
  method	metal2vulkan-runtime::Buffer::gpu_address	pub fn gpu_address(&self) -> u64
  method	metal2vulkan-runtime::Buffer::length	pub fn length(&self) -> u64
@@ -1004,42 +1097,42 @@ index 96bdc76..f299ae9 100644
  method	metal2vulkan-runtime::Buffer::new_texture_fenced	pub fn new_texture_fenced(&self, descriptor: &TextureDescriptor, index: Option<u32>, offset: u64, bytes_per_row: u64, fence: &mut dyn RestoreFence) -> Result<Texture, Error>
  method	metal2vulkan-runtime::Buffer::new_texture_in_place	pub fn new_texture_in_place(&self, descriptor: &TextureDescriptor, index: Option<u32>, offset: u64, bytes_per_row: u64) -> Result<Texture, Error>
 diff --git a/docs/REFUSALS.md b/docs/REFUSALS.md
-index 277e22c..4349c1a 100644
+index 77a26c25..291fc379 100644
 --- a/docs/REFUSALS.md
 +++ b/docs/REFUSALS.md
-@@ -280,7 +280,7 @@ Columns:
+@@ -281,7 +281,7 @@ Columns:
+ | `YCbCrTargetExtent` | A texture of `RGB8_420_2P` held as its planes (`Buffer::new_ycbcr_texture`) of `RenderTarget` usage, or of Metal's unknown usage, whose width or... | every device (a public call's own check of its arguments) | `metal-measured`: the conformance case `ycbcr-plane-targets-odd-makes`, recorded on an Apple M3 Max, macOS 27.0.1: `newTextureWithDescriptor:iosurface:plane:` of `RGB8_420_2P` over a `420f` surface of 7 x 5, 7 x 4 and 8 x 5 returns nil with `MTLTextureUsageRenderTarget` beside `MTLTextureUsageShaderRead` and with `MTLTextureUsageUnknown`, and makes each with `MTLTextureUsageShaderRead` alone; an `RGB8_444_2P` texture of 7 x 5 is made with render-target usage | 1: `crates/metal2vulkan-runtime/src/texture.rs (new_ycbcr_texture)` | `-` |
  | `TextureCopyMismatch` | `BlitCommandEncoder::copy_from_texture` between textures of two pixel formats, or of two sample counts | every device (a public call's own check of its arguments) | `metal-documented`: Apple's page for the region copy, `copy(from:sourceSlice:sourceLevel:sourceOrigin:sourceSize:to:...:destinationOrigin:)`, on the destination texture: "The pixel format is the same as `sourceTexture`. The sample count is the same as `sourceTexture`." | 2: `crates/metal2vulkan-runtime/src/blit.rs (texel_texture_copy)`, `crates/metal2vulkan-runtime/src/blit.rs (texture_copy)` | `-` |
  | `AliasingCopy` | A blit copy between a texture placed in a heap (`Device::new_heap_texture`) and a resource whose memory meets the texture's, which the two then... | every device (a public call's own check of its arguments) | `metal-measured`: an Apple M3 Max, macOS 27.0.1, probe `overlapping_alias_copies.m` in the conformance crate: Metal's validation layer stops a copy between a buffer and a texture over its bytes in a placement heap, either way, and the region method between two textures over each other's bytes, over part of a level or all of it, with "blitting between aliasing resources is defined on a placement heap only when using a blit method copying entire texture surfaces, or when copying between buffers", and `copyFromTexture:toTexture:` between a heap texture and a linear texture over a heap buffer at its bytes with "blitting between aliasing resources is defined on a placement heap only when both textures are linear and have the same bufferBytesPerRow value"; with the layer off, each gives the source's bytes from before the copy | 3: `crates/metal2vulkan-runtime/src/blit.rs (buffer_copy)`, `crates/metal2vulkan-runtime/src/blit.rs (texture_copy)` (+1) | `-` |
- | `ManagedTextureBytes` | A Managed texture's bytes the device cannot copy in place (`Device::new_managed_texture`) | every device (a public call's own check of its arguments) | `ours`: a buffer-to-image copy reads a place only so laid out, and the consumer's bytes are the place the copy reads | 5: `crates/metal2vulkan-runtime/src/texture.rs (check_places)`, `crates/metal2vulkan-runtime/src/texture.rs (named)` (+2) | `-` |
--| `BufferTextureLayout` | A texture over a buffer (`Buffer::new_texture`) whose rows are not a whole number of texels apart or are closer than a row, whose offset is not a... | every device (a public call's own check of its arguments) | `ours`: a linear image and a copy read rows whole texels apart from a texel's start, and texels past the buffer would lie in memory it does not hold | 2: `crates/metal2vulkan-runtime/src/texture.rs (check_over)`, `crates/metal2vulkan-runtime/src/texture.rs (texel_texture)` | `-` |
-+| `BufferTextureLayout` | A texture over a buffer (`Buffer::new_texture`) whose rows are not a whole number of texels apart or are closer than a row, whose offset is not a... | every device (a public call's own check of its arguments) | `ours`: a linear image and a copy read rows whole texels apart from a texel's start, and texels past the buffer would lie in memory it does not hold | 3: `crates/metal2vulkan-runtime/src/texture.rs (check_linear_array)`, `crates/metal2vulkan-runtime/src/texture.rs (check_over)` (+1) | `-` |
+-| `BufferTextureLayout` | A texture over a buffer (`Buffer::new_texture`) whose rows are not a whole number of texels apart or are closer than a row, whose offset is not a... | every device (a public call's own check of its arguments) | `ours`: a linear image and a copy read rows whole texels apart from a texel's start, and texels past the buffer would lie in memory it does not hold | 2: `crates/metal2vulkan-runtime/src/texture.rs (over_rows)`, `crates/metal2vulkan-runtime/src/texture.rs (texel_texture)` | `-` |
++| `BufferTextureLayout` | A texture over a buffer (`Buffer::new_texture`) whose rows are not a whole number of texels apart or are closer than a row, whose offset is not a... | every device (a public call's own check of its arguments) | `ours`: a linear image and a copy read rows whole texels apart from a texel's start, and texels past the buffer would lie in memory it does not hold | 3: `crates/metal2vulkan-runtime/src/texture.rs (check_linear_array)`, `crates/metal2vulkan-runtime/src/texture.rs (over_rows)` (+1) | `-` |
+ | `BufferTextureFormat` | A texture over a buffer of a compressed, depth or stencil pixel format, `class` naming which | every device (a public call's own check of its arguments) | `metal-documented`: Apple's page for `makeTexture(descriptor:offset:bytesPerRow:)`, as fetched on 2026-12-15: its table of the descriptor values a linear texture takes gives the pixel format as "Any ordinary or packed color MTLPixelFormat, except MTLPixelFormat.gbgr422 and MTLPixelFormat.bgrg422"; the SDK header's comment on `newTextureWithDescriptor:offset:bytesPerRow:` names no format. For the tiled form, which is not in Metal's public headers, measured on an AMD Radeon Pro 5300M and an Intel UHD Graphics 630, macOS 26.7.1, `probes/linear_texture_pitches.m`'s `tiledfmt` in the conformance crate: Metal's API validation ends the make of `BC1_RGBA`, `Depth32Float`, `Depth16Unorm` and `Stencil8` over a Shared buffer with "Textures with compressed pixel formats cannot be created from a buffer and must be created as a standalone texture.", and the same with "depth" and "stencil"; with the validation layer off, Metal makes the `BC1_RGBA` texture, and the depth and stencil ones of a Private descriptor | 1: `crates/metal2vulkan-runtime/src/texture.rs (over_format)` | `-` |
  | `TextureNotInPlace` | A texture over a buffer asked of `Buffer::new_texture_in_place` that `Buffer::new_texture` would make as the counted copy, an image of its own... | every device (a public call's own check of its arguments) | `ours`: the call makes a texture in place or none, so that the consumer keeps the bytes in a texture of its own where the device's linear image does not take them | 2: `crates/metal2vulkan-runtime/src/texture.rs (texture_answered, 2 sites)` | `-` |
- | `RestoreFenceRefused` | A texture in place over host memory's import whose make the caller's `RestoreFence` refused | every device (a public call's own check of its arguments) | `ours`: the caller's own fence refuses its own make; Metal has no span to fence | 1: `crates/metal2vulkan-runtime/src/texture.rs (texture_answered)` | `-` |
- | `TextureBufferAlignment` | A texture buffer (`MTLTextureTypeTextureBuffer`) over a buffer (`Buffer::new_texture`) whose offset is not a multiple of the device's minimum... | every device (a public call's own check of its arguments) | `metal-documented`: `MTLDevice.h`: `minimumTextureBufferAlignmentForPixelFormat:` "Returns the minimum alignment required for offset and rowBytes when creating a texture buffer from a buffer" | 1: `crates/metal2vulkan-runtime/src/texture.rs (texel_texture)` | `-` |
-@@ -365,7 +365,7 @@ Columns:
- | `TextureBytes` | `Texture::replace_region`, `Texture::get_bytes`, a Managed texture's places or a blit copy between a buffer and a texture... | every device (a public call's own check of its arguments) | `ours`: no copy between such an image and bytes is built | 6: `crates/metal2vulkan-runtime/src/blit.rs (buffer_copy)`, `crates/metal2vulkan-runtime/src/blit.rs (with_option)` (+4) | `-` |
+ | `TiledTextureNotShared` | A tiled texture (`Buffer::new_tiled_texture`) over a Private buffer, or a Managed buffer with a device copy (`Device::new_managed_buffer` without... | every device (a public call's own check of its arguments) | `metal-measured`: an AMD Radeon Pro 5300M and an Intel UHD Graphics 630, macOS 26.7.1, `probes/linear_texture_pitches.m` in the conformance crate: nil over a Private buffer on both devices, and over a Managed buffer on the 5300M, which keeps a device copy; the UHD 630, whose memory is unified, makes one over a Managed buffer | 1: `crates/metal2vulkan-runtime/src/texture.rs (new_tiled_texture)` | `-` |
+@@ -367,7 +367,7 @@ Columns:
+ | `TextureBytes` | `Texture::replace_region`, `Texture::get_bytes` or a blit copy between a buffer and a texture (`BlitCommandEncoder::copy_from_buffer`) of bytes... | every device (a public call's own check of its arguments) | `ours`: no copy between such an image and bytes is built | 5: `crates/metal2vulkan-runtime/src/blit.rs (buffer_copy)`, `crates/metal2vulkan-runtime/src/blit.rs (with_option)` (+3) | `-` |
  | `TextureCopy` | `BlitCommandEncoder::copy_from_texture` that the floor's `vkCmdCopyImage` does not make | every device (a public call's own check of its arguments) | `ours`: Vulkan 1.3 copies none of these with one command; each is built when a replay stream makes one | 1: `crates/metal2vulkan-runtime/src/blit.rs (texture_copy)` | `-` |
  | `OverlappingCopy` | A blit copy whose source and destination share memory where no copy command orders it as from the source before the copy, which Metal leaves... | every device (a public call's own check of its arguments) | `ours`: no copy command reads bytes it writes, `VUID-vkCmdCopyImage-pRegions-00124` and its twins, and the device's layout of two heap textures leaves no cut; rows of two pitches that cross are built, in an order of rows from where they cross, when a replay stream or a walk counts one; the whole level between two heap textures is built through an image of the runtime's, counted, when a guest's run counts one | 2: `crates/metal2vulkan-runtime/src/blit.rs (buffer_copy)`, `crates/metal2vulkan-runtime/src/blit.rs (copy_from_texture)` | `-` |
--| `TextureOverBuffer` | A texture over a buffer (`Buffer::new_texture`) the runtime does not make | every device (a public call's own check of its arguments) | `ours`: the in-place linear image and the copy form take one 2D color image, and a texture buffer's view the texel-buffer offset alignment of Vulkan 1.3 | 7: `crates/metal2vulkan-runtime/src/texture.rs (check_over)`, `crates/metal2vulkan-runtime/src/texture.rs (error)` (+5) | `-` |
-+| `TextureOverBuffer` | A texture over a buffer (`Buffer::new_texture`) the runtime does not make | every device (a public call's own check of its arguments) | `ours`: the in-place linear image takes one 2D color image, the copy form that or a 2D array, and a texture buffer's view the texel-buffer offset alignment of Vulkan 1.3 | 9: `crates/metal2vulkan-runtime/src/texture.rs (check_linear_array)`, `crates/metal2vulkan-runtime/src/texture.rs (check_over)` (+7) | `-` |
+-| `TextureOverBuffer` | A texture over a buffer (`Buffer::new_texture`) the runtime does not make | every device (a public call's own check of its arguments) | `ours`: the in-place linear image and the copy form take one 2D color image, and a texture buffer's view the texel-buffer offset alignment of Vulkan 1.3 | 7: `crates/metal2vulkan-runtime/src/texture.rs (error)`, `crates/metal2vulkan-runtime/src/texture.rs (new_ycbcr_texture)` (+5) | `-` |
++| `TextureOverBuffer` | A texture over a buffer (`Buffer::new_texture`) the runtime does not make | every device (a public call's own check of its arguments) | `ours`: the in-place linear image takes one 2D color image, the copy form that or a 2D array, and a texture buffer's view the texel-buffer offset alignment of Vulkan 1.3 | 9: `crates/metal2vulkan-runtime/src/texture.rs (check_linear_array)`, `crates/metal2vulkan-runtime/src/texture.rs (error)` (+7) | `-` |
  | `HeapTexture` | A heap texture the runtime does not place (`Device::new_heap_texture`, `Device::new_heap_texture_for_views` and `Device::heap_texture_size_and_align`) | every device (a public call's own check of its arguments) | `ours`: heap textures are built for Private and Shared heaps of placeable images | 2: `crates/metal2vulkan-runtime/src/texture.rs (heap_fit)`, `crates/metal2vulkan-runtime/src/texture.rs (heap_source)` | `-` |
  | `SurfaceUsage` | A plane of a Direct3D 11 texture's import (`Device::import_d3d11_surface`, on Windows) whose texture's uses ask an image usage the texture's bind... | at the device's limit | `device`: the import's image format query and the texture's bind flags | 2: `crates/metal2vulkan-runtime/src/d3d11.rs (d3d11_plane_form)`, `crates/metal2vulkan-runtime/src/texture.rs (surface_texture)` | `-` |
  | `D3d11SurfaceBuffer` | The buffer of a surface of Direct3D 11 textures (`Surface::buffer` of `Device::import_d3d11_surface`'s, a Windows host's) | every device (a public call's own check of its arguments) | `ours`: each plane is a Direct3D 11 texture of its own, imported into memory of its own as an optimal image, so no one memory holds the picture's bytes for a buffer | 1: `crates/metal2vulkan-runtime/src/surface.rs (buffer)` | `-` |
-@@ -588,7 +588,7 @@ Each refusal's sites, with the function that builds it.
+@@ -591,7 +591,7 @@ Each refusal's sites, with the function that builds it.
+ - `rt:Refusal::YCbCrTargetExtent`: `crates/metal2vulkan-runtime/src/texture.rs (new_ycbcr_texture)`
  - `rt:Refusal::TextureCopyMismatch`: `crates/metal2vulkan-runtime/src/blit.rs (texel_texture_copy)`; `crates/metal2vulkan-runtime/src/blit.rs (texture_copy)`
  - `rt:Refusal::AliasingCopy`: `crates/metal2vulkan-runtime/src/blit.rs (buffer_copy)`; `crates/metal2vulkan-runtime/src/blit.rs (texture_copy)`; `crates/metal2vulkan-runtime/src/blit/samples.rs (check)`
- - `rt:Refusal::ManagedTextureBytes`: `crates/metal2vulkan-runtime/src/texture.rs (check_places)`; `crates/metal2vulkan-runtime/src/texture.rs (named)`; `crates/metal2vulkan-runtime/src/texture.rs (named_host)`; `crates/metal2vulkan-runtime/src/texture.rs (upload_region, 2 sites)`
--- `rt:Refusal::BufferTextureLayout`: `crates/metal2vulkan-runtime/src/texture.rs (check_over)`; `crates/metal2vulkan-runtime/src/texture.rs (texel_texture)`
-+- `rt:Refusal::BufferTextureLayout`: `crates/metal2vulkan-runtime/src/texture.rs (check_linear_array)`; `crates/metal2vulkan-runtime/src/texture.rs (check_over)`; `crates/metal2vulkan-runtime/src/texture.rs (texel_texture)`
+-- `rt:Refusal::BufferTextureLayout`: `crates/metal2vulkan-runtime/src/texture.rs (over_rows)`; `crates/metal2vulkan-runtime/src/texture.rs (texel_texture)`
++- `rt:Refusal::BufferTextureLayout`: `crates/metal2vulkan-runtime/src/texture.rs (check_linear_array)`; `crates/metal2vulkan-runtime/src/texture.rs (over_rows)`; `crates/metal2vulkan-runtime/src/texture.rs (texel_texture)`
+ - `rt:Refusal::BufferTextureFormat`: `crates/metal2vulkan-runtime/src/texture.rs (over_format)`
  - `rt:Refusal::TextureNotInPlace`: `crates/metal2vulkan-runtime/src/texture.rs (texture_answered, 2 sites)`
- - `rt:Refusal::RestoreFenceRefused`: `crates/metal2vulkan-runtime/src/texture.rs (texture_answered)`
- - `rt:Refusal::TextureBufferAlignment`: `crates/metal2vulkan-runtime/src/texture.rs (texel_texture)`
-@@ -663,7 +663,7 @@ Each refusal's sites, with the function that builds it.
- - `rt:Gap::TextureBytes`: `crates/metal2vulkan-runtime/src/blit.rs (buffer_copy)`; `crates/metal2vulkan-runtime/src/blit.rs (with_option)`; `crates/metal2vulkan-runtime/src/blit/samples.rs (aspect)`; `crates/metal2vulkan-runtime/src/blit/samples.rs (check)`; `crates/metal2vulkan-runtime/src/texture.rs (check_places)`; `crates/metal2vulkan-runtime/src/texture.rs (copy)`
+ - `rt:Refusal::TiledTextureNotShared`: `crates/metal2vulkan-runtime/src/texture.rs (new_tiled_texture)`
+@@ -667,7 +667,7 @@ Each refusal's sites, with the function that builds it.
+ - `rt:Gap::TextureBytes`: `crates/metal2vulkan-runtime/src/blit.rs (buffer_copy)`; `crates/metal2vulkan-runtime/src/blit.rs (with_option)`; `crates/metal2vulkan-runtime/src/blit/samples.rs (aspect)`; `crates/metal2vulkan-runtime/src/blit/samples.rs (check)`; `crates/metal2vulkan-runtime/src/texture.rs (copy)`
  - `rt:Gap::TextureCopy`: `crates/metal2vulkan-runtime/src/blit.rs (texture_copy)`
  - `rt:Gap::OverlappingCopy`: `crates/metal2vulkan-runtime/src/blit.rs (buffer_copy)`; `crates/metal2vulkan-runtime/src/blit.rs (copy_from_texture)`
--- `rt:Gap::TextureOverBuffer`: `crates/metal2vulkan-runtime/src/texture.rs (check_over)`; `crates/metal2vulkan-runtime/src/texture.rs (error)`; `crates/metal2vulkan-runtime/src/texture.rs (new_ycbcr_texture)`; `crates/metal2vulkan-runtime/src/texture.rs (over_texel)`; `crates/metal2vulkan-runtime/src/texture.rs (over_two_planes)`; `crates/metal2vulkan-runtime/src/texture.rs (texel_texture)`; `crates/metal2vulkan-runtime/src/texture.rs (texture_answered)`
-+- `rt:Gap::TextureOverBuffer`: `crates/metal2vulkan-runtime/src/texture.rs (check_linear_array)`; `crates/metal2vulkan-runtime/src/texture.rs (check_over)`; `crates/metal2vulkan-runtime/src/texture.rs (error)`; `crates/metal2vulkan-runtime/src/texture.rs (new_ycbcr_texture)`; `crates/metal2vulkan-runtime/src/texture.rs (over_slice_texel)`; `crates/metal2vulkan-runtime/src/texture.rs (over_texel)`; `crates/metal2vulkan-runtime/src/texture.rs (over_two_planes)`; `crates/metal2vulkan-runtime/src/texture.rs (texel_texture)`; `crates/metal2vulkan-runtime/src/texture.rs (texture_answered)`
+-- `rt:Gap::TextureOverBuffer`: `crates/metal2vulkan-runtime/src/texture.rs (error)`; `crates/metal2vulkan-runtime/src/texture.rs (new_ycbcr_texture)`; `crates/metal2vulkan-runtime/src/texture.rs (over_rows)`; `crates/metal2vulkan-runtime/src/texture.rs (over_texel)`; `crates/metal2vulkan-runtime/src/texture.rs (over_two_planes)`; `crates/metal2vulkan-runtime/src/texture.rs (texel_texture)`; `crates/metal2vulkan-runtime/src/texture.rs (texture_answered)`
++- `rt:Gap::TextureOverBuffer`: `crates/metal2vulkan-runtime/src/texture.rs (check_linear_array)`; `crates/metal2vulkan-runtime/src/texture.rs (error)`; `crates/metal2vulkan-runtime/src/texture.rs (new_ycbcr_texture)`; `crates/metal2vulkan-runtime/src/texture.rs (over_rows)`; `crates/metal2vulkan-runtime/src/texture.rs (over_slice_texel)`; `crates/metal2vulkan-runtime/src/texture.rs (over_texel)`; `crates/metal2vulkan-runtime/src/texture.rs (over_two_planes)`; `crates/metal2vulkan-runtime/src/texture.rs (texel_texture)`; `crates/metal2vulkan-runtime/src/texture.rs (texture_answered)`
  - `rt:Gap::HeapTexture`: `crates/metal2vulkan-runtime/src/texture.rs (heap_fit)`; `crates/metal2vulkan-runtime/src/texture.rs (heap_source)`
  - `rt:Gap::SurfaceUsage`: `crates/metal2vulkan-runtime/src/d3d11.rs (d3d11_plane_form)`; `crates/metal2vulkan-runtime/src/texture.rs (surface_texture)`
  - `rt:Gap::D3d11SurfaceBuffer`: `crates/metal2vulkan-runtime/src/surface.rs (buffer)`

@@ -14,7 +14,7 @@ apart, and each load reads its own member's pointers.
 
 ---
 diff --git a/crates/metal2vulkan/src/memory/provenance.rs b/crates/metal2vulkan/src/memory/provenance.rs
-index 77a1af290..d6e2625e8 100644
+index 77a1af29..d6e2625e 100644
 --- a/crates/metal2vulkan/src/memory/provenance.rs
 +++ b/crates/metal2vulkan/src/memory/provenance.rs
 @@ -3193,7 +3193,7 @@ impl Walk<'_, '_> {
@@ -94,7 +94,7 @@ index 77a1af290..d6e2625e8 100644
                                  Some(t) => Slot::At(t),
                                  None => continue,
 diff --git a/crates/metal2vulkan/src/memory/provenance/cells.rs b/crates/metal2vulkan/src/memory/provenance/cells.rs
-index 756dd92e7..63a4fd985 100644
+index 756dd92e..63a4fd98 100644
 --- a/crates/metal2vulkan/src/memory/provenance/cells.rs
 +++ b/crates/metal2vulkan/src/memory/provenance/cells.rs
 @@ -7,9 +7,12 @@
@@ -388,10 +388,10 @@ index 756dd92e7..63a4fd985 100644
                      if u.wild.replace(ty).is_some_and(|t| t != ty) {
                          u.open = true;
 diff --git a/crates/metal2vulkan/src/tests/engine_pointer_cells.rs b/crates/metal2vulkan/src/tests/engine_pointer_cells.rs
-index 81700384e..d7896afbc 100644
+index b844b2fc..4e6cd2ba 100644
 --- a/crates/metal2vulkan/src/tests/engine_pointer_cells.rs
 +++ b/crates/metal2vulkan/src/tests/engine_pointer_cells.rs
-@@ -482,6 +482,73 @@ declare void @air.write_texture_2d.i16.v4f16(ptr addrspace(1), <2 x i16>, <4 x h
+@@ -473,6 +473,73 @@ declare void @air.write_texture_2d.i16.v4f16(ptr addrspace(1), <2 x i16>, <4 x h
      }
  }
  
@@ -463,5 +463,5 @@ index 81700384e..d7896afbc 100644
 +}
 +
  /// A pointer slot also read as an integer is an open cell: its pointer is a guest address, the
- /// buffer's device address under the identity domains, with no root table.
+ /// buffer's device address under the identity domains.
  #[test]

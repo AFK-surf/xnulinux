@@ -71,9 +71,13 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
   it is finished, so where a frame takes longer than the display's period each is still shown.
 - Every new texture was zeroed by the GPU ahead of its first use: 100 MB a frame in WindowServer at 3024x1964, most of
   them targets that their first pass clears or does not load. `patches/metal2vulkan/0008` leaves it to that pass.
-- A video's picture is a `420v` or `420f` surface opened as one texture of its two planes (`patches/metal2vulkan/0009`).
+- WindowServer's blends read the pass's own attachment (`[[color(n)]]`). metal2vulkan reads its tile image, or goes through
+  the attachment feedback loop, only where the device lists `VK_EXT_attachment_feedback_loop_dynamic_state` too, which
+  Mesa's Honeykrisp does not (25.2.8). `patches/metal2vulkan/0011` does without that one, so the tile reads of
+  `gpu/honeykrisp/patches` stay.
+- A video's picture is a `420v` or `420f` surface opened as one texture of its two planes.
 - A 2D array over a buffer (`newLinearTextureWithDescriptor:offset:bytesPerRow:bytesPerImage:`) is an image of its own,
-  which the runtime copies the slices into and back (`patches/metal2vulkan/0011`): Vulkan lays the layers of a linear
+  which the runtime copies the slices into and back (`patches/metal2vulkan/0010`): Vulkan lays the layers of a linear
   image out at the driver's own pitch.
 - Not there: indirect command buffers, whose creation answers nil, so no kernel encodes one either. A pipeline state in
   an argument buffer has no other use, and is not written there; the pipeline of a kernel that encodes with one fails

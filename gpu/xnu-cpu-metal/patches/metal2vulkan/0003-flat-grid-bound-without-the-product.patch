@@ -10,7 +10,7 @@ against 2^32 divided by the threadgroup size, the same answer without the produc
 
 ---
 diff --git a/crates/metal2vulkan/src/lower/dispatch.rs b/crates/metal2vulkan/src/lower/dispatch.rs
-index 9276c9cba..65566ffa1 100644
+index 9276c9cb..65566ffa 100644
 --- a/crates/metal2vulkan/src/lower/dispatch.rs
 +++ b/crates/metal2vulkan/src/lower/dispatch.rs
 @@ -2041,17 +2041,20 @@ impl KernelDecl {

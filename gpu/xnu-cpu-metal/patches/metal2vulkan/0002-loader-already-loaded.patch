@@ -10,10 +10,10 @@ dlsym, which do not wait.
 
 ---
 diff --git a/crates/metal2vulkan-runtime/src/instance.rs b/crates/metal2vulkan-runtime/src/instance.rs
-index 5ebe3c1ae..5b72c6d3e 100644
+index 68a1d3b5..75efa2a4 100644
 --- a/crates/metal2vulkan-runtime/src/instance.rs
 +++ b/crates/metal2vulkan-runtime/src/instance.rs
-@@ -209,7 +209,8 @@ const LOADER_NAMES: &[&str] = if cfg!(windows) {
+@@ -215,7 +215,8 @@ const LOADER_NAMES: &[&str] = if cfg!(windows) {
  };
  
  /// The Vulkan loader: the library at `path` where one is given, else the first of
@@ -23,7 +23,7 @@ index 5ebe3c1ae..5b72c6d3e 100644
  /// first name's where none loads.
  ///
  /// # Safety
-@@ -218,7 +219,13 @@ const LOADER_NAMES: &[&str] = if cfg!(windows) {
+@@ -224,7 +225,13 @@ const LOADER_NAMES: &[&str] = if cfg!(windows) {
  unsafe fn load(path: Option<&Path>) -> Result<ash::Entry, ash::LoadingError> {
      // SAFETY: the library is the caller's loader, or the system's under a loader's standard name;
      // loading a loader runs its initialisation and nothing else.
@@ -38,7 +38,7 @@ index 5ebe3c1ae..5b72c6d3e 100644
      match path {
          Some(path) => from(path.as_os_str()),
          None => from(LOADER_NAMES[0].as_ref()).or_else(|first| {
-@@ -229,6 +236,33 @@ unsafe fn load(path: Option<&Path>) -> Result<ash::Entry, ash::LoadingError> {
+@@ -235,6 +242,33 @@ unsafe fn load(path: Option<&Path>) -> Result<ash::Entry, ash::LoadingError> {
      }
  }
  

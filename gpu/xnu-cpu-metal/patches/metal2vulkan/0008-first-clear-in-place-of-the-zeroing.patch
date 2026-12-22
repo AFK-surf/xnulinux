@@ -12,10 +12,10 @@ nothing. Without the option nothing changes.
 
 ---
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 79e32216a..64c1ba72f 100644
+index 33bed424..b55d2101 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -314,6 +314,8 @@ pub(crate) struct Core {
+@@ -340,6 +340,8 @@ pub(crate) struct Core {
      pub(crate) linear_attachments: bool,
      /// [`DeviceOptions::linear_bytes_kept`].
      pub(crate) linear_bytes_kept: bool,
@@ -24,7 +24,7 @@ index 79e32216a..64c1ba72f 100644
      /// The depth and stencil resolve modes a render pass may resolve by.
      pub(crate) resolve_modes: ResolveModes,
      /// `VK_EXT_sample_locations`' commands and sample counts, where device creation enabled it
-@@ -634,6 +636,13 @@ pub struct DeviceOptions {
+@@ -737,6 +739,13 @@ pub struct DeviceOptions {
      /// make neither copies the bytes under it nor waits for the GPU. False, the default, takes
      /// what Vulkan guarantees: the save and the write-back in the make, and the device's own pitch.
      pub linear_bytes_kept: bool,
@@ -38,7 +38,7 @@ index 79e32216a..64c1ba72f 100644
      /// For the device tests: what the block-maker thread does with the internals asked of it,
      /// from its first work on.
      #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-@@ -1114,6 +1123,7 @@ impl Device {
+@@ -1261,6 +1270,7 @@ impl Device {
              linear_attachments: (capabilities.features.linear_attachment).linear_color_attachment
                  == vk::TRUE,
              linear_bytes_kept: options.linear_bytes_kept,
@@ -47,10 +47,10 @@ index 79e32216a..64c1ba72f 100644
              sample_locations,
              max_block_len,
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 8e04dfae1..97f1fbd15 100644
+index b05ca5df..b83dc431 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -1340,6 +1340,14 @@ fn begin(
+@@ -1569,6 +1569,14 @@ fn begin(
          building.wrote_host();
      }
      building.overs_after(overs_after(), false);
@@ -64,14 +64,14 @@ index 8e04dfae1..97f1fbd15 100644
 +    }
      building.count(Metric::Passes);
      let earlier = [memory_barrier(Reach::Commands)];
-     let mut away: Vec<vk::ImageMemoryBarrier2> = (pass.targets())
+     let mut away = InlineBarriers::new();
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 6a1eb3192..9d03e2a19 100644
+index 0eb028f7..4b7ba341 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -717,6 +717,9 @@ pub(crate) struct Image {
+@@ -1036,6 +1036,9 @@ pub(crate) struct Image {
      /// How the move home zeroes it, for an image the runtime places for a texture of its own
-     /// (`Source::Plain` and `Source::Managed`); `None` for every other image.
+     /// (`Source::Plain`); `None` for every other image.
      zero: Option<Zero>,
 +    /// A pass encoded before the move home clears every texel of it, or does not care for them:
 +    /// its zeroing would then be for nothing ([`clears_first`](Self::clears_first)).
@@ -79,7 +79,7 @@ index 6a1eb3192..9d03e2a19 100644
      /// The mark of the last release of a texture over it, its own or a view's ([`TextureInner`]'s
      /// drop): what the work that could reach it through their views and set 1 had committed by
      /// then. Its release waits for that, not for the commits made by the time its last holder,
-@@ -884,8 +887,9 @@ enum Under {
+@@ -1286,8 +1289,9 @@ enum Under {
  /// texel of every subresource.
  #[derive(Clone, Copy)]
  pub(crate) enum Zero {
@@ -91,7 +91,7 @@ index 6a1eb3192..9d03e2a19 100644
      /// A depth-stencil clear (`vkCmdClearDepthStencilImage`) of every aspect, level and layer,
      /// to depth 0 and stencil 0.
      DepthStencil,
-@@ -918,7 +922,13 @@ impl Zero {
+@@ -1320,7 +1324,13 @@ impl Zero {
                  layers: shape.layers,
                  volume: shape.image_type == vk::ImageType::TYPE_3D,
              },
@@ -106,7 +106,7 @@ index 6a1eb3192..9d03e2a19 100644
          }
      }
  }
-@@ -1021,7 +1031,7 @@ impl Zeroing {
+@@ -1426,7 +1436,7 @@ impl Zeroing {
          // usage, which its format query checked.
          unsafe {
              match self.zero {
@@ -115,7 +115,7 @@ index 6a1eb3192..9d03e2a19 100644
                      command,
                      self.image,
                      layout,
-@@ -1175,7 +1185,8 @@ impl Image {
+@@ -1570,7 +1580,8 @@ impl Image {
              .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
              .image(self.image)
              .subresource_range(whole(self.aspects));
@@ -125,7 +125,7 @@ index 6a1eb3192..9d03e2a19 100644
              let first = barrier
                  .src_stage_mask(vk::PipelineStageFlags2::NONE)
                  .src_access_mask(vk::AccessFlags2::NONE)
-@@ -1296,6 +1307,18 @@ impl Image {
+@@ -1692,6 +1703,18 @@ impl Image {
          })
      }
  
@@ -144,7 +144,7 @@ index 6a1eb3192..9d03e2a19 100644
      /// Whether its move home copies from the zero source ([`Zero::Copy`]).
      pub(crate) fn copies_zeros(&self) -> bool {
          matches!(self.zero, Some(Zero::Copy { .. }))
-@@ -1377,6 +1400,7 @@ impl Image {
+@@ -1777,6 +1800,7 @@ impl Image {
              first: vk::ImageLayout::UNDEFINED,
              homed: AtomicBool::new(false),
              released: Mutex::new(None),
@@ -152,7 +152,7 @@ index 6a1eb3192..9d03e2a19 100644
              zero: None,
              imported: None,
              drawable: None,
-@@ -2106,6 +2130,7 @@ impl Device {
+@@ -2621,6 +2645,7 @@ impl Device {
              // No move home until the consumer acquires it.
              homed: AtomicBool::new(true),
              released: Mutex::new(None),
@@ -160,7 +160,7 @@ index 6a1eb3192..9d03e2a19 100644
              imported: None,
              zero: None,
              drawable: Some(Drawable {
-@@ -2555,6 +2580,7 @@ impl Device {
+@@ -3099,6 +3124,7 @@ impl Device {
              // Unmoved, it owes the uploads no move (`crate::alias`).
              homed: AtomicBool::new(unmoved),
              released: Mutex::new(None),
@@ -168,7 +168,7 @@ index 6a1eb3192..9d03e2a19 100644
              zero,
              drawable: None,
              plane,
-@@ -4605,6 +4631,7 @@ fn second_plane(
+@@ -5854,6 +5880,7 @@ fn second_plane(
          first: vk::ImageLayout::UNDEFINED,
          homed: AtomicBool::new(false),
          released: Mutex::new(None),
@@ -176,7 +176,7 @@ index 6a1eb3192..9d03e2a19 100644
          zero: zeroed.then(|| Zero::of(plan, d.mipmap_level_count, shape)),
          imported: None,
          drawable: None,
-@@ -7052,6 +7079,15 @@ pub(crate) trait TextureObject {
+@@ -8990,6 +9017,15 @@ pub(crate) trait TextureObject {
          Arc::ptr_eq(&self.object().core, core)
      }
  
@@ -192,7 +192,7 @@ index 6a1eb3192..9d03e2a19 100644
      /// Whether it is of `Memoryless` storage, a command that uses which plain Metal fails its
      /// command buffer for
      /// ([`CommandBufferError::InvalidResource`](crate::CommandBufferError::InvalidResource)).
-@@ -9638,6 +9674,7 @@ impl Device {
+@@ -11971,6 +12007,7 @@ impl Device {
              // (`Image::handed`). An exported one's is its making's (`Image::making_move`).
              homed: AtomicBool::new(general),
              released: Mutex::new(None),
