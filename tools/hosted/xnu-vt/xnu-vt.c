@@ -16,6 +16,7 @@
 #include <linux/input.h>
 #include <linux/kd.h>
 #include <linux/vt.h>
+#include <math.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -24,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/signalfd.h>
@@ -51,7 +53,16 @@ static void die(const char *fmt, ...)
 
 struct rec { uint16_t type, code; int32_t value; } __attribute__((packed));
 
-struct dev { int fd; char name[24]; int abs_min[2], abs_max[2], hires[2]; };
+/* touchpad: a multi-touch pad (a MacBook's): one finger moves the pointer, two scroll, a press is a click (with two
+ * fingers on the pad, the right button), and a tap of two fingers is the right button too. res: its units a millimetre;
+ * last: where the finger was, have: whether last is of this touch; fingers: how many are on it; button: the one its
+ * press sent; touch: when the touch began (seconds), most: the most fingers it had, travel: how far they went (mm),
+ * pressed: whether it pressed the pad. */
+struct dev {
+    int fd; char name[24]; int abs_min[2], abs_max[2], hires[2];
+    int touchpad, res[2], last[2], have[2], fingers, button, most, pressed;
+    double touch, travel;
+};
 
 static int tty = -1, drm = -1, input = -1, old_kbmode = K_UNICODE, vt_num;
 struct fb_tail { uint64_t seq; uint32_t width, height; };
@@ -100,11 +111,14 @@ static uint64_t now_us(void)
     return (uint64_t)t.tv_sec * 1000000 + (uint64_t)t.tv_nsec / 1000;
 }
 
+static int clicked;   /* the records not yet sent press or release a button */
+
 static void put(uint16_t type, uint16_t code, int32_t value)
 {
     if (nout == (int)(sizeof out / sizeof out[0]))
         die("more than %d input records without a report end", nout);
     out[nout++] = (struct rec){type, code, value};
+    clicked |= type == EV_KEY && code >= BTN_LEFT && code <= BTN_MIDDLE;
 }
 
 static void flush_input(void)
@@ -133,6 +147,9 @@ static void release_keys(void)
 
 /* Keyboards, mice and absolute pointers not open yet (at the VT's start, and those plugged in later); a device with
  * only a power or lid key stays with the system. */
+static char refused[MAX_DEV][sizeof devs[0].name];
+static int nrefused;
+
 static void open_devices(void)
 {
     DIR *d = opendir("/dev/input");
@@ -147,14 +164,20 @@ static void open_devices(void)
             continue;
         for (int i = 0; i < ndev; i++)
             open_already |= !strcmp(devs[i].name, e->d_name);
+        for (int i = 0; i < nrefused; i++)
+            open_already |= !strcmp(refused[i], e->d_name);
         if (open_already)
             continue;
         snprintf(path, sizeof path, "/dev/input/%s", e->d_name);
         int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0 && errno == ENOENT)
             continue;
-        if (fd < 0)
-            die("%s: %s", path, strerror(errno));
+        if (fd < 0) {   /* a device whose driver refuses an open (EPIPE from one of a MacBook's under Asahi) stays the system's */
+            fprintf(stderr, "xnu-vt: %s: %s: left to the system\n", path, strerror(errno));
+            if (nrefused < MAX_DEV)
+                strcpy(refused[nrefused++], e->d_name);   /* asked once: the scan each second does not ask again */
+            continue;
+        }
         ioctl(fd, EVIOCGBIT(0, sizeof ev), ev);
         ioctl(fd, EVIOCGBIT(EV_KEY, sizeof key), key);
         ioctl(fd, EVIOCGBIT(EV_REL, sizeof rel), rel);
@@ -162,34 +185,57 @@ static void open_devices(void)
         int keyboard = BIT(ev, EV_KEY) && BIT(key, KEY_A) && BIT(key, KEY_ENTER);
         int mouse = BIT(ev, EV_REL) && BIT(rel, REL_X) && BIT(key, BTN_LEFT);
         int tablet = BIT(ev, EV_ABS) && BIT(abs, ABS_X) && BIT(abs, ABS_Y) && BIT(key, BTN_LEFT) && !BIT(abs, ABS_MT_SLOT);
-        if (!keyboard && !mouse && !tablet) {
+        int touchpad = BIT(ev, EV_ABS) && BIT(abs, ABS_X) && BIT(abs, ABS_Y) && BIT(key, BTN_LEFT) && BIT(abs, ABS_MT_SLOT) &&
+            BIT(key, BTN_TOUCH);
+        if (!keyboard && !mouse && !tablet && !touchpad) {
             close(fd);
             continue;
         }
         struct dev *v = &devs[ndev];
-        v->fd = fd;
+        *v = (struct dev){.fd = fd, .touchpad = touchpad};
         strcpy(v->name, e->d_name);
         v->hires[0] = BIT(rel, REL_WHEEL_HI_RES);
         v->hires[1] = BIT(rel, REL_HWHEEL_HI_RES);
-        for (int a = 0; a < 2 && tablet; a++) {
+        for (int a = 0; a < 2 && (tablet || touchpad); a++) {
             struct input_absinfo info;
             if (ioctl(fd, EVIOCGABS(a), &info) || info.maximum <= info.minimum)
                 die("%s: no range for its axis %d", path, a);
             v->abs_min[a] = info.minimum;
             v->abs_max[a] = info.maximum;
+            v->res[a] = info.resolution > 0 ? info.resolution : (info.maximum - info.minimum) / 100;   /* else: 10 cm across */
+            if (v->res[a] < 1)
+                v->res[a] = 1;
         }
-        if (ioctl(fd, EVIOCGRAB, 1))
+        int clock = CLOCK_MONOTONIC;   /* the reports' times, as now_us */
+        if (ioctl(fd, EVIOCSCLOCKID, &clock))
+            die("%s: its clock: %s", path, strerror(errno));
+        if (active && ioctl(fd, EVIOCGRAB, 1))
             die("%s: grab: %s", path, strerror(errno));
         ndev++;
     }
     closedir(d);
 }
 
-static void close_devices(void)
+/* The devices stay open while the VT is not the active one, only not grabbed: a driver that powers its device down at
+ * the last close (a MacBook's touchpad under Asahi) refuses the next open with EPIPE, and the desktop's compositor
+ * closes them when it leaves for this VT. On: what they buffered meanwhile is dropped first. */
+static void grab_devices(int on)
 {
-    for (int i = 0; i < ndev; i++)
-        close(devs[i].fd);
-    ndev = 0;
+    int kept = 0;
+    for (int i = 0; i < ndev; i++) {
+        struct input_event drop[64];
+        while (on && read(devs[i].fd, drop, sizeof drop) > 0)
+            ;
+        if (ioctl(devs[i].fd, EVIOCGRAB, on)) {
+            if (errno != ENODEV)
+                die("%s: grab: %s", devs[i].name, strerror(errno));
+            close(devs[i].fd);   /* unplugged meanwhile */
+            continue;
+        }
+        devs[i].have[0] = devs[i].have[1] = devs[i].fingers = devs[i].button = 0;
+        devs[kept++] = devs[i];
+    }
+    ndev = kept;
 }
 
 static void gpu_hold(void)
@@ -199,10 +245,152 @@ static void gpu_hold(void)
     __atomic_store_n(&gpu_wanted, 0, __ATOMIC_RELEASE);
 }
 
+/* The pointer's way from the devices to macOS. A device reports at a rate of its own (a MacBook's pad every 8 ms), XnuInput
+ * looks for reports every 4 ms and more, and WindowServer moves a dragged window to the last position it has as it makes a
+ * frame: at 120 frames a second one, two or none of the reports are new in it, and the window goes unevenly however well
+ * it is drawn. So the positions sent on are the devices' path as it was PATH_BEHIND_US ago, every
+ * PATH_TICK_US: between two reports on the line between them, and a little past the last one, by at most half the time
+ * between it and the one before, where the next is late. A button's press and release go at the reported position itself.
+ *
+ * Two fingers' scrolling goes the same way: an application scrolls by what came since its last frame. */
+#define PATH_TICK_US 2000
+#define PATH_BEHIND_US 5000
+#define PATH_REST_US 25000   /* no report for so long: the pointer rests where the last one had it */
+static double rx, ry;   /* where the devices have the pointer; px, py: where it was sent */
+static struct path {
+    struct { uint64_t t; double x, y; } at[3];   /* the last reports, the newest last */
+    int on, ended;   /* ended: no report comes after the last, there is nothing past it */
+} way, scroll;       /* the pointer's; the scrolling's, in wheel units of 120 a notch */
+static double sx, sy, sent_x, sent_y;   /* all that was scrolled, and what of it was sent */
+static int path_fd = -1, moved, scrolled;
+
 static void pointer(void)
 {
-    put(EV_ABS, 0, (int)(px * 32767 / (width - 1)));
-    put(EV_ABS, 1, (int)(py * 32767 / (height - 1)));
+    static int x = -1, y = -1;
+    if (!scale)
+        return;
+    int nx = (int)(px * 32767 / (width - 1)), ny = (int)(py * 32767 / (height - 1));
+    if (nx == x && ny == y)
+        return;
+    put(EV_ABS, 0, x = nx);
+    put(EV_ABS, 1, y = ny);
+}
+
+/* Ticks every PATH_TICK_US while the pointer or the scrolling is on its way. */
+static void path_timer(void)
+{
+    long ns = way.on || scroll.on ? PATH_TICK_US * 1000 : 0;
+    struct itimerspec t = {{0, ns}, {0, ns}};
+    if (timerfd_settime(path_fd, 0, &t, NULL))
+        die("the pointer's timer: %s", strerror(errno));
+}
+
+/* The pointer where the devices have it, at once. */
+static void path_rest(void)
+{
+    px = rx;
+    py = ry;
+    way.on = 0;
+    path_timer();
+    pointer();
+}
+
+/* A report at `t` has the path at x, y; it came from x0, y0 where it was at rest. */
+static void path_add(struct path *p, uint64_t t, double x0, double y0, double x, double y)
+{
+    int on = p->on;
+    if (!on)   /* from rest: the way to the first report takes as long as one between two */
+        for (int i = 0; i < 3; i++) {
+            p->at[i].t = t - 10000 * (3 - i);
+            p->at[i].x = x0;
+            p->at[i].y = y0;
+        }
+    if (t > p->at[2].t) {
+        p->at[0] = p->at[1];
+        p->at[1] = p->at[2];
+    }
+    p->at[2].t = t;
+    p->at[2].x = x;
+    p->at[2].y = y;
+    p->on = 1;
+    p->ended = 0;
+    if (!on)
+        path_timer();
+}
+
+/* Where the path was PATH_BEHIND_US before `now`; the step it is on, from at[] of what this returns to the next. */
+static int path_then(const struct path *p, uint64_t now, double *x, double *y)
+{
+    uint64_t then = now - PATH_BEHIND_US;
+    int i = then < p->at[1].t ? 0 : 1;
+    double span = p->at[i + 1].t - p->at[i].t, most = p->ended ? 1 : 1 + (span / 2 < 8000 ? span / 2 : 8000) / span;
+    double f = ((double)then - (double)p->at[i].t) / span;
+    f = f < 0 ? 0 : f > most ? most : f;
+    *x = p->at[i].x + (p->at[i + 1].x - p->at[i].x) * f;
+    *y = p->at[i].y + (p->at[i + 1].y - p->at[i].y) * f;
+    return i;
+}
+
+/* Scrolls on to x, y. In whole pixels: XnuInput has 3 units a pixel, and macOS takes a part of one for all of it. */
+static void scroll_to(double x, double y)
+{
+    int dx = (int)((x - sent_x) / 3) * 3, dy = (int)((y - sent_y) / 3) * 3;
+    if (dx)
+        put(EV_REL, REL_HWHEEL_HI_RES, dx);
+    if (dy)
+        put(EV_REL, REL_WHEEL_HI_RES, dy);
+    sent_x += dx;
+    sent_y += dy;
+}
+
+static void move_to(int axis, double to)
+{
+    double max = (axis ? height : width) - 1;
+    *(axis ? &ry : &rx) = to < 0 ? 0 : to > max ? max : to;
+    moved = 1;
+}
+
+/* A device's report ends, made at `t`. */
+static void path_report(uint64_t t)
+{
+    static double scroll_was[2];
+    if (clicked)
+        path_rest();
+    else if (moved)
+        path_add(&way, t, px, py, rx, ry);
+    if (scrolled)
+        path_add(&scroll, t, scroll_was[0], scroll_was[1], sx, sy);
+    scroll_was[0] = sx;
+    scroll_was[1] = sy;
+    clicked = moved = scrolled = 0;
+}
+
+static void path_tick(void)
+{
+    uint64_t now = now_us();
+    if (way.on && now - way.at[2].t > PATH_REST_US) {
+        path_rest();
+    } else if (way.on) {
+        double x, y;
+        path_then(&way, now, &x, &y);
+        px = x < 0 ? 0 : x > width - 1 ? width - 1 : x;
+        py = y < 0 ? 0 : y > height - 1 ? height - 1 : y;
+        pointer();
+    }
+    if (scroll.on) {
+        double x, y;
+        int i = path_then(&scroll, now, &x, &y);
+        /* gone a little too far past a late report's place, it waits there and does not scroll back */
+        if ((x - sent_x) * (scroll.at[i + 1].x - scroll.at[i].x) <= 0)
+            x = sent_x;
+        if ((y - sent_y) * (scroll.at[i + 1].y - scroll.at[i].y) <= 0)
+            y = sent_y;
+        scroll_to(x, y);
+        if (now - scroll.at[2].t > (scroll.ended ? PATH_BEHIND_US : PATH_REST_US)) {
+            scroll.on = 0;
+            path_timer();
+        }
+    }
 }
 
 static void acquire(void);
@@ -265,6 +453,81 @@ static void clocks_down(void)
     clocks(0);
 }
 
+/* Output pixels a millimetre of a finger's travel, slow, and how much faster it goes when the finger is quick (a
+ * millimetre or more an event); scrolling's pixels a millimetre, as XnuInput's scroll service takes them (wheel units of
+ * 120 a 40-pixel notch). */
+#define PAD_GAIN 6.0
+#define PAD_ACCEL 2.0
+#define PAD_SCROLL 12.0
+/* A tap: the fingers off the pad within this many seconds of the first touching it, having gone less than this many
+ * millimetres, without pressing it (libinput's tap is 180 ms and about 1.3 mm of travel) */
+#define TAP_SECONDS 0.25
+#define TAP_MM 2.0
+
+static void touchpad_event(struct dev *v, const struct input_event *e)
+{
+    if (e->type == EV_KEY) {
+        int f = e->code == BTN_TOOL_FINGER ? 1 : e->code == BTN_TOOL_DOUBLETAP ? 2 : e->code == BTN_TOOL_TRIPLETAP ? 3 :
+            e->code == BTN_TOOL_QUADTAP ? 4 : e->code == BTN_TOOL_QUINTTAP ? 5 : 0;
+        if (f && e->value) {
+            v->fingers = f;
+            v->most = f > v->most ? f : v->most;
+            v->have[0] = v->have[1] = 0;   /* the emulated position jumps to another finger when their number changes */
+            scroll.ended = 1;
+        } else if (e->code == BTN_TOUCH && e->value) {
+            v->touch = e->input_event_sec + e->input_event_usec / 1e6;
+            v->most = v->fingers;
+            v->travel = 0;
+            v->pressed = 0;
+        } else if (e->code == BTN_TOUCH && !e->value) {
+            double now = e->input_event_sec + e->input_event_usec / 1e6;
+            if (v->most == 2 && !v->pressed && now - v->touch < TAP_SECONDS && v->travel < TAP_MM && scale) {
+                path_rest();
+                put(EV_KEY, BTN_RIGHT, 1);   /* a two-finger tap: the right button, down and up */
+                flush_input();
+                put(EV_KEY, BTN_RIGHT, 0);
+            }
+            v->fingers = 0;
+            scroll.ended = 1;
+            v->most = 0;
+            v->have[0] = v->have[1] = 0;
+        } else if (e->code == BTN_LEFT && e->value != 2 && scale) {
+            if (e->value) {
+                v->button = v->fingers >= 2 ? BTN_RIGHT : BTN_LEFT;
+                v->pressed = 1;
+            }
+            if (v->button) {
+                put(EV_KEY, v->button, e->value);
+                if (e->value)   /* held, for release_keys when the VT is left with it down */
+                    held[v->button / 8] |= 1 << (v->button % 8);
+                else
+                    held[v->button / 8] &= ~(1 << (v->button % 8));
+            }
+            if (!e->value)
+                v->button = 0;
+        }
+        return;
+    }
+    if (e->type != EV_ABS || (e->code != ABS_X && e->code != ABS_Y) || !v->fingers || !scale)
+        return;
+    int a = e->code == ABS_Y;
+    int was = v->last[a], had = v->have[a];
+    v->last[a] = e->value;
+    v->have[a] = 1;
+    if (!had)
+        return;
+    double mm = (double)(e->value - was) / v->res[a];
+    v->travel += mm < 0 ? -mm : mm;
+    if (v->fingers == 1) {
+        double fast = mm < 0 ? -mm : mm, pixels = mm * PAD_GAIN * (1 + PAD_ACCEL * (fast > 1 ? 1 : fast));
+        move_to(a, (a ? ry : rx) + pixels * (double)cell / scale);
+    } else if (v->fingers == 2) {
+        /* fingers moving down show what is above, as a MacBook's pad does with natural scrolling */
+        *(a ? &sy : &sx) += (a ? mm : -mm) * PAD_SCROLL * 3;
+        scrolled = 1;
+    }
+}
+
 static int read_device(struct dev *v)
 {
     struct input_event ev[64];
@@ -273,7 +536,10 @@ static int read_device(struct dev *v)
         for (int i = 0; i < (int)(n / sizeof ev[0]) && active; i++) {
             const struct input_event *e = &ev[i];
             if (e->type == EV_SYN && e->code == SYN_REPORT) {
+                path_report((uint64_t)e->input_event_sec * 1000000 + (uint64_t)e->input_event_usec);
                 flush_input();
+            } else if (v->touchpad) {
+                touchpad_event(v, e);
             } else if (e->type == EV_KEY && e->value != 2) {   /* the hosted system repeats keys itself */
                 int ctrl = BIT(held, KEY_LEFTCTRL) || BIT(held, KEY_RIGHTCTRL), alt = BIT(held, KEY_LEFTALT) || BIT(held, KEY_RIGHTALT);
                 int fn = e->code >= KEY_F1 && e->code <= KEY_F10 ? e->code - KEY_F1 + 1 : e->code == KEY_F11 ? 11 : e->code == KEY_F12 ? 12 : 0;
@@ -289,10 +555,8 @@ static int read_device(struct dev *v)
                 put(EV_KEY, e->code, e->value);
             } else if (!scale) {
             } else if (e->type == EV_REL && (e->code == REL_X || e->code == REL_Y)) {
-                double *p = e->code == REL_X ? &px : &py, max = (e->code == REL_X ? width : height) - 1;
-                *p += e->value * (double)cell / scale;   /* the pointer's speed on the output is the same in every mode */
-                *p = *p < 0 ? 0 : *p > max ? max : *p;
-                pointer();
+                int a = e->code == REL_Y;   /* the pointer's speed on the output is the same in every mode */
+                move_to(a, (a ? ry : rx) + e->value * (double)cell / scale);
             } else if (e->type == EV_REL && (e->code == REL_WHEEL_HI_RES || e->code == REL_HWHEEL_HI_RES)) {
                 put(EV_REL, e->code, e->value);
             } else if (e->type == EV_REL && (e->code == REL_WHEEL || e->code == REL_HWHEEL)) {
@@ -303,8 +567,7 @@ static int read_device(struct dev *v)
             } else if (e->type == EV_ABS && (e->code == ABS_X || e->code == ABS_Y)) {
                 int a = e->code == ABS_Y;
                 double f = (double)(e->value - v->abs_min[a]) / (v->abs_max[a] - v->abs_min[a]);
-                *(a ? &py : &px) = f * ((a ? height : width) - 1);
-                pointer();
+                move_to(a, f * ((a ? height : width) - 1));
             }
         }
     }
@@ -348,6 +611,10 @@ static void resize(int w, int h)
         px = w / 2;
         py = h / 2;
     }
+    rx = px;
+    ry = py;
+    way.on = scroll.on = 0;
+    path_timer();
     width = w;
     height = h;
     scale = mode_w / width < mode_h / height ? mode_w / width : mode_h / height;
@@ -606,8 +873,9 @@ static void acquire(void)
         pthread_mutex_unlock(&gpu_lock);
     } else if (drmModeSetCrtc(drm, crtc_id, fb_id, 0, 0, &conn_id, 1, &mode))
         die("drmModeSetCrtc: %s", strerror(errno));
-    open_devices();
     active = full = 1;
+    grab_devices(1);
+    open_devices();
     memset(dst, 0, dst_size);
     if (ask) {
         char text[32];
@@ -622,8 +890,10 @@ static void acquire(void)
 
 static void release(void)
 {
+    way.on = scroll.on = 0;
+    path_timer();
     release_keys();
-    close_devices();
+    grab_devices(0);
     if (gpu) {
         gpu_hold();
         vkp_release();
@@ -766,6 +1036,9 @@ int main(int argc, char **argv)
     input = open(inpath, O_WRONLY | O_APPEND | O_CLOEXEC);
     if (input < 0)
         die("%s: %s", inpath, strerror(errno));
+    path_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+    if (path_fd < 0)
+        die("timerfd: %s", strerror(errno));
     setup_drm(card);
     if (gpu) {
         pthread_t thread;
@@ -790,6 +1063,12 @@ int main(int argc, char **argv)
     struct vt_stat state;
     if (ioctl(tty, VT_GETSTATE, &state))
         die("VT_GETSTATE: %s", strerror(errno));
+    /* A device plugged in is a new file there. Not looked for by opening every device again and again: an open and close of one
+     * that is not taken (a MacBook has several) can last, and the pointer stands still meanwhile. */
+    int plugged = inotify_init1(IN_CLOEXEC);
+    if (plugged < 0 || inotify_add_watch(plugged, "/dev/input", IN_CREATE) < 0)
+        die("inotify, /dev/input: %s", strerror(errno));
+    open_devices();   /* while the desktop still has them open (grab_devices) */
     if (state.v_active == vt_num)
         acquire();
 
@@ -800,11 +1079,11 @@ int main(int argc, char **argv)
     timerfd_settime(tfd, 0, &tick, NULL);
     fprintf(stderr, "xnu-vt: VT %d, %s, %s\n", vt_num, card, fbpath);
     for (;;) {
-        struct pollfd p[2 + MAX_DEV] = {{sfd, POLLIN, 0}, {tfd, POLLIN, 0}};
-        for (int i = 0; i < ndev; i++)
-            p[2 + i] = (struct pollfd){devs[i].fd, POLLIN, 0};
-        int n = ndev;
-        if (poll(p, 2 + n, -1) < 0) {
+        struct pollfd p[4 + MAX_DEV] = {{sfd, POLLIN, 0}, {tfd, POLLIN, 0}, {path_fd, POLLIN, 0}, {plugged, POLLIN, 0}};
+        int n = active ? ndev : 0;   /* the devices stay open between the VT's turns, unread */
+        for (int i = 0; i < n; i++)
+            p[4 + i] = (struct pollfd){devs[i].fd, POLLIN, 0};
+        if (poll(p, 4 + n, -1) < 0) {
             if (errno == EINTR)
                 continue;
             die("poll: %s", strerror(errno));
@@ -833,7 +1112,7 @@ int main(int argc, char **argv)
         }
         int gone = 0;
         for (int i = 0; i < n && active; i++)
-            if (p[2 + i].revents && !read_device(&devs[i])) {
+            if (p[4 + i].revents && !read_device(&devs[i])) {
                 close(devs[i].fd);
                 devs[i].fd = -1;
                 gone = 1;
@@ -847,15 +1126,24 @@ int main(int argc, char **argv)
             nout = 0;
             release_keys();
         }
+        if (p[3].revents) {   /* plugged in; while the VT is not the active one, acquire opens it */
+            char events[4096];
+            if (read(plugged, events, sizeof events) < 0)
+                die("inotify: %s", strerror(errno));
+            if (active)
+                open_devices();
+        }
+        if (p[2].revents) {   /* after the devices: with their last report */
+            uint64_t ticks;
+            if (read(path_fd, &ticks, sizeof ticks) == sizeof ticks && active) {   /* (not read: stopped meanwhile) */
+                path_tick();
+                flush_input();
+            }
+        }
         if (p[1].revents) {
             uint64_t ticks;
             if (read(tfd, &ticks, sizeof ticks) != sizeof ticks)
                 die("timerfd: %s", strerror(errno));
-            static unsigned since_scan;
-            if (active && (since_scan += ticks) >= (unsigned)fps) {
-                since_scan = 0;
-                open_devices();
-            }
             if (gpu)
                 clocks(active && now_us() - __atomic_load_n(&last_change, __ATOMIC_RELAXED) < CLOCKS_US);
             if (active && gpu) {

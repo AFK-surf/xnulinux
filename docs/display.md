@@ -55,6 +55,15 @@ display shows macOS and its keyboards and pointers go to XnuInput. Ctrl-Alt-F<n>
 - `--mode` asks for a display mode each time the VT is entered: `native` is the output's own, `WIDTHxHEIGHT[@2]` any
   other. A mode smaller than the output is shown at the largest whole factor that fits, centred.
 
+A multi-touch pad (a MacBook's under Asahi) is a pointer too: one finger moves it, two scroll, pressing the pad clicks,
+with two fingers on it the right button, as is a tap of two fingers (off the pad within 250 ms, less than 2 mm
+of travel, no press). The input devices stay open while the desktop has the screen (only not
+grabbed): the MacBook's pad refuses an open that comes after the compositor closed it.
+
+The pointer's positions go to XnuInput every 2 ms on the path between the devices' reports, 5 ms behind it: with the
+reports as they come (every 8 ms from a MacBook's pad) a frame at 120 Hz had one, two or no new position, and a dragged
+window went unevenly. Scrolling with two fingers goes the same way, in whole pixels.
+
 While macOS's screen moves, `xnu-vt --output gpu` keeps the host's CPUs at their highest clock (`scaling_min_freq`), and
 gives them back a second after it stopped: at the clocks Linux's governor chose, a large window dragged on a 120 Hz
 MacBook missed one vertical sync in four. macOS moves WindowServer's one busy thread between the hosted CPUs, and the
