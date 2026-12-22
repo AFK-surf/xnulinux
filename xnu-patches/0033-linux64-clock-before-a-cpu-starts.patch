@@ -1,0 +1,29 @@
+From: xnulinux
+Subject: [PATCH] linux64: a CPU has XNU's clock before it starts
+
+mach_absolute_time() is the host's counter plus the CPU's cpu_base_timebase, which makes XNU's time start at 0 at its
+boot. The boot CPU works the base out; another CPU took it in cpu_timebase_init(FALSE), part of the way through
+arm_init_cpu. Before that its base was 0 and its time the host's uptime.
+
+A boot panicked with "Non-monotonic time: invoke at 0x1cb8e3, runnable at 0x11accd66aa" (sched_prim.c): the first is 78 ms
+of XNU's time, the second 53 minutes, about the uptime of that host. After XNU's boot only a CPU without its base reads
+such a time; what read it that early is not known. cpu_start now sets the base before it asks the host for the CPU, so that
+no CPU runs XNU's code without it.
+---
+diff --git a/osfmk/arm64/cpu.c b/osfmk/arm64/cpu.c
+index ba7ed6a..dc6cdea 100644
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -1108,6 +1108,12 @@ cpu_start(int cpu)
+ #endif /* CONFIG_SPTM */
+ 
+ 		if (linux64_hook) {
++			/*
++			 * LINUX64 (xnulinux): XNU's clock starts at 0 when XNU does, the host's counter when Linux did. The CPU has
++			 * the difference before it runs anything of XNU's: until cpu_timebase_init(FALSE) its cpu_data had 0, and a
++			 * time it read was the host's uptime, ahead of every other CPU's.
++			 */
++			cpu_data_ptr->cpu_base_timebase = rtclock_base_abstime;
+ 			/* LINUX64 (xnulinux): the host starts the CPU, on a Linux CPU of that MPIDR, at linux64_cpu_entry */
+ 			linux64_call2(LINUX64_CALL_CPU_START, cpu_data_ptr->cpu_phys_id, (unsigned long)cpu_data_ptr);
+ 		} else {
