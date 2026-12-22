@@ -1,8 +1,23 @@
+From: xnulinux
+Subject: [PATCH] pointer cell slots at a run-time multiple of a stride
+
+A pointer access into a cell at an offset that is not a translation-time constant landed anywhere in
+the cell (Slot::Any), so an array of structs indexed at run time had all its members' pointers in one
+slot. ANGLE's Metal shader holds a GLSL sampler array indexed by a loop's variable as an array of
+texture and sampler pairs read at a run-time index: the texture and the sampler were one slot of two
+pointer types, the cell was open, and the loaded texture, no longer one of the textures, was refused.
+
+An access whose offset is a constant plus run-time multiples of strides that are whole pointers
+lands at one of the offsets of its residue (Slot::Step { rem, step }, the strides' gcd), which meets
+another slot only where their offsets may be the same bytes: the texture and the sampler members stay
+apart, and each load reads its own member's pointers.
+
+---
 diff --git a/crates/metal2vulkan/src/memory/provenance.rs b/crates/metal2vulkan/src/memory/provenance.rs
-index a21eeb8..20b8437 100644
+index 77a1af290..d6e2625e8 100644
 --- a/crates/metal2vulkan/src/memory/provenance.rs
 +++ b/crates/metal2vulkan/src/memory/provenance.rs
-@@ -2806,7 +2806,7 @@ impl Walk<'_, '_> {
+@@ -3193,7 +3193,7 @@ impl Walk<'_, '_> {
          }
          m.charge(map_entry_bytes::<InstId, ()>())?;
          self.cx.cells.facts.accesses.insert(id);
@@ -11,7 +26,7 @@ index a21eeb8..20b8437 100644
          let cells: Vec<InstId> = roots
              .iter()
              .filter_map(|r| match r {
-@@ -2822,7 +2822,8 @@ impl Walk<'_, '_> {
+@@ -3209,7 +3209,8 @@ impl Walk<'_, '_> {
      }
  
      /// Join the classes of the pointers stored into and loaded from each cell slot: a load at an
@@ -21,7 +36,7 @@ index a21eeb8..20b8437 100644
      /// every slot of its cell; every access of a pool meets every other pool's access, since data
      /// moves pointers' bytes between pools. A slot copy moves a source slot's pointers to its destination slot,
      /// so they join that slot's too. The stores and loads that meet this way form the cell's slot
-@@ -2851,6 +2852,9 @@ impl Walk<'_, '_> {
+@@ -3238,6 +3239,9 @@ impl Walk<'_, '_> {
              // representative is a value, not a constant (a constant only seeds), and values sort
              // before constants within a slot.
              let key = |s: Slot| if wild { Slot::Any } else { s };
@@ -31,7 +46,7 @@ index a21eeb8..20b8437 100644
              let mut k = i;
              while let Some((_, s, _, first)) = at(self, k).filter(|_| k < j) {
                  m.tick(1)?;
-@@ -2874,6 +2878,10 @@ impl Walk<'_, '_> {
+@@ -3261,6 +3265,10 @@ impl Walk<'_, '_> {
                          }
                      }
                  }
@@ -42,7 +57,7 @@ index a21eeb8..20b8437 100644
                  // Data moves pointers' bytes between pools: every pool's accesses meet.
                  if self.cx.cells.facts.pooled.contains(&cell) {
                      match pools {
-@@ -2890,6 +2898,26 @@ impl Walk<'_, '_> {
+@@ -3277,6 +3285,26 @@ impl Walk<'_, '_> {
                  }
                  k = e.max(k + 1);
              }
@@ -69,7 +84,7 @@ index a21eeb8..20b8437 100644
              i = j.max(i + 1).min(len);
          }
          self.cx.cells.facts.groups = groups.finish(m)?;
-@@ -2930,7 +2958,7 @@ impl Walk<'_, '_> {
+@@ -3317,7 +3345,7 @@ impl Walk<'_, '_> {
                              continue;
                          }
                          let to = match slot {
@@ -79,7 +94,7 @@ index a21eeb8..20b8437 100644
                                  Some(t) => Slot::At(t),
                                  None => continue,
 diff --git a/crates/metal2vulkan/src/memory/provenance/cells.rs b/crates/metal2vulkan/src/memory/provenance/cells.rs
-index 6248375..c740bb0 100644
+index 756dd92e7..63a4fd985 100644
 --- a/crates/metal2vulkan/src/memory/provenance/cells.rs
 +++ b/crates/metal2vulkan/src/memory/provenance/cells.rs
 @@ -7,9 +7,12 @@
@@ -98,7 +113,7 @@ index 6248375..c740bb0 100644
  //!
  //! **Closure.** The analysis first assumes every alloca forwards, runs the fixpoint, and then
  //! verifies each alloca against the final facts ([`verify`]). An alloca is **open** (its pointer
-@@ -97,20 +100,65 @@ use crate::air::ir::{
+@@ -105,20 +108,65 @@ use crate::air::ir::{
  use crate::budget::{tree_bytes, Meter};
  use crate::error::Error;
  
@@ -167,7 +182,7 @@ index 6248375..c740bb0 100644
      }
  }
  
-@@ -369,7 +417,7 @@ impl Cells {
+@@ -377,7 +425,7 @@ impl Cells {
          {
              m.tick(1)?;
              let meets = match slot {
@@ -176,7 +191,7 @@ index 6248375..c740bb0 100644
                  Slot::At(o) => lo < o.saturating_add(POINTER_BYTES) && o < hi,
              };
              if meets {
-@@ -407,7 +455,7 @@ impl Cx<'_> {
+@@ -415,7 +463,7 @@ impl Cx<'_> {
                  _ => None,
              })
              .collect();
@@ -185,7 +200,7 @@ index 6248375..c740bb0 100644
          let mut out = PtrFact::BOTTOM;
          let mut zeroed = false;
          for a in cells {
-@@ -420,7 +468,7 @@ impl Cx<'_> {
+@@ -428,7 +476,7 @@ impl Cx<'_> {
              let all = (a, Slot::At(i64::MIN))..=(a, Slot::Any);
              for (&(_, s), x) in self.cells.contents.range(all) {
                  m.tick(1)?;
@@ -194,7 +209,7 @@ index 6248375..c740bb0 100644
                      out = PtrFact {
                          roots: self.sets.join(out.roots, x.roots, m)?,
                          range: out.range.join(x.range),
-@@ -474,7 +522,7 @@ impl Cx<'_> {
+@@ -482,7 +530,7 @@ impl Cx<'_> {
                      _ => None,
                  })
                  .collect();
@@ -203,7 +218,7 @@ index 6248375..c740bb0 100644
              for a in cells {
                  // A pool keeps its pointers whatever their slots.
                  let slot = if self.cells.facts.pooled.contains(&a) {
-@@ -526,7 +574,7 @@ impl Cx<'_> {
+@@ -534,7 +582,7 @@ impl Cx<'_> {
      /// in them, when the pointer addresses only forwarding cells at a translation-time constant
      /// offset; `None` otherwise (the fill is then a data access of its bytes, [`verify`]).
      fn zero_bytes(&self, pf: PtrFact, len: u64) -> Option<(Vec<InstId>, i64, i64)> {
@@ -212,7 +227,7 @@ index 6248375..c740bb0 100644
              return None;
          };
          let hi = lo.checked_add(i64::try_from(len).ok()?)?;
-@@ -549,7 +597,7 @@ impl Cx<'_> {
+@@ -557,7 +605,7 @@ impl Cx<'_> {
          if df == PtrFact::BOTTOM || sf == PtrFact::BOTTOM {
              return Ok(None);
          }
@@ -221,7 +236,7 @@ index 6248375..c740bb0 100644
              return Ok(None);
          };
          let (droots, sroots) = (self.sets.get(df.roots), self.sets.get(sf.roots));
-@@ -719,7 +767,7 @@ impl Cx<'_> {
+@@ -727,7 +775,7 @@ impl Cx<'_> {
              for (&(_, slot), x) in self.cells.contents.range(all) {
                  m.tick(1)?;
                  let to = match slot {
@@ -230,17 +245,17 @@ index 6248375..c740bb0 100644
                      Slot::At(o) => match ends.image(o, len) {
                          Some(t) => Slot::At(t),
                          None => continue,
-@@ -787,6 +835,9 @@ struct Use {
+@@ -795,6 +843,9 @@ struct Use {
      slots: BTreeMap<i64, TypeId>,
      /// The pointer type of a pointer access at an unknown offset.
      wild: Option<TypeId>,
 +    /// The residues of the pointer accesses at a run-time multiple of a stride (`(rem, step)` of
 +    /// [`Slot::Step`]), with the pointer type accessed there.
 +    steps: BTreeMap<(i64, i64), TypeId>,
-     /// The bytes of each data access, `[lo, hi)`, ordered, each once.
-     data: BTreeSet<(i64, i64)>,
-     /// Some data access has bytes that are not translation-time constants.
-@@ -991,6 +1042,11 @@ impl Round {
+     /// Some pointer access at an unknown offset is not proven to lie at a multiple of the
+     /// pointer's size.
+     wild_unaligned: bool,
+@@ -1094,6 +1145,11 @@ impl Round {
                  u.slots
                      .len()
                      .saturating_mul(map_entry_bytes::<i64, TypeId>())
@@ -252,7 +267,7 @@ index 6248375..c740bb0 100644
                      .saturating_add(u.data.len().saturating_mul(range))
                      .saturating_add(u.zero.len().saturating_mul(range))
              })
-@@ -1217,7 +1273,12 @@ impl Verdict {
+@@ -1323,7 +1379,12 @@ impl Verdict {
  
  /// Whether every pointer access of `u` is of a thread-space pointer: one work unit per slot.
  fn thread_only(cx: &Cx<'_>, u: &Use, m: &mut Meter) -> Result<bool, Error> {
@@ -266,7 +281,7 @@ index 6248375..c740bb0 100644
          m.tick(1)?;
          if cx.space_of(*t) != Some(AddrSpace::Thread) {
              return Ok(false);
-@@ -1658,7 +1719,7 @@ impl Kept {
+@@ -1764,7 +1825,7 @@ impl Kept {
                          // keeps clear of every pointer slot, and of a wild access, which no data
                          // may meet ([`disciplined`]).
                          if let Some(k) = self.cells.get_mut(c) {
@@ -275,7 +290,7 @@ index 6248375..c740bb0 100644
                                  *k = false;
                                  changed = true;
                              }
-@@ -1683,7 +1744,7 @@ fn copy_disciplined(
+@@ -1789,7 +1850,7 @@ fn copy_disciplined(
  ) -> Result<bool, Error> {
      for c in ends.src.iter().chain(&ends.dst) {
          m.tick(1)?;
@@ -284,7 +299,7 @@ index 6248375..c740bb0 100644
              return Ok(false);
          }
      }
-@@ -1729,7 +1790,12 @@ fn copy_disciplined(
+@@ -1835,7 +1896,12 @@ fn copy_disciplined(
  impl Use {
      /// Some pointer is stored into or loaded from the alloca: only then does forwarding matter.
      fn pointers(&self) -> bool {
@@ -298,25 +313,35 @@ index 6248375..c740bb0 100644
      }
  }
  
-@@ -1739,11 +1805,11 @@ fn disciplined(u: &Use, m: &mut Meter) -> Result<bool, Error> {
+@@ -1845,19 +1911,22 @@ fn disciplined(u: &Use, m: &mut Meter) -> Result<bool, Error> {
      if u.open {
          return Ok(false);
      }
-+    if u.unknown() && (!u.data.is_empty() || u.data_unknown || !u.zero.is_empty()) {
-+        return Ok(false);
-+    }
-     if let Some(w) = u.wild {
--        if !u.data.is_empty() || u.data_unknown || !u.zero.is_empty() {
--            return Ok(false);
--        }
+-    if let Some(w) = u.wild {
++    if u.unknown() {
+         if !u.data.is_empty() || u.data_unknown {
+             return Ok(false);
+         }
+         // A zero fill beside them covers whole slots: every access at an unknown offset lies at
+-        // a multiple of the pointer's size, and so does each end of every fill.
++        // a multiple of the pointer's size (a residue's always does), and so does each end of
++        // every fill.
+         let whole = |&(lo, hi): &(i64, i64)| {
+             lo.rem_euclid(POINTER_BYTES) == 0 && hi.rem_euclid(POINTER_BYTES) == 0
+         };
+         if !u.zero.is_empty() && (u.wild_unaligned || !u.zero.iter().all(whole)) {
+             return Ok(false);
+         }
 -        for t in u.slots.values() {
++    }
++    if let Some(w) = u.wild {
 +        for t in u.slots.values().chain(u.steps.values()) {
              m.tick(1)?;
              if *t != w {
                  return Ok(false);
-@@ -1751,6 +1817,23 @@ fn disciplined(u: &Use, m: &mut Meter) -> Result<bool, Error> {
+@@ -1865,6 +1934,23 @@ fn disciplined(u: &Use, m: &mut Meter) -> Result<bool, Error> {
          }
-         return Ok(true);
+         return fills_cover_slots(u, m);
      }
 +    // The accesses at a residue: each is of the pointer type of every access it meets, another
 +    // residue's or an exact slot's.
@@ -338,7 +363,7 @@ index 6248375..c740bb0 100644
      if u.data_unknown {
          return Ok(false);
      }
-@@ -1845,7 +1928,7 @@ fn note_access(
+@@ -1963,7 +2049,7 @@ fn note_access(
                  u.open = true;
                  continue;
              }
@@ -347,7 +372,7 @@ index 6248375..c740bb0 100644
                  Slot::At(o) => {
                      if !u.slots.contains_key(&o) {
                          m.charge(map_entry_bytes::<i64, TypeId>())?;
-@@ -1854,6 +1937,14 @@ fn note_access(
+@@ -1972,6 +2058,14 @@ fn note_access(
                          u.open = true;
                      }
                  }
@@ -362,3 +387,81 @@ index 6248375..c740bb0 100644
                  Slot::Any => {
                      if u.wild.replace(ty).is_some_and(|t| t != ty) {
                          u.open = true;
+diff --git a/crates/metal2vulkan/src/tests/engine_pointer_cells.rs b/crates/metal2vulkan/src/tests/engine_pointer_cells.rs
+index 81700384e..d7896afbc 100644
+--- a/crates/metal2vulkan/src/tests/engine_pointer_cells.rs
++++ b/crates/metal2vulkan/src/tests/engine_pointer_cells.rs
+@@ -482,6 +482,73 @@ declare void @air.write_texture_2d.i16.v4f16(ptr addrspace(1), <2 x i16>, <4 x h
+     }
+ }
+ 
++/// An array of texture and sampler pairs indexed at run time (ANGLE's form of a GLSL sampler array
++/// indexed by a loop's variable): each member's accesses lie at its offset modulo the element's
++/// size, apart from the other member's, so the cell forwards and each load reads only its own
++/// member's handles, a texture one of the textures and a sampler one of the samplers.
++#[test]
++fn texture_and_sampler_pairs_indexed_at_run_time_keep_their_members_apart() {
++    let text = r#"%P = type { ptr addrspace(1), ptr addrspace(2) }
++define void @pairs(ptr addrspace(1) %t0, ptr addrspace(1) %t1, ptr addrspace(2) %s0, ptr addrspace(2) %s1, ptr addrspace(1) %out, i32 %gid) {
++entry:
++  %a = alloca [2 x %P], align 8
++  %t0p = getelementptr inbounds [2 x %P], ptr %a, i64 0, i64 0, i32 0
++  store ptr addrspace(1) %t0, ptr %t0p, align 8
++  store ptr addrspace(1) %t0, ptr %t0p, align 8
++  %s0p = getelementptr inbounds [2 x %P], ptr %a, i64 0, i64 0, i32 1
++  store ptr addrspace(2) %s0, ptr %s0p, align 8
++  store ptr addrspace(2) %s0, ptr %s0p, align 8
++  %t1p = getelementptr inbounds [2 x %P], ptr %a, i64 0, i64 1, i32 0
++  store ptr addrspace(1) %t1, ptr %t1p, align 8
++  store ptr addrspace(1) %t1, ptr %t1p, align 8
++  %s1p = getelementptr inbounds [2 x %P], ptr %a, i64 0, i64 1, i32 1
++  store ptr addrspace(2) %s1, ptr %s1p, align 8
++  store ptr addrspace(2) %s1, ptr %s1p, align 8
++  %k = and i32 %gid, 1
++  %kk = zext i32 %k to i64
++  %tp = getelementptr inbounds [2 x %P], ptr %a, i64 0, i64 %kk, i32 0
++  %t = load ptr addrspace(1), ptr %tp, align 8
++  %sp = getelementptr inbounds [2 x %P], ptr %a, i64 0, i64 %kk, i32 1
++  %s = load ptr addrspace(2), ptr %sp, align 8
++  %r = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x float> zeroinitializer, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.0, float 0.0, i32 0)
++  %v = extractvalue { <4 x float>, i8 } %r, 0
++  %i = zext i32 %gid to i64
++  %o = getelementptr inbounds <4 x float>, ptr addrspace(1) %out, i64 %i
++  store <4 x float> %v, ptr addrspace(1) %o, align 16
++  ret void
++}
++declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
++!air.kernel = !{!0}
++!air.version = !{!9}
++!air.language_version = !{!10}
++!0 = !{ptr @pairs, !1, !2}
++!1 = !{}
++!2 = !{!3, !4, !5, !6, !7, !8}
++!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t0"}
++!4 = !{i32 1, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t1"}
++!5 = !{i32 2, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"s0"}
++!6 = !{i32 3, !"air.sampler", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"s1"}
++!7 = !{i32 4, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}
++!8 = !{i32 5, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"gid"}
++!9 = !{i32 2, i32 8, i32 0}
++!10 = !{!"Metal", i32 4, i32 0, i32 0}
++"#;
++    let Some(bc) = assemble("pairs", text) else {
++        return;
++    };
++    for stem in PROFILES {
++        let prof = p(stem);
++        let a = compile(&bc, "pairs", &prof).unwrap_or_else(|e| panic!("{stem}: {e}"));
++        link_and_validate(&a, &prof).unwrap_or_else(|e| panic!("{stem}: L3: {e}"));
++        let uses = |n: &str| a.strategies.entries.get(n).map_or(0, |u| u.uses);
++        assert_eq!(
++            (uses("access.cell.store"), uses("access.cell.load")),
++            (8, 2),
++            "{stem}"
++        );
++    }
++}
++
+ /// A pointer slot also read as an integer is an open cell: its pointer is a guest address, the
+ /// buffer's device address under the identity domains, with no root table.
+ #[test]

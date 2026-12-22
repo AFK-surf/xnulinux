@@ -1,0 +1,227 @@
+From: xnulinux
+Subject: [PATCH] vertex stage writes optional, for a device that hides the feature
+
+Honeykrisp (Mesa's driver of Apple's GPUs) reports no vertexPipelineStoresAndAtomics unless its option
+hk_enable_vertex_pipeline_stores_atomics asks for it: the conformance suite times out with it on. The floor
+refused the whole device for it, and the hosted system's Metal layer then drew on the CPU (lavapipe), at a
+frame a second. The translator already takes a device without it: it refuses the vertex functions that write
+or update device memory (StageStoresAndAtomics) and makes every other. The floor's tests, its README tables
+and the runtime-floor profile say so, and what 0001 made optional.
+
+---
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 554a16651..8663a3a04 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -7640,8 +7640,8 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ 
+ | Extension | Where | Used for |
+ |---|---|---|
+-| `VK_KHR_surface` | instance | presenting |
+-| `VK_KHR_swapchain` | device | presenting |
++| `VK_KHR_surface` | instance, where offered | presenting |
++| `VK_KHR_swapchain` | device, where listed | presenting |
+ | `VK_EXT_robustness2` | device | null descriptors, and image reads out of range answered by the device |
+ | `VK_KHR_calibrated_timestamps` | device, the first listed whose query holds both time domains | GPU times on the host clock: the device reads its own clock (`VK_TIME_DOMAIN_DEVICE_KHR`) and the host's (`floor::TIME_DOMAINS`) together; a device whose query qualifies neither extension places them by its completions (Chosen by a query) |
+ | `VK_EXT_calibrated_timestamps` | device, the first listed whose query holds both time domains | the same, where the KHR, which was promoted from it with the same commands and structures, does not qualify |
+@@ -7733,7 +7733,6 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ | `largePoints` | `VkPhysicalDeviceFeatures` | a draw of points at the `[[point_size]]` its vertex function writes, up to the device's `pointSizeRange`; without it a device draws only points of size 1.0; Vulkan 1.4 and Roadmap 2022 require it |
+ | `dualSrcBlend` | `VkPhysicalDeviceFeatures` | a fragment function's second output for colour attachment 0 (`[[color(0), index(1)]]`) as the blend's second source (`Source1Color`, `Source1Alpha` and their complements) |
+ | `sampleRateShading` | `VkPhysicalDeviceFeatures` | a fragment function that reads its `[[sample_id]]`, or an interpolant at a sample, run once per covered sample as Metal runs it; Vulkan 1.4 requires it |
+-| `vertexPipelineStoresAndAtomics` | `VkPhysicalDeviceFeatures` | a vertex or post-tessellation vertex function's writes and atomics on device memory |
+ | `occlusionQueryPrecise` | `VkPhysicalDeviceFeatures` | a `Boolean` or `Counting` visibility result (`set_visibility_result_mode`), a precise occlusion query's count; Roadmap 2022 requires it, and every venue's device profile reports it |
+ | `multiview` | `VkPhysicalDeviceVulkan11Features` | Vulkan 1.1 requires it; the translator's multiview forms |
+ | `shaderDrawParameters` | `VkPhysicalDeviceVulkan11Features` | a vertex function's `[[base_vertex]]` and `[[base_instance]]` as the draw's own `BaseVertex` and `BaseInstance`, and a post-tessellation vertex function's `[[base_instance]]` as the synthesized vertex stage's `BaseInstance`, which the control stage hands on, so no draw pushes its bases; Vulkan 1.1 requires it where the device lists `VK_KHR_shader_draw_parameters`, Roadmap 2024 of every device |
+@@ -7999,6 +7998,7 @@ The other six are one feature each:
+ | `shaderBufferInt64Atomics` | `VkPhysicalDeviceVulkan12Features` | 64-bit atomics on buffers |
+ | `shaderSharedInt64Atomics` | `VkPhysicalDeviceVulkan12Features` | 64-bit atomics on threadgroup memory |
+ | `shaderFloat64` | `VkPhysicalDeviceFeatures` | 64-bit floats |
++| `vertexPipelineStoresAndAtomics` | `VkPhysicalDeviceFeatures` | a vertex or post-tessellation vertex function's writes and atomics on device memory; without it such a function is refused (`StageStoresAndAtomics`) and every other runs |
+ | `shaderMaximalReconvergence` | `VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR` | SIMD groups that reconverge as Metal's do |
+ | `shaderSubgroupUniformControlFlow` | `VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR` | SIMD groups' reconvergence where maximal reconvergence is not offered |
+ | `maintenance8` | `VkPhysicalDeviceMaintenance8FeaturesKHR` | a sample at a texel offset the shader computes, with the offset as the sample's own `Offset` operand; where it is false, the sample branches over the offset's values, each branch with its value as `ConstOffset`, which costs compile time (Known gaps of pipeline states) |
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index f9c5d5fc4..db2fff55f 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -733,9 +733,6 @@ pub(crate) const REQUIRED: &[Feature] = &[
+     // A fragment function that reads its `[[sample_id]]`, or an interpolant at a sample, runs once
+     // per covered sample, as Metal runs it. Vulkan 1.4 and Roadmap 2022 require it of every device.
+     feature!(core.sample_rate_shading => SampleRateShading),
+-    // A vertex or post-tessellation vertex function writes and atomically updates device memory,
+-    // as Metal's may. A device without it is below the floor.
+-    feature!(core.vertex_pipeline_stores_and_atomics => VertexPipelineStoresAndAtomics),
+     // A `Counting` visibility result is the count of samples that passed: a precise occlusion
+     // query's, which `Boolean` takes too. Roadmap 2022 requires it of every device, and every
+     // venue's driver reports it.
+@@ -810,6 +807,10 @@ pub(crate) const OPTIONAL: &[Feature] = &[
+     feature!(vulkan12.shader_buffer_int64_atomics => ShaderBufferInt64Atomics),
+     feature!(vulkan12.shader_shared_int64_atomics => ShaderSharedInt64Atomics),
+     feature!(core.shader_float64 => ShaderFloat64),
++    // A vertex or post-tessellation vertex function writes and atomically updates device memory,
++    // as Metal's may. Without it the translator refuses the functions that do
++    // (`StageStoresAndAtomics`) and every other runs: Honeykrisp hides the feature by default.
++    feature!(core.vertex_pipeline_stores_and_atomics => VertexPipelineStoresAndAtomics),
+     // The SIMD groups' reconvergence: maximal where the device offers it, else subgroup-uniform
+     // control flow where it offers that.
+     feature!(maximal_reconvergence.shader_maximal_reconvergence => ShaderMaximalReconvergence),
+diff --git a/crates/metal2vulkan-runtime/src/tests/draw.rs b/crates/metal2vulkan-runtime/src/tests/draw.rs
+index 85a10d273..382b80d32 100644
+--- a/crates/metal2vulkan-runtime/src/tests/draw.rs
++++ b/crates/metal2vulkan-runtime/src/tests/draw.rs
+@@ -2397,7 +2397,7 @@ pub(crate) mod on_device {
+     /// four words of slot `(iid % 4) * 8 + vid % 8`, and no other slot is written, in a draw of
+     /// triangles and in a draw of points, which Metal does not rasterize for a function without
+     /// `[[point_size]]` under no class and runs all the same. A device without
+-    /// `vertexPipelineStoresAndAtomics` is below the floor, so every device makes the state.
++    /// `vertexPipelineStoresAndAtomics` refuses the state; every device this runs on reports it.
+     #[test]
+     fn every_device_runs_a_vertex_function_that_stores() {
+         let Some(engine) = library(&engine_dir().join("rvc_draw_bases.ll")) else {
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index c35d56018..d2c1aea6d 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -112,7 +112,6 @@ pub(super) fn at_the_floor() -> Queried {
+     features.core.tessellation_shader = vk::TRUE;
+     features.core.dual_src_blend = vk::TRUE;
+     features.core.sample_rate_shading = vk::TRUE;
+-    features.core.vertex_pipeline_stores_and_atomics = vk::TRUE;
+     features.core.occlusion_query_precise = vk::TRUE;
+     features.vulkan11.multiview = vk::TRUE;
+     features.vulkan11.shader_draw_parameters = vk::TRUE;
+@@ -298,19 +297,19 @@ fn an_instance_enables_what_the_loader_or_the_drivers_offer_and_direct_loading_w
+     let (loader, drivers) = (owned(&[direct, portability]), owned(&[surface, metal]));
+     let names = |enabled: Result<Vec<CString>, Error>| enabled.expect("the extensions");
+     // No driver: the consumer's extension the loader does not list is left out, and direct
+-    // loading too, though the loader offers it.
++    // loading too, though the loader offers it; the surface too, which this loader does not list.
+     assert_eq!(
+         names(enabled(&loader, &[], &[metal], false)),
+-        owned(&[surface, portability])
++        owned(&[portability])
+     );
+     // Drivers: what they list counts, each name once, direct loading among them.
+     assert_eq!(
+         names(enabled(&loader, &drivers, &[metal, metal, direct], true)),
+-        owned(&[surface, portability, metal, direct])
++        owned(&[portability, surface, metal, direct])
+     );
+     assert_eq!(
+         names(enabled(&loader, &drivers, &[], true)),
+-        owned(&[surface, portability, direct])
++        owned(&[portability, surface, direct])
+     );
+     assert!(matches!(
+         enabled(&owned(&[portability]), &drivers, &[], true),
+@@ -324,11 +323,11 @@ fn an_instance_enables_what_the_loader_or_the_drivers_offer_and_direct_loading_w
+     let loader = owned(&[direct, portability, headless]);
+     assert_eq!(
+         names(enabled(&loader, &[], &[headless], false)),
+-        owned(&[surface, portability, headless])
++        owned(&[portability, headless])
+     );
+     assert_eq!(
+         names(enabled(&loader, &drivers, &[headless], true)),
+-        owned(&[surface, portability, direct])
++        owned(&[portability, surface, direct])
+     );
+ }
+ 
+@@ -365,6 +364,7 @@ fn the_translator_sees_only_what_device_creation_enables() {
+     device.features.core.geometry_shader = vk::TRUE;
+     device.features.vulkan13.robust_image_access = vk::TRUE;
+     device.features.robustness2.robust_buffer_access2 = vk::TRUE;
++    device.features.core.vertex_pipeline_stores_and_atomics = vk::TRUE;
+     let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
+     assert_eq!(
+         capabilities.features.robustness2.robust_image_access2,
+@@ -462,7 +462,8 @@ fn a_device_at_the_floor_is_above_it() {
+     assert_eq!(enabled.core.fragment_stores_and_atomics, vk::TRUE);
+     assert_eq!(enabled.core.tessellation_shader, vk::TRUE);
+     assert_eq!(enabled.core.dual_src_blend, vk::TRUE);
+-    assert_eq!(enabled.core.vertex_pipeline_stores_and_atomics, vk::TRUE);
++    // Optional: a device that hides it (Honeykrisp) is above the floor.
++    assert_eq!(enabled.core.vertex_pipeline_stores_and_atomics, vk::FALSE);
+     assert_eq!(enabled.core.occlusion_query_precise, vk::TRUE);
+     assert_eq!(enabled.vulkan11.multiview, vk::TRUE);
+     assert_eq!(enabled.vulkan11.shader_draw_parameters, vk::TRUE);
+@@ -486,7 +487,7 @@ fn each_missing_feature_is_named() {
+     const CORE: &str = "VkPhysicalDeviceFeatures";
+     const ROBUSTNESS2: &str = "VkPhysicalDeviceRobustness2FeaturesEXT";
+     type Clear = fn(&mut Features);
+-    let cases: [(Clear, Missing); 67] = [
++    let cases: [(Clear, Missing); 66] = [
+         (
+             |f| f.vulkan12.buffer_device_address = vk::FALSE,
+             feature(V12, "bufferDeviceAddress"),
+@@ -655,10 +656,6 @@ fn each_missing_feature_is_named() {
+             |f| f.core.sample_rate_shading = vk::FALSE,
+             feature(CORE, "sampleRateShading"),
+         ),
+-        (
+-            |f| f.core.vertex_pipeline_stores_and_atomics = vk::FALSE,
+-            feature(CORE, "vertexPipelineStoresAndAtomics"),
+-        ),
+         (
+             |f| f.core.occlusion_query_precise = vk::FALSE,
+             feature(CORE, "occlusionQueryPrecise"),
+@@ -1311,7 +1308,6 @@ fn every_missing_item_is_named_at_once() {
+     assert_eq!(
+         below.missing,
+         [
+-            Missing::Extension(ash::khr::swapchain::NAME),
+             Missing::Extension(ash::ext::robustness2::NAME),
+             Missing::Extension(ash::ext::line_rasterization::NAME),
+             feature("VkPhysicalDeviceFeatures", "shaderInt64"),
+@@ -1334,8 +1330,7 @@ fn every_missing_item_is_named_at_once() {
+     );
+     assert_eq!(
+         below.to_string(),
+-        "the device is below the runtime's floor: it lacks VK_KHR_swapchain; \
+-         VK_EXT_robustness2; VK_EXT_line_rasterization; VkPhysicalDeviceFeatures.shaderInt64; VkPhysicalDeviceVulkan13Features.dynamicRendering; \
++        "the device is below the runtime's floor: it lacks VK_EXT_robustness2; VK_EXT_line_rasterization; VkPhysicalDeviceFeatures.shaderInt64; VkPhysicalDeviceVulkan13Features.dynamicRendering; \
+          maxColorAttachments 4, below 8; a queue family with graphics and compute; a memory \
+          type with VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | \
+          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT for buffers (the device offers buffers: type 0 \
+@@ -2023,7 +2018,7 @@ fn a_set_layout_the_device_does_not_support_is_named() {
+ #[test]
+ fn the_optional_features_decide_the_capabilities() {
+     type Set = fn(&mut Features);
+-    let cases: [(Set, &str); 8] = [
++    let cases: [(Set, &str); 9] = [
+         (|f| f.vulkan12.shader_float16 = vk::TRUE, "float16"),
+         (
+             |f| f.core.shader_storage_image_read_without_format = vk::TRUE,
+@@ -2038,6 +2033,11 @@ fn the_optional_features_decide_the_capabilities() {
+             "shared_int64_atomics",
+         ),
+         (|f| f.core.shader_float64 = vk::TRUE, "float64"),
++        // The translator alone reads it, from the description: no capability answers it.
++        (
++            |f| f.core.vertex_pipeline_stores_and_atomics = vk::TRUE,
++            "vertex stores",
++        ),
+         (
+             |f| f.maximal_reconvergence.shader_maximal_reconvergence = vk::TRUE,
+             "maximal_reconvergence",
+diff --git a/crates/metal2vulkan-validation/profiles/runtime-floor.json b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+index 28b61b71a..f31e8cab3 100644
+--- a/crates/metal2vulkan-validation/profiles/runtime-floor.json
++++ b/crates/metal2vulkan-validation/profiles/runtime-floor.json
+@@ -1119,7 +1119,6 @@
+     },
+     "m2v_runtime_floor": {
+       "extensions": {
+-        "VK_KHR_swapchain": 1,
+         "VK_EXT_robustness2": 1,
+         "VK_EXT_line_rasterization": 1
+       },
+@@ -1147,7 +1146,6 @@
+           "largePoints": true,
+           "dualSrcBlend": true,
+           "sampleRateShading": true,
+-          "vertexPipelineStoresAndAtomics": true,
+           "multiViewport": true,
+           "occlusionQueryPrecise": true
+         },

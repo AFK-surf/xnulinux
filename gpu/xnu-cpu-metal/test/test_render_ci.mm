@@ -572,8 +572,52 @@ static int run_browser_pass_test(id<MTLDevice> dev, NSString *triMetallibPath) {
         // (64,0,0,255) and (0,128,0,255), each through its own sampler: their sum
         px = drawn(pairs, solid(64, 0, 0, 255, nullptr), solid(0, 128, 0, 255, nullptr));
         CHECK(is(px, 64, 128, 0, 255), "a texture and sampler from an array at a computed index: the sum is (%u,%u,%u,%u)", SHOWN(px));
+
+        // A video's surface ('420v' under BT.709, '420f' under BT.601) as the one texture Core Animation makes of its
+        // two planes: grey but for its middle, whose colour is read; then another picture in the same surface
+        auto video = [&](OSType type, CFStringRef matrix, MTLTextureUsage usage, const uint8_t (*pictures)[3], const uint8_t (*want)[3]) {
+            const size_t w = 200, h = 120, row = 256;
+            auto plane = [&](size_t pw, size_t ph, size_t element, size_t offset) {
+                return @{ (id)kIOSurfacePlaneWidth: @(pw), (id)kIOSurfacePlaneHeight: @(ph), (id)kIOSurfacePlaneBytesPerElement: @(element),
+                          (id)kIOSurfacePlaneBytesPerRow: @(row), (id)kIOSurfacePlaneOffset: @(offset), (id)kIOSurfacePlaneSize: @(row * ph) };
+            };
+            IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)@{ (id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h),
+                (id)kIOSurfacePixelFormat: @((uint32_t)type), (id)kIOSurfaceAllocSize: @(row * h * 3 / 2),
+                (id)kIOSurfacePlaneInfo: @[ plane(w, h, 1, 0), plane(w / 2, h / 2, 2, row * h) ] });
+            CHECK(surf != nullptr, "video: no surface of type %#x", (unsigned)type);
+            if (!surf) return;
+            IOSurfaceSetValue(surf, CFSTR("IOSurfaceYCbCrMatrix"), matrix);
+            MTLTextureDescriptor *vd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)500 /* YCBCR8_420_2P */
+                                                                                          width:w height:h mipmapped:NO];
+            vd.usage = usage;
+            id<MTLTexture> t = nil;
+            for (int k = 0; k < 2; k++) {
+                IOSurfaceLock(surf, 0, nullptr);
+                uint8_t *y = (uint8_t *)IOSurfaceGetBaseAddressOfPlane(surf, 0), *c = (uint8_t *)IOSurfaceGetBaseAddressOfPlane(surf, 1);
+                memset(y, 128, row * h); memset(c, 128, row * h / 2);
+                for (size_t j = h / 2 - 4; j < h / 2 + 4; j++) memset(y + j * row + w / 2 - 4, pictures[k][0], 8);
+                for (size_t j = h / 4 - 2; j < h / 4 + 2; j++)
+                    for (size_t i = w / 4 - 2; i < w / 4 + 2; i++) { c[j * row + i * 2] = pictures[k][1]; c[j * row + i * 2 + 1] = pictures[k][2]; }
+                IOSurfaceUnlock(surf, 0, nullptr);
+                if (!t) t = [dev newTextureWithDescriptor:vd iosurface:surf plane:0];
+                CHECK(t != nil, "video: no texture over a surface of type %#x with usage %#lx", (unsigned)type, (unsigned long)usage);
+                if (!t) break;
+                const uint8_t *got = drawn(sample, t, nil);
+                CHECK(abs(got[0] - want[k][0]) <= 2 && abs(got[1] - want[k][1]) <= 2 && abs(got[2] - want[k][2]) <= 2 && got[3] == 255,
+                      "video: picture %d of type %#x with usage %#lx reads (%u,%u,%u,%u), not (%u,%u,%u)", k, (unsigned)type,
+                      (unsigned long)usage, SHOWN(got), want[k][0], want[k][1], want[k][2]);
+            }
+            CFRelease(surf);
+        };
+        const uint8_t v709[2][3] = { { 63, 102, 240 }, { 90, 178, 151 } }, f601[2][3] = { { 29, 255, 107 }, { 97, 181, 150 } };
+        const uint8_t v709Read[2][3] = { { 255, 0, 0 }, { 128, 63, 192 } }, f601Read[2][3] = { { 0, 0, 254 }, { 128, 63, 191 } };
+        const MTLTextureUsage usages[] = { MTLTextureUsageShaderRead, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget };
+        for (MTLTextureUsage usage : usages) {
+            video('420v', CFSTR("ITU_R_709_2"), usage, v709, v709Read);
+            video('420f', CFSTR("ITU_R_601_4"), usage, f601, f601Read);
+        }
         #undef SHOWN
-        printf("  swizzles and texture pairs at a computed index: read\n");
+        printf("  swizzles, texture pairs at a computed index and video surfaces: read\n");
     }
     // 12. A surface read while its writer holds the lock, and again once it has been locked after the write
     {

@@ -39,7 +39,7 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
 - The device class must conform to `MTLDeviceSPI` (`MTLAddDevice` asserts it).
 - `targetDeviceArchitecture` must be an `MTLTargetDeviceArchitecture` (the AIR type here), or binary archives assert.
 - A browser's GPU process (Chrome's) may write no file but the system Metal cache's own, by name, so no directory takes
-  the shader cache: the device then opens with its shaders kept in memory (`patches/metal2vulkan/0006`), and says so
+  the shader cache: the device then opens with its shaders kept in memory, and says so
   once. Its sandbox lets it open the bridge's user client because that hangs off an `IOAccelerator`.
 - That process is arm64e (Chrome's "Aperitif" helpers) and draws through ANGLE, Dawn and Skia Graphite, which need what
   CoreAnimation does not: multisample passes that resolve into a texture, store actions set by the encoder, depth bias,
@@ -49,12 +49,29 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
   NVIDIA's ("unsupported due to scarcity of the hardware"), looks for the vendor from the device's parent upwards, and
   Chrome then falls back to software for everything. Without one Dawn logs "Failed to find vendor id" and goes on.
 - NVIDIA's shader compiler (580.178.04) ends the host's render worker on one comparison of metal2vulkan's flat-grid
-  kernels (ANGLE's index conversion); `patches/metal2vulkan/0007` asks the same question another way.
+  kernels (ANGLE's index conversion); `patches/metal2vulkan/0003` asks the same question another way.
 - WindowServer's framebuffers are protected surfaces (`IOSurfaceProtectionOptions`) while protected video plays:
   `IOSurfaceLock` succeeds and `IOSurfaceGetBaseAddress` is NULL. The device draws into such a surface through the
   bridge's user client, which maps its pages into the process (`kexts/XnuDrm`, method 5).
 - A texture's swizzle (its descriptor's, or a view's) reaches metal2vulkan: ANGLE reads a depth texture as
   `(d, 0, 0, 1)` through a view swizzled `(red, zero, zero, one)`, where the unswizzled read is Metal's `(d, d, d, 1)`.
 - A GLSL sampler array indexed by a loop's variable is, in ANGLE's Metal shader, an array of texture and sampler
-  addresses read at a run-time index. `patches/metal2vulkan/0008` keeps the two members' addresses apart there (each
+  addresses read at a run-time index. `patches/metal2vulkan/0004` keeps the two members' addresses apart there (each
   access is at its member's offset modulo the element's size), so a texture is still one of the textures.
+- Where the device imports the hosted pages (Venus over a host whose driver takes them), a texture over an IOSurface is
+  over the surface's own pages: nothing is copied either way, so what the copies ordered has to be ordered here. Of one
+  surface every request of the same form gets the same texture (metal2vulkan tracks two images over the same pages apart).
+  The surface is in use (`IOSurfaceIncrementUseCount`) until the GPU is done with it, as with Apple's drivers, or Core
+  Animation draws the next frame into pages WindowServer still reads. While a process has a frame in flight that draws
+  into the pages, the surface's value `XnuCpuMetalWriting.<pid>` is true, and another process waits for it before it
+  reads. Each of these left black or half-drawn areas in windows where it was missing.
+- WindowServer's framebuffers alone are drawn as images of their own, which the frame's last pass copies to their pages:
+  WindowServer draws into a framebuffer the host may still be showing.
+- XnuDisplay gives up the frame it waits for when a newer one is swapped. A frame's commit returns once the frame before
+  it is finished, so where a frame takes longer than the display's period each is still shown.
+- Every new texture was zeroed by the GPU ahead of its first use: 100 MB a frame in WindowServer at 3024x1964, most of
+  them targets that their first pass clears or does not load. `patches/metal2vulkan/0008` leaves it to that pass.
+- A video's picture is a `420v` or `420f` surface opened as one texture of its two planes (`patches/metal2vulkan/0009`).
+- Not there: a 2D array texture over a buffer, pipeline states in argument buffers (`gpuResourceID`), and `getBytes` of a
+  multisampled texture in other formats than a stencil, a 16-bit or float depth, `RGBA8Unorm` and `BGRA8Unorm`. Each fails
+  with a message that says so.

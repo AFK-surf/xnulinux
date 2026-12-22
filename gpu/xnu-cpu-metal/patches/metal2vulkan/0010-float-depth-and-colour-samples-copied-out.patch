@@ -1,0 +1,404 @@
+From: xnulinux
+Subject: [PATCH] blit: the samples of a 32-bit float depth, and of 8-bit colour, copied out
+
+Metal's getBytes of a multisampled texture gives each pixel's samples, and a blit to a buffer is the one way the runtime
+moves samples out of an image. Its kernel took a stencil and a 16-bit depth. It takes a 32-bit float depth too (its
+bits, alone or beside a stencil), which Chess reads to find the piece under the pointer, and RGBA8Unorm and BGRA8Unorm.
+A copy into such a texture stays refused.
+
+---
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 05200ccbc..41fec611b 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -4418,7 +4418,8 @@ while the driver's exit handler waited on a lock, with every runtime thread alre
+ ### Known gaps of blit encoders
+ 
+ - A blit's copy between a buffer and a multisample texture is refused (`Gap::TextureBytes`,
+-  its cause each): of a colour format (`Multisample`); of a 32-bit float depth's depth
++  its cause each): of a colour format (`Multisample`), but out of an `RGBA8Unorm` or `BGRA8Unorm`
++  one, whose kernel packs each sample's four codes; into a 32-bit float depth's depth
+   (`Depth32Float`, `Depth32Float_Stencil8`; `MultisampleFloatDepth`), as the draw that would write
+   it takes no value outside `[0, 1]` through `FragDepth`, and Metal's copy of `-0.0`, values
+   outside `[0, 1]`, NaNs and infinities into one is to be read on a Mac first; into a texture made
+diff --git a/crates/metal2vulkan-runtime/src/blit.rs b/crates/metal2vulkan-runtime/src/blit.rs
+index eaf51a64c..46a233b7c 100644
+--- a/crates/metal2vulkan-runtime/src/blit.rs
++++ b/crates/metal2vulkan-runtime/src/blit.rs
+@@ -581,7 +581,8 @@ impl BlitCommandEncoder {
+     /// sampled-image array and stores it in the layout
+     /// [`copy_from_buffer_with_options`](Self::copy_from_buffer_with_options) reads, a depth as
+     /// the code nearest its value, counted in
+-    /// [`Metrics::sample_copies`](crate::Metrics::sample_copies).
++    /// [`Metrics::sample_copies`](crate::Metrics::sample_copies). So are a multisample texture's
++    /// 32-bit float depth, its bits, and the samples of an `RGBA8Unorm` or `BGRA8Unorm` one.
+     ///
+     /// Err: as [`copy_from_buffer_with_options`](Self::copy_from_buffer_with_options)'s, but of a
+     /// multisample texture [`Gap::TextureBytes`] for one made without `ShaderRead` usage, which
+diff --git a/crates/metal2vulkan-runtime/src/blit/samples.rs b/crates/metal2vulkan-runtime/src/blit/samples.rs
+index 0781b34f1..ef0e2204a 100644
+--- a/crates/metal2vulkan-runtime/src/blit/samples.rs
++++ b/crates/metal2vulkan-runtime/src/blit/samples.rs
+@@ -1,5 +1,5 @@
+ //! A blit copy between a buffer and the samples of a multisample texture's depth or stencil
+-//! aspect: `copyFromBuffer:...toTexture:...options:` and `copyFromTexture:...toBuffer:...options:`
++//! aspect, or out of the samples of an `RGBA8Unorm` or `BGRA8Unorm` one: `copyFromBuffer:...toTexture:...options:` and `copyFromTexture:...toBuffer:...options:`
+ //! of a multisample texture, which Vulkan's copy commands do not take (a buffer copy's image is
+ //! single-sample), recorded as the runtime's own work.
+ //!
+@@ -38,7 +38,7 @@ use crate::record::{memory_barrier, Reach};
+ use crate::texture::{place, Attachment, Placed, Region, Texture, TextureObject};
+ use ash::vk;
+ use metal2vulkan::metal::format as formats;
+-use metal2vulkan::metal::TextureType;
++use metal2vulkan::metal::{PixelFormat, TextureType};
+ use metal2vulkan::pipeline::{OwnKernel, SampleAspect, SampleBytes, SampleWrite};
+ use std::sync::Arc;
+ 
+@@ -92,11 +92,13 @@ enum Work {
+ /// a sample as: a plane option's aspect, `None`'s the format's one aspect.
+ ///
+ /// Err: [`Gap::TextureBytes`] for a plane option of a format without its aspect, `None` of a
+-/// format of depth and stencil both, a colour format, and a depth but a 16-bit unsigned
+-/// normalized one.
++/// format of depth and stencil both, a colour format but, out of the texture, `RGBA8Unorm` and
++/// `BGRA8Unorm`, and a depth but a 16-bit unsigned normalized one and, out of the texture, a
++/// 32-bit float one.
+ fn aspect(
+     side: &Side<'_>,
+     option: BlitOption,
++    into_image: bool,
+ ) -> Result<(vk::ImageAspectFlags, SampleAspect), Error> {
+     use vk::ImageAspectFlags as A;
+     let pixel_format = side.descriptor.pixel_format;
+@@ -108,7 +110,16 @@ fn aspect(
+     };
+     let metal = formats::aspects(pixel_format).map(A::from);
+     let Some(metal) = metal.filter(|metal| !metal.contains(A::COLOR)) else {
+-        return Err(refused(TextureBytesCause::Multisample));
++        let bgra = match pixel_format {
++            PixelFormat::RGBA8Unorm => false,
++            PixelFormat::BGRA8Unorm => true,
++            _ => return Err(refused(TextureBytesCause::Multisample)),
++        };
++        return match (option, into_image) {
++            (BlitOption::None, false) => Ok((A::COLOR, SampleAspect::Unorm8x4 { bgra })),
++            (BlitOption::None, true) => Err(refused(TextureBytesCause::Multisample)),
++            _ => Err(refused(TextureBytesCause::NoSuchAspect)),
++        };
+     };
+     let aspect = match option {
+         BlitOption::None if metal == A::DEPTH || metal == A::STENCIL => metal,
+@@ -122,9 +133,10 @@ fn aspect(
+     match (aspect, side.format) {
+         (A::STENCIL, _) => Ok((aspect, SampleAspect::Stencil)),
+         (_, vk::Format::D16_UNORM) => Ok((aspect, SampleAspect::Depth16)),
+-        (_, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT) => {
+-            Err(refused(TextureBytesCause::MultisampleFloatDepth))
+-        }
++        (_, vk::Format::D32_SFLOAT | vk::Format::D32_SFLOAT_S8_UINT) => match into_image {
++            true => Err(refused(TextureBytesCause::MultisampleFloatDepth)),
++            false => Ok((aspect, SampleAspect::Depth32)),
++        },
+         _ => Err(refused(TextureBytesCause::PackedDepth)),
+     }
+ }
+@@ -158,12 +170,12 @@ fn check(
+             cause,
+         })
+     };
+-    let (vk_aspect, aspect) = aspect(&side, option)?;
+-    // The texture's element reads its depth where its format has one, else its stencil.
++    let (vk_aspect, aspect) = aspect(&side, option, into_image)?;
++    // The texture's element reads its depth where its format has one, else its one aspect.
+     let metal = formats::aspects(pixel_format).map(A::from);
+     let read = match metal.is_some_and(|metal| metal.contains(A::DEPTH)) {
+         true => A::DEPTH,
+-        false => A::STENCIL,
++        false => vk_aspect,
+     };
+     let element = match into_image {
+         true if !texture.depth_stencil_target() => {
+@@ -280,6 +292,9 @@ impl BlitCommandEncoder {
+                         SampleWrite::StencilExport
+                     }
+                     SampleAspect::Stencil => SampleWrite::StencilBit,
++                    SampleAspect::Depth32 | SampleAspect::Unorm8x4 { .. } => {
++                        unreachable!("`aspect` refuses a copy in of {:?}", samples.aspect)
++                    }
+                 };
+                 let key = DrawKey {
+                     write,
+diff --git a/crates/metal2vulkan-runtime/src/error.rs b/crates/metal2vulkan-runtime/src/error.rs
+index 63a5e1868..fd4fcd168 100644
+--- a/crates/metal2vulkan-runtime/src/error.rs
++++ b/crates/metal2vulkan-runtime/src/error.rs
+@@ -1890,10 +1890,11 @@ pub enum TextureBytesCause {
+     PackedDepth,
+     /// A multisample texture by [`Texture::replace_region`](crate::Texture::replace_region),
+     /// [`Texture::get_bytes`](crate::Texture::get_bytes) or as a Managed texture's places, or by a
+-    /// blit copy of a colour format: Vulkan's copies between bytes and an image are single-sample,
+-    /// and the runtime's own copies move a multisample texture's stencil and 16-bit depth alone.
++    /// blit copy of a colour format, but one out of an `RGBA8Unorm` or `BGRA8Unorm` texture:
++    /// Vulkan's copies between bytes and an image are single-sample, and the runtime's own copies
++    /// move no other colour format's samples.
+     Multisample,
+-    /// A blit copy of the depth of a multisample texture of a 32-bit float depth
++    /// A blit copy into the depth of a multisample texture of a 32-bit float depth
+     /// (`Depth32Float`, `Depth32Float_Stencil8`): the runtime's own draw writes a depth through
+     /// `FragDepth`, which takes no value outside `[0, 1]` and may not keep a `-0.0`, a NaN or a
+     /// denormal, which Metal's copy into such a texture has not been read to keep or not.
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 43fecb226..f8b499799 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -680,6 +680,7 @@ labels! {
+     MoltenvkSemaphoresRead = "moltenvk_semaphores_read",
+     MultisampleBytes = "multisample_bytes",
+     MultisampleBytesDepth16Part = "multisample_bytes_depth16_part",
++    MultisampleBytesOut = "multisample_bytes_out",
+     NarrowAttributes = "narrow_attributes",
+     NarrowClamps = "narrow_clamps",
+     NarrowConversions = "narrow_conversions",
+diff --git a/crates/metal2vulkan-runtime/src/tests/multisample_bytes.rs b/crates/metal2vulkan-runtime/src/tests/multisample_bytes.rs
+index b0924c595..8bc7be231 100644
+--- a/crates/metal2vulkan-runtime/src/tests/multisample_bytes.rs
++++ b/crates/metal2vulkan-runtime/src/tests/multisample_bytes.rs
+@@ -581,3 +581,115 @@ fn every_device_draws_through_its_state_after_a_sample_copy_in_its_command_buffe
+         println!("{name}: both encoders drew through their state, a sample copy between them");
+     });
+ }
++
++/// The samples of a cleared 4-sample texture of a 32-bit float depth, alone and beside a stencil,
++/// and of `RGBA8Unorm` and `BGRA8Unorm`, a 3 x 2 region at (2, 1) of each copied out: each
++/// sample's four bytes, a depth's bits and a colour's codes in the format's own order, rows 60
++/// bytes apart, and the bytes between and after them untouched. A copy in stays refused.
++#[test]
++fn every_device_copies_out_the_samples_of_a_float_depth_or_an_8_bit_colour_texture() {
++    use crate::error::TextureBytesCause;
++    use crate::{ClearColor, Error, Gap};
++    const SAMPLES: u32 = 4;
++    const SIZE: [u32; 3] = [3, 2, 1];
++    const ROW: usize = 60;
++    let codes = [0x11, 0x22, 0x33, 0x44];
++    let depth = 0.3f32;
++    let refused = TextureBytesCause::MultisampleFloatDepth;
++    let rows = [
++        (
++            PixelFormat::Depth32Float,
++            BlitOption::None,
++            depth.to_le_bytes(),
++            refused,
++        ),
++        (
++            PixelFormat::Depth32FloatStencil8,
++            BlitOption::DepthFromDepthStencil,
++            depth.to_le_bytes(),
++            refused,
++        ),
++        (
++            PixelFormat::RGBA8Unorm,
++            BlitOption::None,
++            codes,
++            TextureBytesCause::Multisample,
++        ),
++        (
++            PixelFormat::BGRA8Unorm,
++            BlitOption::None,
++            [0x33, 0x22, 0x11, 0x44],
++            TextureBytesCause::Multisample,
++        ),
++    ];
++    each_device(Label::MultisampleBytesOut, |name, _, device| {
++        if !device.supports_texture_sample_count(SAMPLES) {
++            println!("{name}: not run: the device makes no texture of {SAMPLES} samples");
++            return;
++        }
++        let _textures = (device.grant_indices(IndexClass::Texture, 4096, rows.len() as u32))
++            .unwrap_or_else(|error| panic!("{name}: {error}"));
++        for (index, (format, option, unit, cause)) in (4096..).zip(rows) {
++            let what = format!("{name}: {format:?}");
++            let mut d = TextureDescriptor::new(TextureType::Type2DMultisample, format, SIDE, SIDE);
++            d.sample_count = SAMPLES;
++            d.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
++            d.storage_mode = StorageMode::Private;
++            let texture = (device.new_texture(&d, Some(index)))
++                .unwrap_or_else(|error| panic!("{what}: {error}"));
++            let mut pass = RenderPassDescriptor::default();
++            if cause == refused {
++                let z = &mut pass.depth_attachment;
++                z.texture = Some(texture.clone());
++                z.load_action = LoadAction::Clear;
++                z.store_action = StoreAction::Store;
++                z.clear_depth = f64::from(depth);
++            } else {
++                let c = &mut pass.color_attachments[0];
++                c.texture = Some(texture.clone());
++                c.load_action = LoadAction::Clear;
++                c.store_action = StoreAction::Store;
++                let [r, g, b, a] = codes.map(|code| f64::from(code) / 255.0);
++                c.clear_color = ClearColor::new(r, g, b, a);
++            }
++            let mut buffers = Buffers::new(&device);
++            let back = buffers.of(&device, &[UNWRITTEN; 2 * ROW + 8]);
++            let queue = device.new_command_queue(4).expect("a queue");
++            let command_buffer = queue.command_buffer().expect("a command buffer");
++            (command_buffer.render_command_encoder(&pass))
++                .unwrap_or_else(|error| panic!("{what}: the clear: {error}"))
++                .end_encoding();
++            let at = TexturePlace {
++                slice: 0,
++                level: 0,
++                origin: [2, 1, 0],
++            };
++            let layout = BufferLayout {
++                offset: 4,
++                bytes_per_row: ROW as u64,
++                bytes_per_image: 0,
++            };
++            let mut blit = (command_buffer.blit_command_encoder())
++                .unwrap_or_else(|error| panic!("{what}: {error}"));
++            blit.copy_from_texture_to_buffer_with_options(
++                &texture, at, SIZE, &back, layout, option,
++            )
++            .unwrap_or_else(|error| panic!("{what}: the copy out: {error}"));
++            let into =
++                blit.copy_from_buffer_with_options(&back, layout, SIZE, &texture, at, option);
++            assert!(
++                matches!(into, Err(Error::Unsupported(Gap::TextureBytes { cause: c, .. })) if c == cause),
++                "{what}: a copy in: {into:?}"
++            );
++            blit.end_encoding();
++            run(&what, &command_buffer);
++            let mut want = [UNWRITTEN; 2 * ROW + 8];
++            let units = (SIZE[0] * SAMPLES) as usize;
++            for (row, i) in (0..2).flat_map(|row| (0..units).map(move |i| (row, i))) {
++                want[4 + row * ROW + 4 * i..][..4].copy_from_slice(&unit);
++            }
++            assert_eq!(read(&back)[..want.len()], want, "{what}: the bytes");
++            println!("{what}: every sample of the region copied out, and none in");
++        }
++    });
++}
+diff --git a/crates/metal2vulkan/src/pipeline/own/samples.rs b/crates/metal2vulkan/src/pipeline/own/samples.rs
+index 20e596f52..ec6a09146 100644
+--- a/crates/metal2vulkan/src/pipeline/own/samples.rs
++++ b/crates/metal2vulkan/src/pipeline/own/samples.rs
+@@ -1,5 +1,5 @@
+ //! The modules that move the bytes of a buffer to and from each sample of a multisample texture's
+-//! depth or stencil aspect: Metal's `copyFromBuffer:...toTexture:...options:` and
++//! depth or stencil aspect, and out of each of a color of four 8-bit channels: Metal's `copyFromBuffer:...toTexture:...options:` and
+ //! `copyFromTexture:...toBuffer:...options:` of a multisample texture, which Vulkan's copy
+ //! commands do not take (a buffer copy's image is single-sample).
+ //!
+@@ -50,6 +50,14 @@ pub enum SampleAspect {
+     /// A 16-bit unsigned normalized depth: two bytes a sample, the depth's code `c`, the depth
+     /// `c / 65535`.
+     Depth16,
++    /// A 32-bit float depth, copied out alone: four bytes a sample, the depth's bits.
++    Depth32,
++    /// A color of four 8-bit unsigned normalized channels, copied out alone: four bytes a sample,
++    /// red, green, blue and alpha, or blue first where `bgra`.
++    Unorm8x4 {
++        /// Whether the bytes are blue, green, red and alpha.
++        bgra: bool,
++    },
+ }
+ 
+ impl SampleAspect {
+@@ -58,6 +66,7 @@ impl SampleAspect {
+         match self {
+             SampleAspect::Stencil => 1,
+             SampleAspect::Depth16 => 2,
++            SampleAspect::Depth32 | SampleAspect::Unorm8x4 { .. } => 4,
+         }
+     }
+ }
+@@ -307,11 +316,13 @@ pub(super) fn verified(module: TypedModule, profile: &DeviceProfile) -> Result<V
+ }
+ 
+ /// The heap class of the kernel's image array of `aspect`: 2D multisample sampled images, arrayed
+-/// where `arrayed`, unsigned for a stencil, float for a depth.
++/// where `arrayed`, unsigned for a stencil, float for a depth or a color.
+ fn heap_kind(aspect: SampleAspect, arrayed: bool) -> ResourceKind {
+     let sampled_type = match aspect {
+         SampleAspect::Stencil => SampledType::Uint,
+-        SampleAspect::Depth16 => SampledType::Float,
++        SampleAspect::Depth16 | SampleAspect::Depth32 | SampleAspect::Unorm8x4 { .. } => {
++            SampledType::Float
++        }
+     };
+     ResourceKind::Heap(HandleClass::Image(ImageHandleClass {
+         dim: ImageDim::D2,
+@@ -406,10 +417,14 @@ pub(super) fn samples_to_bytes(aspect: SampleAspect, arrayed: bool) -> BResult<T
+         elem: t.i32_,
+         len: 2 + u8::from(arrayed),
+     })?;
++    let vec4 = mb.ty(Type::Vector {
++        elem: t.f32_,
++        len: 4,
++    })?;
+     let void = mb.ty(Type::Void)?;
+     let sampled_type = match aspect {
+         SampleAspect::Stencil => t.u32_,
+-        SampleAspect::Depth16 => t.f32_,
++        SampleAspect::Depth16 | SampleAspect::Depth32 | SampleAspect::Unorm8x4 { .. } => t.f32_,
+     };
+     let image = mb.ty(Type::Image(ImageType {
+         sampled_type,
+@@ -503,6 +518,24 @@ pub(super) fn samples_to_bytes(aspect: SampleAspect, arrayed: bool) -> BResult<T
+                 let to = fb.device_place(to, t.u16_)?;
+                 fb.store(to, code, aligned(2))?;
+             }
++            SampleAspect::Depth32 => {
++                let bits = fb.convert(ConvOp::Bitcast, first, t.u32_)?;
++                let to = fb.device_place(to, t.u32_)?;
++                fb.store(to, bits, aligned(4))?;
++            }
++            SampleAspect::Unorm8x4 { bgra } => {
++                // Each channel's code, a byte a channel from the lowest up.
++                let texel = match bgra {
++                    true => {
++                        let [b, g, r, a] = [2, 1, 0, 3].map(|c| fb.composite_extract(texel, &[c]));
++                        fb.composite_construct(vec4, &[b?, g?, r?, a?])?
++                    }
++                    false => texel,
++                };
++                let bytes = fb.glsl(GlslOp::PackUnorm4x8, &[texel])?;
++                let to = fb.device_place(to, t.u32_)?;
++                fb.store(to, bytes, aligned(4))?;
++            }
+         }
+         Ok(ArmEnd::FallThrough(Vec::new()))
+     });
+@@ -629,13 +662,13 @@ fn sample_writes(write: SampleWrite) -> BResult<TypedModule> {
+     let zero = k32(&mut fb, 0)?;
+     let offset = fb.select(inside, offset, zero)?;
+     let from = advance(&mut fb, &t, address, offset)?;
+-    let unit = match write.aspect() {
+-        SampleAspect::Stencil => {
++    let unit = match write {
++        SampleWrite::StencilExport | SampleWrite::StencilBit => {
+             let from = fb.device_place_read_only(from, t.u8_)?;
+             let byte = fb.load(from, aligned(1))?;
+             fb.convert(ConvOp::UConvert, byte, t.u32_)?
+         }
+-        SampleAspect::Depth16 => {
++        SampleWrite::Depth16 => {
+             let from = fb.device_place_read_only(from, t.u16_)?;
+             let code = fb.load(from, aligned(2))?;
+             fb.convert(ConvOp::UConvert, code, t.u32_)?
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 14eb75058..96bdc7635 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -10547,7 +10547,9 @@ variant	metal2vulkan::pipeline::RuntimeFact::VertexFetch	VertexFetch { attr: u32
+ variant	metal2vulkan::pipeline::RuntimeFact::ViewportCount	ViewportCount
+ variant	metal2vulkan::pipeline::RuntimeFact::ZeroedColor	ZeroedColor { color: u32, format: crate::metal::PixelFormat }
+ variant	metal2vulkan::pipeline::SampleAspect::Depth16	Depth16
++variant	metal2vulkan::pipeline::SampleAspect::Depth32	Depth32
+ variant	metal2vulkan::pipeline::SampleAspect::Stencil	Stencil
++variant	metal2vulkan::pipeline::SampleAspect::Unorm8x4	Unorm8x4 { bgra: bool }
+ variant	metal2vulkan::pipeline::SampleWrite::Depth16	Depth16
+ variant	metal2vulkan::pipeline::SampleWrite::StencilBit	StencilBit
+ variant	metal2vulkan::pipeline::SampleWrite::StencilExport	StencilExport

@@ -82,7 +82,7 @@ the same in each case (`view.sh`, below).
 |---|---|---|---|
 | no Metal | nothing | nothing | `sudo bash ~/xnuvm/host/run.sh` |
 | CPU rendering | `/Library/GPUBundles/XnuCpuMetal.bundle` | nothing | the same |
-| the Mac's GPU | the bundle built with the Venus driver, and the file `/Library/GPUBundles/XnuCpuMetal.tile-ordered-inputs` | a `cma=` boot, virglrenderer 1.3.0 with the repository's patch, `drm/xnudrmd` | `sudo GPU=auto bash ~/xnuvm/host/run.sh` |
+| the Mac's GPU | the bundle built with the Venus driver | a `cma=` boot, virglrenderer 1.3.0 with the repository's patch, `drm/xnudrmd` | `sudo GPU=auto bash ~/xnuvm/host/run.sh` |
 
 - **No Metal.** A disk without the bundle has no Metal device at all. Not run here: every disk had the bundle.
 - **CPU rendering.** The bundle (`gpu/xnu-cpu-metal/README.md`, built on macOS; `scripts/mk-macvm-disk.sh` puts it
@@ -105,9 +105,7 @@ the same in each case (`view.sh`, below).
         cp gpu/xnu-drm/xnudrmd ~/xnuvm/host/drm/
 
   - On the disk: the bundle with `libvulkan_virtio.dylib` in it (`gpu/venus/build-darwin.sh`, then the bundle's own
-    build) and `gpu/xnu-cpu-metal/patches/metal2vulkan/0009`. In the running system, from its console:
-    `touch /Library/GPUBundles/XnuCpuMetal.tile-ordered-inputs` (Honeykrisp orders a tile's reads without saying so
-    in a way the Metal layer knows; without the file WindowServer ends a second after the login).
+    build), and nothing beside it.
   - `run.sh` starts `xnudrmd` before `xnu.ko`, on the cores the hosted system does not have, and says
     `xnudrmd: serving virglrenderer (Venus)`; its log is `run/xnudrmd.log`. In the hosted system
     `Virtio-GPU Venus (Apple M1 Pro (G13S C0))` is the device.
@@ -387,16 +385,9 @@ ones when it listed a mapping's physical ranges (fki answers one address a page 
 mapping came out as 36 ranges of which 27 were not addresses, and the hosted driver's `vkCreateInstance` failed
 (`Venus backend open failed (device open: OutOfMemory(Host))`, then lavapipe). 
 
-WindowServer then ended a second after the login (and the system waited at the login window): its first pipeline of
-a session blends into an extended-range attachment, which the Metal layer computes in the function over its own read
-of the attachment and builds only where that read is ordered, by the pixel interlock or rasterization-order color
-attachment access (`newRenderPSO failed ... Unsupported { feature: FramebufferFetch, needs: AnyOf(...)`, then Core
-Animation's `Metal failed to build render pipeline`). Honeykrisp has neither, and has
-`dynamicRenderingLocalRead`. `gpu/xnu-cpu-metal/patches/metal2vulkan/0009` takes such a device for one that orders
-the read when `METAL2VULKAN_TILE_ORDERED_INPUTS=1`, which the plugin sets where the file
-`/Library/GPUBundles/XnuCpuMetal.tile-ordered-inputs` exists. With it the login goes through and the desktop is drawn
-on the GPU (17 clients of `xnudrmd`, a render process each). Whether the GPU orders the overlapping fragments of one
-draw was not tested, nor how fast any of it is; the desktop picture is the plain yellow of the CPU renderer's runs.
+WindowServer blends in its shaders over their own read of the target, an extended-range one at its login. Honeykrisp has
+neither the pixel interlock nor rasterization-order attachment access; metal2vulkan reads the target there through the
+attachment feedback loop, with a barrier before each such draw.
 
 ## Open
 
