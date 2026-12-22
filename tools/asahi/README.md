@@ -155,6 +155,11 @@ minute after `started`. The screen is 1280x800 until another mode is asked for (
   the keyboard, GNOME's shortcuts go to the hosted system, and the Super key is its Command key; GNOME asks once
   whether the window may. Super+Alt+Left and Super+Alt+Right are not passed on: they give the shortcuts back, and
   are GNOME's own way to the next workspace, so the same keys go from Fedora to macOS and back.
+- **The machine.** `run.sh` gives the hosted system this Mac's model identifier, chip and marketing name
+  (`xnu.ko model= soc_name= product_name=`), which `identity.sh` takes from the device tree: `Mac14,9`, `Apple M2 Pro`
+  and `MacBook Pro (14-inch, M2 Pro, 2023)` for the board `j414s`. `MODEL=`, `SOC_NAME=` and `PRODUCT_NAME=` say
+  otherwise; `MODEL=VirtualMac2,1 SOC_NAME="Apple Virtual" PRODUCT_NAME=xnulinux` is what it was before. Only the
+  names are the Mac's: the chip and board numbers Image4 reads stay those of Apple's virtual platform.
 - **On a VT of its own.** `tools/hosted/xnu-vt` (`docs/display.md`) with `--output gpu` shows the hosted frames
   through Honeykrisp with no copy on the CPU, at the panel's refresh (120 Hz on an M2 Pro MacBook Pro), the pages
   imported as fki's dma-buf; `--mode native@2` gives macOS the panel's resolution at twice the density. Start it from

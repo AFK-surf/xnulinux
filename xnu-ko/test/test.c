@@ -442,12 +442,12 @@ static int bad;
 /* what a case asked for, in XNU's terms; as it stands, the module's defaults on the default host */
 static struct {
 	int cpus; unsigned long ecpus;
-	const char *model, *soc, *gpu, *root_uuid, *boot_uuid, *preboot_uuid, *args;
+	const char *model, *soc, *product, *gpu, *root_uuid, *boot_uuid, *preboot_uuid, *args;
 	int fb_w, fb_h, vm16k, md0;	/* md0: the root is a RAM disk or a host disk (rd=md0) */
 	int fb_max_w, fb_max_h;		/* the largest mode there is room for, when larger than fb_w x fb_h */
 	const char *serial, *dram_type, *dram_vendor, *disk_medium;
 	unsigned long ecid;
-} want = { 1, 0, "VirtualMac2,1", "Apple Virtual", 0, 0, 0, 0, 0, 1280, 800, 1, 0 };
+} want = { 1, 0, "VirtualMac2,1", "Apple Virtual", "xnulinux", 0, 0, 0, 0, 0, 1280, 800, 1, 0 };
 
 static const struct xr_node *dt_root;
 static const struct xr_node *at(const char *path)
@@ -709,7 +709,7 @@ static int boot_data(uint64_t image_end)
 	CK(xr_find(dt_root, "name", "product") == n, "the first node named \"product\" is not /product");
 	str(n, "/product", "unique-model", want.model);
 	str(n, "/product", "sub-product-type", want.model);
-	CK(xr_is_str(prop(n, "/product", "product-name", 0)), "/product \"product-name\" is not a string");
+	str(n, "/product", "product-name", want.product);
 	u32(n, "/product", "udid-version", 2);
 	if (want.soc) str(n, "/product", "product-soc-name", want.soc); else none(n, "/product", "product-soc-name");
 	/* /sgx: kexts/XnuCpuMetal matches "xnulinux,gpu" and takes a "model" of up to 64 bytes with its terminator */
@@ -1048,6 +1048,7 @@ static int c_el0_mpidr_non_roundtrip_boot(void)
 static int c_names(void)
 {
 	small(); model = (char *)(want.model = "Mac16,10"); soc_name = (char *)(want.soc = "Cortex-X925"); gpu_model = (char *)(want.gpu = "NVIDIA GB10");
+	product_name = (char *)(want.product = "MacBook Pro (14-inch, M2 Pro, 2023)");
 	return insmod(0, handed);
 }
 static int c_names_empty(void) { small(); soc_name = ""; want.soc = 0; gpu_model = ""; return insmod(0, handed); }
@@ -1956,7 +1957,7 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "a host CPU whose MPIDR Aff2 wraps to an existing slot (Aff2=16): the CPUs below it", c_cpus_aff2_dup },
 	{ "EL0 host: a secondary CPU whose MPIDR does not round-trip through 4+4+4 slot is cut", c_el0_mpidr_non_roundtrip_sec },
 	{ "EL0 host: a boot CPU whose MPIDR does not round-trip through 4+4+4 slot is refused", c_el0_mpidr_non_roundtrip_boot },
-	{ "model, soc_name and gpu_model: in the root, /product and /sgx", c_names },
+	{ "model, soc_name, product_name and gpu_model: in the root, /product and /sgx", c_names },
 	{ "soc_name and gpu_model given empty: no property", c_names_empty },
 	{ "serial, ecid, dram_type, dram_vendor and disk_medium: in the root and /chosen", c_hardware },
 	{ "serial, dram_type, dram_vendor and disk_medium given empty: no property", c_hardware_empty },

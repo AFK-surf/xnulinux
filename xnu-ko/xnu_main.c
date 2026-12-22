@@ -325,6 +325,9 @@ module_param(model, charp, 0444);
 /* XNU reads /product/product-soc-name for machdep.cpu.brand_string. Playwright looks for "Apple" there via Node.js. */
 static char *soc_name = "Apple Virtual";
 module_param(soc_name, charp, 0444);
+/* /product/product-name: a Mac's marketing name there, e.g. "MacBook Pro (14-inch, M2 Pro, 2023)". */
+static char *product_name = "xnulinux";
+module_param(product_name, charp, 0444);
 /* XNU's CPUs (bit c: XNU CPU c) of cluster-type 'E' in the device tree: the host's efficiency cores (e.g. the N1X's
  * Cortex-A725s), so the AMP scheduler keeps foreground threads on the 'P' ones. 0: every CPU 'P'. */
 static unsigned long ecpus;
@@ -1535,7 +1538,7 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 	 */
 	adt_prop_str(&a, "sub-product-type", model);
 	adt_prop_str(&a, "unique-model", model);
-	adt_prop_str(&a, "product-name", "xnulinux");
+	adt_prop_str(&a, "product-name", product_name);
 	/* MobileGestalt's device identifier: chip-id and unique-chip-id, as on a Mac */
 	adt_prop_u32(&a, "udid-version", 2);
 	if (soc_name && soc_name[0])
