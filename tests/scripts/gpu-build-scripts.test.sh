@@ -95,6 +95,14 @@ check 'fetch-sources.sh, the unpacking failing half way: it stops, and src/mesa 
 rm "$T/tar-fails"
 /bin/bash "$M/scripts/fetch-sources.sh" > "$T/out" 2>&1; s=$?
 check '... the next run unpacks it whole' [ $s = 0 -a -e "$M/src/mesa/meson.build" -a ! -e "$M/src/mesa/half-unpacked" ]
+mkdir -p "$M/patches/metal2vulkan"; rm "$T/bin/patch"	# the real patch, over a source tree the stand-in git leaves alone
+printf '%s\n' 'diff --git a/new.rs b/new.rs' 'new file mode 100644' '--- /dev/null' '+++ b/new.rs' '@@ -0,0 +1 @@' '+now' \
+  > "$M/patches/metal2vulkan/0001-new.patch"
+echo before > "$M/src/metal2vulkan/new.rs"
+/bin/bash "$M/scripts/fetch-sources.sh" > "$T/out" 2>&1; s=$?
+check 'fetch-sources.sh over a tree with the file an older patch added: the file is the patch'"'"'s now' \
+  [ $s = 0 -a "$(cat "$M/src/metal2vulkan/new.rs")" = now ]
+stub patch < /dev/null
 
 # ---- gpu/venus/build-darwin.sh: uv where its installer puts it (~/.local/bin), which the script's own PATH leaves out
 if [ -x /opt/homebrew/bin/python3 ]; then

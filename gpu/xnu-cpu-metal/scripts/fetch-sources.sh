@@ -26,6 +26,9 @@ apply_patches() {   # apply_patches DIR PATCH_SUBDIR
       echo "patch already applied: $(basename "$p") -> $2"
     else
       echo "applying patch: $(basename "$p") -> $2"
+      # git_at puts back the files upstream has; those a patch adds are still there from the run before, and patch
+      # does not write over them
+      awk '/^--- \/dev\/null/ { getline; sub(/^\+\+\+ b\//, ""); print }' "$p" | while IFS= read -r f; do rm -f "$dir/$f"; done
       patch -d "$dir" -p1 -s -f < "$p"
     fi
   done
