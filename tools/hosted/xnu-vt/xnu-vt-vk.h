@@ -20,8 +20,13 @@ struct vkp_view {
 };
 
 void vkp_init(int drm_fd, uint32_t connector, uint32_t width, uint32_t height, uint32_t mhz);
-/* `base` page aligned, whole pages; NULL drops the slot */
-void vkp_source(unsigned slot, void *base, size_t size);
+/* Whether the device takes the hosted pages as a dma-buf (no VK_EXT_external_memory_host: Honeykrisp) */
+int vkp_dmabuf(void);
+/* `base` page aligned, whole pages, and the same pages as a dma-buf (`fd`, kept by the caller) where vkp_dmabuf();
+ * NULL drops the slot */
+void vkp_source(unsigned slot, void *base, int fd, size_t size);
+/* acquire: on the VT, with master (the display and its swapchain the first time, kept after); release: off it, the GPU
+ * idle, before master is dropped */
 void vkp_acquire(void);
 void vkp_release(void);
 /* begin waits for a free image (vertical sync); copy returns when the GPU has copied, and may be repeated; end queues. */

@@ -29,6 +29,7 @@
 #include <sys/signalfd.h>
 #include <sys/stat.h>
 #include <sys/timerfd.h>
+#include <time.h>
 #include <unistd.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
@@ -74,9 +75,11 @@ struct fb_ctl {
 };
 #define FB_CTL_MAGIC 0x4d424658u
 #define FB_CTL_SIZE 0x40000
+#define HOLD_US 4500   /* and copying and presenting take up to 2.5 ms, of a frame's 8.3 at 120 Hz */
 #define FB_CTL_RANGES ((FB_CTL_SIZE - 128) / 16)
 static volatile struct fb_ctl *ctl;
-static struct { uint32_t id; void *map; size_t len; unsigned long used; } surfaces[VKP_SOURCES];
+static uint64_t fb_pa;   /* where ctl is */
+static struct { uint32_t id; void *map; size_t len; unsigned long used; int dmabuf; } surfaces[VKP_SOURCES];   /* dmabuf: -1 none */
 static unsigned long surface_clock, waits, recopies, forced, imported;
 static pthread_mutex_t gpu_lock = PTHREAD_MUTEX_INITIALIZER;
 static int gpu, gpu_on, gpu_wanted;
@@ -89,6 +92,13 @@ static double px, py;
 static struct rec out[256];
 static int nout;
 static unsigned long frames, records;
+
+static uint64_t now_us(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000 + (uint64_t)t.tv_nsec / 1000;
+}
 
 static void put(uint16_t type, uint16_t code, int32_t value)
 {
@@ -182,6 +192,13 @@ static void close_devices(void)
     ndev = 0;
 }
 
+static void gpu_hold(void)
+{
+    __atomic_store_n(&gpu_wanted, 1, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&gpu_lock);
+    __atomic_store_n(&gpu_wanted, 0, __ATOMIC_RELEASE);
+}
+
 static void pointer(void)
 {
     put(EV_ABS, 0, (int)(px * 32767 / (width - 1)));
@@ -190,6 +207,63 @@ static void pointer(void)
 
 static void acquire(void);
 static void release(void);
+
+/* While macOS's screen moves, the host's CPUs run at their highest clock. At the clocks schedutil chose, WindowServer's one
+ * busy thread did not make a frame in every vertical sync. Each of the hosted CPUs is a thread of Linux's bound to a CPU,
+ * and macOS moves its own threads from one to another: Linux sees a load on each, not the one thread that is late. */
+#ifndef CPUFREQ
+#define CPUFREQ "/sys/devices/system/cpu/cpufreq"
+#endif
+#define CLOCKS_US 1000000   /* a screen still for so long gives them back */
+static uint64_t last_change;   /* when the presenting thread last had a new frame */
+
+static void clock_write(const char *policy, const char *file, const char *value)
+{
+    char path[320];
+    snprintf(path, sizeof path, CPUFREQ "/%s/%s", policy, file);
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0 || write(fd, value, strlen(value)) < 0)
+        die("%s: %s", path, strerror(errno));
+    close(fd);
+}
+
+static void clock_read(const char *policy, const char *file, char *value, int size)
+{
+    char path[320];
+    snprintf(path, sizeof path, CPUFREQ "/%s/%s", policy, file);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    ssize_t n = fd < 0 ? -1 : read(fd, value, size - 1);
+    if (n < 0)
+        die("%s: %s", path, strerror(errno));
+    value[n] = 0;
+    close(fd);
+}
+
+static void clocks(int up)
+{
+    static int raised;
+    char value[32];
+    if (up == raised)
+        return;
+    raised = up;
+    DIR *d = opendir(CPUFREQ);
+    if (!d) {
+        if (errno != ENOENT)   /* a host whose clocks are not Linux's to set */
+            die(CPUFREQ ": %s", strerror(errno));
+        return;
+    }
+    for (struct dirent *e; (e = readdir(d));)
+        if (!strncmp(e->d_name, "policy", 6)) {
+            clock_read(e->d_name, up ? "scaling_max_freq" : "cpuinfo_min_freq", value, sizeof value);
+            clock_write(e->d_name, "scaling_min_freq", value);
+        }
+    closedir(d);
+}
+
+static void clocks_down(void)
+{
+    clocks(0);
+}
 
 static int read_device(struct dev *v)
 {
@@ -305,11 +379,21 @@ static void *foreign(const struct range *ranges, unsigned count, size_t len)
     return p;
 }
 
-static void gpu_hold(void)
+/* The same pages as a dma-buf, for a GPU that imports one (vkp_dmabuf); -1 where the GPU takes the mapping itself. */
+static int foreign_dmabuf(const struct range *ranges, unsigned count)
 {
-    __atomic_store_n(&gpu_wanted, 1, __ATOMIC_RELEASE);
-    pthread_mutex_lock(&gpu_lock);
-    __atomic_store_n(&gpu_wanted, 0, __ATOMIC_RELEASE);
+    if (!vkp_dmabuf())
+        return -1;
+    struct foreign_arg { uint64_t ranges, count; } arg = {(uintptr_t)ranges, count};
+    int hc = open("/dev/xnu-hostcall", O_RDWR | O_CLOEXEC);
+    if (hc < 0)
+        die("/dev/xnu-hostcall: %s", strerror(errno));
+    int fd = ioctl(hc, _IOW('X', 6, struct foreign_arg), &arg);   /* XNU_HOSTCALL_FOREIGN_DMABUF */
+    if (fd < 0)
+        die("the hosted system's memory at %#llx (%u ranges) as a dma-buf: %s", (unsigned long long)ranges[0].pa, count,
+            strerror(errno));
+    close(hc);
+    return fd;
 }
 
 /* The frame XnuDisplay names at `seq` as a view (of width 0 when it cannot be shown). 0: it changed meanwhile. */
@@ -346,13 +430,16 @@ static int frame_view(struct vkp_view *v, uint32_t seq, const char *const *rows)
                 return 0;
             source = oldest;
             if (surfaces[source].map) {
-                vkp_source(source, NULL, 0);
+                vkp_source(source, NULL, -1, 0);
                 munmap(surfaces[source].map, surfaces[source].len);
+                if (surfaces[source].dmabuf >= 0)
+                    close(surfaces[source].dmabuf);
             }
             surfaces[source].map = foreign(ranges, count, len);
+            surfaces[source].dmabuf = foreign_dmabuf(ranges, count);
             surfaces[source].len = len;
             surfaces[source].id = id;
-            vkp_source(source, surfaces[source].map, len);
+            vkp_source(source, surfaces[source].map, surfaces[source].dmabuf, len);
             imported++;
         }
         surfaces[source].used = ++surface_clock;
@@ -372,9 +459,27 @@ static int frame_view(struct vkp_view *v, uint32_t seq, const char *const *rows)
     return 1;
 }
 
+/* What tells one frame named from another: its surface, as WindowServer draws into another one each time. The name alone does
+ * not: XnuDisplay names the frame on screen again on ticks without one. Nor do the swaps: the pointer's are among them. */
+struct named { uint32_t seq, id; };
+
+static struct named named_now(void)
+{
+    struct named n = {.seq = __atomic_load_n(&ctl->frame_seq, __ATOMIC_ACQUIRE)};
+    n.id = ctl->frame_id;
+    return n;
+}
+
+static int is_new(struct named n, struct named shown)
+{
+    return !(n.seq & 1) && n.id != shown.id;
+}
+
 static void *present_main(void *arg)
 {
     static const char *rows[ARROW_H + 1];
+    struct named last_named = {0};
+    uint64_t last_new = 0;
     (void)arg;
     for (int i = 0; i < ARROW_H; i++)
         rows[i] = arrow[i];
@@ -391,24 +496,40 @@ static void *present_main(void *arg)
         }
         struct vkp_view v = {0};
         vkp_frame_begin();
-        /* a whole frame: unchanged, and no swap taken after it, before the copy and after; after 12 ms, as it is */
+        uint64_t came = now_us();
+        /* The frame named, as it is: XnuDisplay names a surface once its frame is finished, and the Metal layer changes a
+         * framebuffer's pages in one copy at the end of a later frame, which comes after a newer one is named. Waiting
+         * until no swap was under way as well (frame_submits == frame_serial) missed the vertical sync, as at 120 frames
+         * a second one nearly always is. The framebuffer dump is drawn over where it is: that one is copied again when it
+         * changed meanwhile, and after 12 ms shown as it is. */
+        /* The image came at a vertical sync, and the one drawn now is shown a sync or two later. macOS's frames come at a
+         * rate of its own: one that is late by less than HOLD_US is waited for, where taking the last one again showed
+         * that twice and then dropped one of the two that came in the next frame's time. Not on a still screen. */
+        struct named n;
+        while (came - last_new < 100000 && !is_new(named_now(), last_named) && now_us() - came < HOLD_US)
+            usleep(100);
         for (int tries = 0;; tries++) {
-            int last = tries >= 40;
-            uint32_t seq = __atomic_load_n(&ctl->frame_seq, __ATOMIC_ACQUIRE);
-            if (!last && ((seq & 1) || ctl->frame_submits != ctl->frame_serial)) {
+            int final = tries >= 40;
+            n = named_now();
+            if (!final && (n.seq & 1)) {
                 waits++;
                 usleep(300);
                 continue;
             }
-            if (!frame_view(&v, seq, rows) && !last)
+            if (!frame_view(&v, n.seq, rows) && !final)
                 continue;
             vkp_frame_copy(&v);
-            if (last)
+            if (final)
                 forced++;
-            if (last || (__atomic_load_n(&ctl->frame_seq, __ATOMIC_ACQUIRE) == seq && ctl->frame_submits == ctl->frame_serial))
+            if (final || v.source || __atomic_load_n(&ctl->frame_seq, __ATOMIC_ACQUIRE) == n.seq)
                 break;
             recopies++;
         }
+        if (is_new(n, last_named)) {
+            last_new = came;
+            __atomic_store_n(&last_change, came, __ATOMIC_RELAXED);
+        }
+        last_named = n;
         vkp_frame_end(&v);
         ctl->present_beat = ctl->present_beat + 1;
         frames++;
@@ -514,7 +635,7 @@ static void release(void)
     active = 0;
     fprintf(stderr, "xnu-vt: left the VT: %lu frames drawn, %lu input records\n", frames, records);
     if (gpu)
-        fprintf(stderr, "xnu-vt: %lu surfaces imported, %lu waits for a whole frame, %lu copies made again, %lu frames shown as they were\n",
+        fprintf(stderr, "xnu-vt: %lu surfaces imported, %lu waits for a frame, %lu copies made again, %lu frames shown as they were\n",
                 imported, waits, recopies, forced);
 }
 
@@ -616,6 +737,7 @@ int main(int argc, char **argv)
         if (!f || fscanf(f, "%llu", (unsigned long long *)&all.pa) != 1 || !all.pa)
             die("xnu.ko's fb_pa: is the hosted system up, with a display?");
         fclose(f);
+        fb_pa = all.pa;
         ctl = foreign(&all, 1, all.len);
         if (ctl->magic != FB_CTL_MAGIC || !ctl->max_width || !ctl->max_height)
             die("%#llx is not the hosted display's memory", (unsigned long long)all.pa);
@@ -648,7 +770,9 @@ int main(int argc, char **argv)
     if (gpu) {
         pthread_t thread;
         vkp_init(drm, conn_id, mode_w, mode_h, (uint32_t)((uint64_t)mode.clock * 1000000 / ((uint64_t)mode.htotal * mode.vtotal)));
-        vkp_source(0, (void *)ctl, FB_CTL_SIZE + room);
+        struct range all = {fb_pa, FB_CTL_SIZE + room};
+        surfaces[0].dmabuf = foreign_dmabuf(&all, 1);
+        vkp_source(0, (void *)ctl, surfaces[0].dmabuf, FB_CTL_SIZE + room);
         if (pthread_create(&thread, NULL, present_main, NULL))
             die("no presenting thread");
     }
@@ -662,6 +786,7 @@ int main(int argc, char **argv)
         ioctl(tty, VT_SETMODE, &process))
         die("%s: taking the VT: %s", ttypath, strerror(errno));
     atexit(leave_tty);
+    atexit(clocks_down);
     struct vt_stat state;
     if (ioctl(tty, VT_GETSTATE, &state))
         die("VT_GETSTATE: %s", strerror(errno));
@@ -731,6 +856,8 @@ int main(int argc, char **argv)
                 since_scan = 0;
                 open_devices();
             }
+            if (gpu)
+                clocks(active && now_us() - __atomic_load_n(&last_change, __ATOMIC_RELAXED) < CLOCKS_US);
             if (active && gpu) {
                 int w = ctl->width, h = ctl->height;
                 if (w > 0 && h > 0 && (size_t)w * h * 4 <= room && (w != width || h != height)) {

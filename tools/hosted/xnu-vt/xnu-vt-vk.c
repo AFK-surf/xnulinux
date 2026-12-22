@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* xnu-vt's output through the GPU: the output is a Vulkan display taken from the DRM file, the hosted frame's memory is
- * imported where it lies and copied on the GPU into the swapchain's image. */
+ * imported where it lies (as a host allocation, or as fki's dma-buf of the pages where the driver has no such import)
+ * and copied on the GPU into the swapchain's image. */
 #include "xnu-vt-vk.h"
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 #include <vulkan/vulkan.h>
 
 #define CHECK(call) do { VkResult r_ = (call); if (r_ != VK_SUCCESS) vdie(#call ": %d", (int)r_); } while (0)
@@ -37,12 +40,15 @@ static uint32_t nimages, out_w, out_h, refresh_mhz;
 static int drm_fd;
 static VkPhysicalDeviceMemoryProperties memory;
 static struct { VkBuffer buffer; VkDeviceMemory mem; } sources[VKP_SOURCES];
-static VkImage mid, palette;
-static VkDeviceMemory mid_mem, palette_mem;
+static VkImage mid;
+static VkDeviceMemory mid_mem;
+static VkRenderPass pass;
+static VkFramebuffer framebuffers[8];
 static uint32_t mid_w, mid_h;
 static VkResult (*acquire_drm_display)(VkPhysicalDevice, int32_t, VkDisplayKHR);
-static VkResult (*release_display)(VkPhysicalDevice, VkDisplayKHR);
 static VkResult (*host_pointer_properties)(VkDevice, VkExternalMemoryHandleTypeFlagBits, const void *, VkMemoryHostPointerPropertiesEXT *);
+static VkResult (*fd_properties)(VkDevice, VkExternalMemoryHandleTypeFlagBits, int, VkMemoryFdPropertiesKHR *);
+static int dmabuf;
 
 static uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags flags)
 {
@@ -77,15 +83,6 @@ static void layout(VkImage image, VkImageLayout from, VkImageLayout to)
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
 }
 
-static void run(void)
-{
-    CHECK(vkEndCommandBuffer(cmd));
-    VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
-    CHECK(vkQueueSubmit(queue, 1, &si, fence));
-    CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX));
-    CHECK(vkResetFences(dev, 1, &fence));
-}
-
 static void begin(void)
 {
     VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
@@ -105,8 +102,7 @@ void vkp_init(int drm, uint32_t connector, uint32_t width, uint32_t height, uint
     CHECK(vkCreateInstance(&ici, NULL, &inst));
     VkResult (*get_drm_display)(VkPhysicalDevice, int32_t, uint32_t, VkDisplayKHR *) = (void *)vkGetInstanceProcAddr(inst, "vkGetDrmDisplayEXT");
     acquire_drm_display = (void *)vkGetInstanceProcAddr(inst, "vkAcquireDrmDisplayEXT");
-    release_display = (void *)vkGetInstanceProcAddr(inst, "vkReleaseDisplayEXT");
-    if (!get_drm_display || !acquire_drm_display || !release_display)
+    if (!get_drm_display || !acquire_drm_display)
         vdie("no VK_EXT_acquire_drm_display");
     VkPhysicalDevice pds[8];
     uint32_t n = 8;
@@ -128,17 +124,38 @@ void vkp_init(int drm, uint32_t connector, uint32_t width, uint32_t height, uint
         ;
     if (qfam == nq)
         vdie("no graphics queue");
-    static const char *const dext[] = {"VK_KHR_swapchain", "VK_EXT_external_memory_host"};
+    /* the hosted pages as a host allocation where the driver imports one, else as a dma-buf */
+    VkExtensionProperties have[512];
+    uint32_t nhave = 512, host = 0, fd = 0, dma = 0;
+    r = vkEnumerateDeviceExtensionProperties(pd, NULL, &nhave, have);
+    if (r != VK_SUCCESS && r != VK_INCOMPLETE)
+        vdie("vkEnumerateDeviceExtensionProperties: %d", (int)r);
+    for (uint32_t i = 0; i < nhave; i++) {
+        host |= !strcmp(have[i].extensionName, "VK_EXT_external_memory_host");
+        fd |= !strcmp(have[i].extensionName, "VK_KHR_external_memory_fd");
+        dma |= !strcmp(have[i].extensionName, "VK_EXT_external_memory_dma_buf");
+    }
+    if (!host && !(fd && dma))
+        vdie("%s imports neither a host allocation nor a dma-buf", props.deviceName);
+    dmabuf = !host;
+    const char *dext[] = {"VK_KHR_swapchain", "VK_EXT_external_memory_host", NULL};
+    if (dmabuf) {
+        dext[1] = "VK_KHR_external_memory_fd";
+        dext[2] = "VK_EXT_external_memory_dma_buf";
+    }
     float priority = 1;
     VkDeviceQueueCreateInfo qci = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = qfam, .queueCount = 1,
         .pQueuePriorities = &priority};
     VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
-        .enabledExtensionCount = 2, .ppEnabledExtensionNames = dext};
+        .enabledExtensionCount = dmabuf ? 3 : 2, .ppEnabledExtensionNames = dext};
     CHECK(vkCreateDevice(pd, &dci, NULL, &dev));
     vkGetDeviceQueue(dev, qfam, 0, &queue);
-    host_pointer_properties = (void *)vkGetDeviceProcAddr(dev, "vkGetMemoryHostPointerPropertiesEXT");
-    if (!host_pointer_properties)
-        vdie("no VK_EXT_external_memory_host");
+    if (dmabuf)
+        fd_properties = (void *)vkGetDeviceProcAddr(dev, "vkGetMemoryFdPropertiesKHR");
+    else
+        host_pointer_properties = (void *)vkGetDeviceProcAddr(dev, "vkGetMemoryHostPointerPropertiesEXT");
+    if (dmabuf ? !fd_properties : !host_pointer_properties)
+        vdie("no entry point for importing the hosted pages");
     VkCommandPool pool;
     VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
         .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = qfam};
@@ -152,40 +169,30 @@ void vkp_init(int drm, uint32_t connector, uint32_t width, uint32_t height, uint
     CHECK(vkCreateSemaphore(dev, &sci, NULL, &sem_acquired));
     CHECK(vkCreateSemaphore(dev, &sci, NULL, &sem_drawn));
 
-    image_create(2, 1, &palette, &palette_mem);
-    begin();
-    layout(palette, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    VkClearColorValue black = {.float32 = {0, 0, 0, 1}};
-    VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    vkCmdClearColorImage(cmd, palette, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
-    layout(palette, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    run();
-    VkBuffer white;
-    VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 4, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
-    CHECK(vkCreateBuffer(dev, &bci, NULL, &white));
-    VkMemoryRequirements req;
-    vkGetBufferMemoryRequirements(dev, white, &req);
-    VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size, .memoryTypeIndex =
-        memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
-    VkDeviceMemory white_mem;
-    CHECK(vkAllocateMemory(dev, &ai, NULL, &white_mem));
-    CHECK(vkBindBufferMemory(dev, white, white_mem, 0));
-    void *p;
-    CHECK(vkMapMemory(dev, white_mem, 0, 4, 0, &p));
-    memset(p, 0xff, 4);
-    vkUnmapMemory(dev, white_mem);
-    begin();
-    layout(palette, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    VkBufferImageCopy one = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageOffset = {1, 0, 0}, .imageExtent = {1, 1, 1}};
-    vkCmdCopyBufferToImage(cmd, white, palette, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &one);
-    layout(palette, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    run();
-    vkDestroyBuffer(dev, white, NULL);
-    vkFreeMemory(dev, white_mem, NULL);
-    fprintf(stderr, "xnu-vt: vulkan: %s\n", props.deviceName);
+    /* the arrow: rectangles cleared in a pass over the copied frame, which also leaves it ready to present */
+    VkAttachmentDescription att = {.format = VK_FORMAT_B8G8R8A8_UNORM, .samples = VK_SAMPLE_COUNT_1_BIT,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+        .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, .initialLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR};
+    VkAttachmentReference ref = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription sub = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .colorAttachmentCount = 1, .pColorAttachments = &ref};
+    VkSubpassDependency deps[2] = {
+        {VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+         VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 0},
+        {0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 0, 0}};
+    VkRenderPassCreateInfo rpi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 1, .pAttachments = &att,
+        .subpassCount = 1, .pSubpasses = &sub, .dependencyCount = 2, .pDependencies = deps};
+    CHECK(vkCreateRenderPass(dev, &rpi, NULL, &pass));
+    fprintf(stderr, "xnu-vt: vulkan: %s, the hosted pages as %s\n", props.deviceName, dmabuf ? "a dma-buf" : "a host allocation");
 }
 
-void vkp_source(unsigned slot, void *base, size_t size)
+int vkp_dmabuf(void)
+{
+    return dmabuf;
+}
+
+void vkp_source(unsigned slot, void *base, int fd, size_t size)
 {
     if (sources[slot].buffer) {
         CHECK(vkDeviceWaitIdle(dev));
@@ -195,13 +202,27 @@ void vkp_source(unsigned slot, void *base, size_t size)
     }
     if (!base)
         return;
-    VkExternalMemoryBufferCreateInfo ext = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
-        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
+    VkExternalMemoryHandleTypeFlagBits type = dmabuf ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT :
+        VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+    VkExternalMemoryBufferCreateInfo ext = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, .handleTypes = type};
     VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &ext, .size = size,
         .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
     CHECK(vkCreateBuffer(dev, &bci, NULL, &sources[slot].buffer));
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(dev, sources[slot].buffer, &req);
+    if (dmabuf) {
+        VkMemoryFdPropertiesKHR props = {.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR};
+        CHECK(fd_properties(dev, type, fd, &props));
+        int own = dup(fd);   /* the driver keeps the file it imports */
+        if (own < 0)
+            vdie("dup of the hosted pages' dma-buf failed");
+        VkImportMemoryFdInfoKHR import = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, .handleType = type, .fd = own};
+        VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &import, .allocationSize = size,
+            .memoryTypeIndex = memory_type(req.memoryTypeBits & props.memoryTypeBits, 0)};
+        CHECK(vkAllocateMemory(dev, &ai, NULL, &sources[slot].mem));
+        CHECK(vkBindBufferMemory(dev, sources[slot].buffer, sources[slot].mem, 0));
+        return;
+    }
     VkMemoryHostPointerPropertiesEXT host = {.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
     CHECK(host_pointer_properties(dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, base, &host));
     VkImportMemoryHostPointerInfoEXT import = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
@@ -214,7 +235,17 @@ void vkp_source(unsigned slot, void *base, size_t size)
 
 void vkp_acquire(void)
 {
-    CHECK(acquire_drm_display(pd, drm_fd, display));
+    /* Once: the display and the swapchain are kept while the VT is left. Released and acquired again after another
+     * VT had the display (the desktop, a text console), the acquire never returned and held the VT switch with it;
+     * kept, Mesa sets the mode again at the first present after master is back. */
+    if (swapchain)
+        return;
+    /* Mesa's display code keeps the file it is given: give it a copy (the same open file, master with xnu-vt's), so
+     * xnu-vt's own drops master when the VT is left */
+    int display_fd = dup(drm_fd);
+    if (display_fd < 0)
+        vdie("dup of the DRM file failed");
+    CHECK(acquire_drm_display(pd, display_fd, display));
     VkDisplayModePropertiesKHR modes[128];
     uint32_t n = 128, best = UINT32_MAX;
     VkResult r = vkGetDisplayModePropertiesKHR(pd, display, &n, modes);
@@ -257,8 +288,9 @@ void vkp_acquire(void)
     CHECK(vkGetPhysicalDeviceSurfaceSupportKHR(pd, qfam, surface, &ok));
     VkSurfaceCapabilitiesKHR caps;
     CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, surface, &caps));
-    if (!ok || !(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT))
-        vdie("the display's surface takes no copies (usage %#x)", caps.supportedUsageFlags);
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (!ok || (caps.supportedUsageFlags & usage) != usage)
+        vdie("the display's surface takes no copies or drawing (usage %#x)", caps.supportedUsageFlags);
     VkSurfaceFormatKHR formats[64];
     uint32_t nf = 64, f = UINT32_MAX;
     r = vkGetPhysicalDeviceSurfaceFormatsKHR(pd, surface, &nf, formats);
@@ -267,8 +299,13 @@ void vkp_acquire(void)
             f = i;
     if (f == UINT32_MAX)
         vdie("the display's surface has no B8G8R8A8_UNORM format");
+    /* three: with two, a frame whose copy and present outlast a refresh waited for the flip of the one before (4 of
+     * 13 ms a frame on an M2 Pro, at 65 to 88 frames a second) */
+    uint32_t want = caps.minImageCount > 3 ? caps.minImageCount : 3;
+    if (caps.maxImageCount && want > caps.maxImageCount)
+        want = caps.maxImageCount;
     VkSwapchainCreateInfoKHR ci = {.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = surface,
-        .minImageCount = caps.minImageCount < 2 ? 2 : caps.minImageCount, .imageFormat = formats[f].format,
+        .minImageCount = want, .imageFormat = formats[f].format,
         .imageColorSpace = formats[f].colorSpace, .imageExtent = {out_w, out_h}, .imageArrayLayers = 1,
         .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR, .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
@@ -278,6 +315,15 @@ void vkp_acquire(void)
     r = vkGetSwapchainImagesKHR(dev, swapchain, &nimages, images);
     if (r != VK_SUCCESS)
         vdie("vkGetSwapchainImagesKHR: %d (%u images)", (int)r, nimages);
+    for (uint32_t i = 0; i < nimages; i++) {
+        VkImageViewCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = images[i], .viewType = VK_IMAGE_VIEW_TYPE_2D,
+            .format = formats[f].format, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        VkImageView view;
+        CHECK(vkCreateImageView(dev, &vi, NULL, &view));
+        VkFramebufferCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = pass, .attachmentCount = 1,
+            .pAttachments = &view, .width = out_w, .height = out_h, .layers = 1};
+        CHECK(vkCreateFramebuffer(dev, &fi, NULL, &framebuffers[i]));
+    }
     fprintf(stderr, "xnu-vt: vulkan: display mode %ux%u at %u.%03u Hz, %u images\n", out_w, out_h, modes[best].parameters.refreshRate / 1000,
             modes[best].parameters.refreshRate % 1000, nimages);
 }
@@ -285,18 +331,6 @@ void vkp_acquire(void)
 void vkp_release(void)
 {
     CHECK(vkDeviceWaitIdle(dev));
-    vkDestroySwapchainKHR(dev, swapchain, NULL);
-    vkDestroySurfaceKHR(inst, surface, NULL);
-    swapchain = VK_NULL_HANDLE;
-    surface = VK_NULL_HANDLE;
-    CHECK(release_display(pd, display));
-}
-
-static void fill(VkImage image, int colour, int32_t x0, int32_t y0, int32_t x1, int32_t y1)
-{
-    VkImageBlit b = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .srcOffsets = {{colour, 0, 0}, {colour + 1, 1, 1}},
-        .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffsets = {{x0, y0, 0}, {x1, y1, 1}}};
-    vkCmdBlitImage(cmd, palette, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_NEAREST);
 }
 
 static uint32_t current;
@@ -354,9 +388,10 @@ void vkp_frame_copy(const struct vkp_view *v)
 
 void vkp_frame_end(const struct vkp_view *v)
 {
-    VkImage image = images[current];
+    /* the arrow's runs of a colour, as rectangles: two clears in one pass, where a blit each took 3 to 4 ms a frame */
+    VkClearRect rects[2][4 * 32];
+    uint32_t count[2] = {0, 0};
     int32_t x1 = v->x + v->width * v->scale, y1 = v->y + v->height * v->scale;
-    begin();
     for (int row = 0; v->arrow && v->arrow[row]; row++) {
         const char *line = v->arrow[row];
         int32_t top = v->arrow_y + row * (int32_t)v->cell, bottom = top + v->cell;
@@ -369,12 +404,26 @@ void vkp_frame_end(const struct vkp_view *v)
                 e++;
             int32_t left = v->arrow_x + a * (int32_t)v->cell, right = v->arrow_x + e * (int32_t)v->cell;
             right = right > x1 ? x1 : right;
-            if (line[a] != ' ' && left < right)
-                fill(image, line[a] != 'X', left, top, right, bottom);
+            int c = line[a] != 'X';
+            if (line[a] != ' ' && left < right) {
+                if (count[c] == sizeof rects[0] / sizeof rects[0][0])
+                    vdie("the arrow has more than %u runs of a colour", count[c]);
+                rects[c][count[c]++] = (VkClearRect){{{left, top}, {(uint32_t)(right - left), (uint32_t)(bottom - top)}}, 0, 1};
+            }
             a = e;
         }
     }
-    layout(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    begin();
+    VkRenderPassBeginInfo rb = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = pass, .framebuffer = framebuffers[current],
+        .renderArea = {{0, 0}, {out_w, out_h}}};
+    vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
+    for (int c = 0; c < 2; c++) {
+        VkClearAttachment ca = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = 0,
+            .clearValue.color.float32 = {c, c, c, 1}};
+        if (count[c])
+            vkCmdClearAttachments(cmd, 1, &ca, count[c], rects[c]);
+    }
+    vkCmdEndRenderPass(cmd);
     CHECK(vkEndCommandBuffer(cmd));
     VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd, .signalSemaphoreCount = 1,
         .pSignalSemaphores = &sem_drawn};

@@ -306,8 +306,10 @@ private:
     PE_Video fVideo;
     IOMemoryMap *fScanoutMap;
     // xnulinux: shared with the host, before the scanout (xnu.ko's struct fb_ctl). While presentBeat counts, a host program shows
-    // the frames from their own surfaces (`ranges`) and nothing is copied. A reader has a whole frame when frameSeq is even and
-    // frameSubmits == frameSerial, before and after its read: WindowServer draws into the surface again after a later swap.
+    // the frames from their own surfaces (`ranges`) and nothing is copied. A reader has a whole name when frameSeq is even and
+    // the same after its read. A surface is named once its frame is finished; its pages change again in one copy at the end of
+    // a later frame (gpu/xnu-cpu-metal draws framebuffers apart), after a newer one is named. frameSubmits == frameSerial says
+    // more: no swap was taken since.
     struct FramebufferControl {
         uint32_t magic, maxWidth, maxHeight, wantWidth, wantHeight, wantDensity, width, height;
         uint32_t presentBeat;
