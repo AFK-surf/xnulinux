@@ -472,12 +472,12 @@ class Pointers(Case):
         o.auth_pointer(vt, 32, o.undefined('__ZN4Base5otherEv'), KEY_IA, 0x3333, 1, addend=4)
         spec = {'vtable': {'class': 'Sub', 'base': 'Base'}}
         base = {1: HEADER_VA + 0x2a00000, 2: HEADER_VA + 0x2a00100}
-        k = self.link(o, spec=spec, inherited=base.get)
+        k = self.link(o, spec=spec, inherited=lambda k, j: base.get(j))
         at = k.symbols['__ZTV3Sub']
         self.assertEqual(self.pointer(k, at + 16), (k.symbols['_f'], (KEY_IA, 0x1111, 1)))
         self.assertEqual(self.pointer(k, at + 24), (base[1], (KEY_IA, 0x2222, 1)))
         self.assertEqual(self.pointer(k, at + 32), (base[2] + 4, (KEY_IA, 0x3333, 1)))
-        self.assertIn('__ZN4Base5otherEv', self.refused(o, spec=spec, inherited={1: base[1]}.get))
+        self.assertIn('__ZN4Base5otherEv', self.refused(o, spec=spec, inherited=lambda k, j: {1: base[1]}.get(j)))
         self.assertIn('__ZN4Base7privateEv', self.refused(o))      # and not without the spec saying so
 
 

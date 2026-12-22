@@ -214,23 +214,28 @@ class Kext:
         out, off = where
         return out.addr + off
 
-    def vtable(self):
-        """The address of the vtable of the spec's `vtable` class (the C++ class of this kext whose superclass is in
-        another kext), or None."""
-        vt = self.spec.get('vtable')
-        if not vt:
-            return None
-        name = f'__ZTV{len(vt["class"])}{vt["class"]}'
-        if name not in self.globals:
-            raise LinkError(f'{self.spec["bundle"]}: no vtable {name}')
-        return self.addr_of(self.globals[name])
+    def vtable_specs(self):
+        """The spec's `vtable`: one entry, or a list of them, for each C++ class of this kext whose superclass is in
+        another kext."""
+        vt = self.spec.get('vtable') or []
+        return vt if isinstance(vt, list) else [vt]
+
+    def vtables(self):
+        """The address of the vtable of each of the spec's `vtable` classes."""
+        out = []
+        for vt in self.vtable_specs():
+            name = f'__ZTV{len(vt["class"])}{vt["class"]}'
+            if name not in self.globals:
+                raise LinkError(f'{self.spec["bundle"]}: no vtable {name}')
+            out.append(self.addr_of(self.globals[name]))
+        return out
 
     def link(self, resolve, inherited=None):
         """Resolves every relocation (`resolve(name)`: the address of a symbol outside this kext, or None) and returns
         {'segments': {seg: bytes}, 'fixups': {address: Fixup}, 'symbols': {name: address}}.
-        A slot of the spec's `vtable` class that names a method no kext exports (a superclass's private override) gets
-        what the superclass's vtable has in that slot: `inherited(slot)`, slots counted from the vtable's address
-        point."""
+        A slot of one of the spec's `vtable` classes that names a method no kext exports (a superclass's private
+        override) gets what the superclass's vtable has in that slot: `inherited(k, slot)`, k the entry of `vtable`,
+        slots counted from the vtable's address point."""
         sp = self.spec
         unresolved = set()
         pending = []                            # (address, symbol, Fixup, addend) of pointers to unresolved symbols
@@ -329,10 +334,15 @@ class Kext:
                         raise LinkError(f'{o.path}: relocation type {typ} at {s.sectname}+{raddr:#x}')
                     addend = 0
         if pending:
-            vt = self.vtable()
+            vts = list(zip(self.vtables(), self.vtable_specs()))
             for place, name, f, add in pending:
-                j = (place - vt - 16) // 8 if vt is not None else -1
-                t = inherited(j) if j >= 0 and (place - vt) % 8 == 0 and inherited else None
+                t = None
+                for k, (va, vt) in enumerate(vts):
+                    j, odd = divmod(place - va - 16, 8)
+                    # one class's vtable ends where the spec says: the next class's may follow it
+                    if inherited and not odd and 0 <= j < vt.get('slots', j + 1):
+                        t = inherited(k, j)
+                        break
                 if t is None:
                     unresolved.add(name)
                     continue

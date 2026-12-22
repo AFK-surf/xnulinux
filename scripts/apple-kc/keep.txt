@@ -40,3 +40,17 @@ com.apple.driver.AppleVPKeyStore
 # fairplayd's kernel side (matches IOResources): without it fairplayd exits as soon as launchd starts it, and what waits
 # for it never answers (AMPLibraryAgent)
 com.apple.driver.FairPlayIOKit
+# the virtual USB host controller XnuUsb subclasses, and the drivers of what is attached through it: composite devices
+# and hubs, an iPhone or iPad with its network interface, and mass storage
+com.apple.driver.usb.AppleUSBVHCI
+com.apple.driver.usb.AppleUSBVHCICommon
+com.apple.driver.usb.AppleUSBHostCompositeDevice
+com.apple.driver.usb.AppleUSBHub
+com.apple.driver.usb.AppleUSBHostiOSDevice
+com.apple.driver.usb.cdc
+com.apple.driver.usb.cdc.ncm
+com.apple.driver.usb.networking
+com.apple.iokit.IOSCSIArchitectureModelFamily
+com.apple.iokit.IOSCSIBlockCommandsDevice
+com.apple.iokit.IOUSBMassStorageDriver
+com.apple.driver.AppleUSBMassStorageInterfaceNub

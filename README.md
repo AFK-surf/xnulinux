@@ -64,10 +64,12 @@ in the boot configuration to provide a custom brand string.
   share the user half of the address space layout (4K pages).
 - **Devices**: kexts in `kexts/` give macOS a disk (a file on the Linux side), a display (a framebuffer Linux reads), a
   keyboard and pointer, an Ethernet link (a Linux network interface), a keystore and a GPU bridge.
-- **Channels**: two streams of bytes between the hosted system and Linux processes, each a character device on the
+- **Channels**: three streams of bytes between the hosted system and Linux processes, each a character device on the
   Linux side (`fki-ko/fki_chan.c`). What is written to `/dev/xnu-chan0` is typed into the hosted console.
   `/dev/xnu-chan1` is the other end of the hosted system's `/dev/xnuchan1` (`kexts/XnuChan`), for one process on
   each side: a ring of bytes each way, and nothing polls either end (the side that waits is woken by the other).
+  `/dev/xnu-chan2` carries a USB device of the host's to the hosted system's own USB drivers (`kexts/XnuUsb`,
+  [docs/usb.md](docs/usb.md)).
 - **Shared memory**: a driver of the hosted system hands Linux a run of its own memory, and Linux processes map the
   same pages from `/dev/xnu-shm` (`fki-ko/fki_shm.c`). `kexts/XnuShm` shares 64 KiB that way with the hosted system's
   sound device, which a player on the host reads ([docs/sound.md](docs/sound.md)): neither kernel is in the path of
