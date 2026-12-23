@@ -3004,7 +3004,7 @@ static int run_m2b(void)
 	 * they stay below 4 GiB; the memory XNU manages is a region of its own, which may be anywhere (the physical map
 	 * XNU builds covers both, and the memory map's entries are 64 bits).
 	 */
-	u64_t want = image_off + image_size + 0x60000 + BOOT_EXTRA + (128ULL << 20);
+	u64_t want = image_off + image_size + 0x60000 + BOOT_EXTRA + (64ULL << 20);	/* (rounded up to a power of two) */
 	int err = fki_contig_alloc_max(want, 1ULL << 32, &img.region);
 	if (err) { logkv("xnu: no contiguous memory below 4 GiB for the image and boot data, err", (u64_t)err); return err; }
 	err = fki_contig_alloc((u64_t)ram_mb << 20, &xnu_dram);

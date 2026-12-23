@@ -390,6 +390,12 @@ pointer moved off `TPIDR_EL1`, the host installs XNU's kernel entries into Linux
   enforcement): it asks for the corpse port with a behavior this XNU's policy refuses its kind of program.
 - `UNTRAIN_RET` (AMD's return predictor, Retbleed and SRSO) runs on every way out of Ring 3, before the first `RET`; it was missing
   after a system call or fault. Not applied at Ring 3's border: `IBRS`, the branch history clear and `VERW` (MDS).
+- An NMI that arrives in Ring 3 (the NMI watchdog's, on real hardware: a VM has none) ends the slice and is given to Linux from Ring 0.
+  Linux's own entry would take it on the task's stack from the top, over the frames of the `insmod` that runs XNU: the run then ended in
+  a general protection fault. Seen with QEMU's `nmi` command.
+- The image and boot data need 128 MiB in one piece below 4 GiB (256 MiB with Apple's kexts). A machine that has run for a while, or whose
+  crash kernel is there, may not have it: `xnu.ko` then says so and does not start.
+- Not covered: Linux with indirect branch tracking on (`CONFIG_X86_KERNEL_IBT` and a CPU that has it): XNU has no `ENDBR`.
 - `fki.ko` flushes a CPU's TLB itself (a change of CR4.PGE): Linux 7.0 exports `__flush_tlb_all()` to KVM only.
 - `0036`: the lock of a physical page's list of mappings (`bit_lock`, a spin in assembly) answers TLB flushes as the other locks
   do. Without it a program that forks, remaps and allocates in several threads hung within a second

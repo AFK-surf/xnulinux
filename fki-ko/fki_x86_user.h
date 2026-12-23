@@ -86,7 +86,9 @@ struct fki_x86_tramp_ctx {
 
 asmlinkage void fki_x86_user_enter_asm(struct fki_x86_tramp_ctx *ctx);
 asmlinkage void fki_user_syscall(void);
+asmlinkage void fki_user_nmi(void);
 extern char fki_user_idt_stubs[];
+extern unsigned long fki_linux_nmi;
 #endif
 
 #endif

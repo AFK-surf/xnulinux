@@ -589,7 +589,8 @@ fki_contig_alloc_do(unsigned long size, fki_u64 limit, struct fki_region *r)
 		return -ENOENT;
 	while ((n << PAGE_SHIFT) < size)
 		n <<= 1;
-	pg = p_alloc_contig(n, GFP_KERNEL | __GFP_NOWARN, numa_node_id(), NULL);
+	/* (the zone to look in first: without __GFP_DMA32 a machine with more memory gives it from above 4 GiB) */
+	pg = p_alloc_contig(n, GFP_KERNEL | __GFP_NOWARN | (limit && limit <= 1ULL << 32 ? __GFP_DMA32 : 0), numa_node_id(), NULL);
 	if (!pg)
 		return -ENOMEM;
 	if (limit && (fki_u64)PFN_PHYS(page_to_pfn(pg)) + (n << PAGE_SHIFT) > limit) {
@@ -809,6 +810,7 @@ EXPORT_SYMBOL(fki_utcb_fpu_write);
 
 static gate_desc fki_user_idt[256] __aligned(PAGE_SIZE);
 static bool fki_user_idt_ready;
+unsigned long fki_linux_nmi;	/* Linux's NMI entry, for fki_user_nmi */
 
 static int fki_user_idt_init(void)
 {
@@ -821,9 +823,13 @@ static int fki_user_idt_init(void)
 	if (!p_idt_table)
 		return -ENOENT;
 	for (v = 0; v < 256; v++) {
-		if (v == 2 || v == 8 || v == 18) {
-			/* NMI, #DF, #MC stay on Linux's IST handlers directly */
+		if (v == 8 || v == 18) {
+			/* #DF, #MC stay on Linux's IST handlers directly */
 			fki_user_idt[v] = p_idt_table[v];
+		} else if (v == 2) {
+			/* on Linux's NMI stack too, but by fki_user_nmi (see there) */
+			fki_linux_nmi = gate_offset(&p_idt_table[v]);
+			pack_gate(&fki_user_idt[v], GATE_INTERRUPT, (unsigned long)fki_user_nmi, 0, p_idt_table[v].bits.ist, __KERNEL_CS);
 		} else {
 			unsigned long stub = (unsigned long)(fki_user_idt_stubs + v * 16);
 			unsigned int dpl = (v == 3 || v == 4 || v == 0x80) ? 3 : 0;

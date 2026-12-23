@@ -177,10 +177,13 @@ SYM_CODE_START(fki_user_syscall)
 	jmp	.Lfki_tramp_restore
 1:
 	movq	$0, TRAMP_STOP_CR2(%rdi)
+	cmpl	$2, %ebx
+	je	3f
 	cmpl	$32, %ebx
 	jb	2f
 	cmpl	$0x80, %ebx
 	je	2f
+3:
 	movl	$4, TRAMP_STOP_KIND(%rdi)	/* FKI_STOP_INTERRUPT */
 	jmp	.Lfki_tramp_restore
 2:
@@ -241,6 +244,11 @@ SYM_CODE_START(fki_user_syscall)
 
 	/* Forward external/APIC vector to Linux's idt_table[vec] on a Ring-0 iret frame (IF=0). */
 	movl	TRAMP_STOP_TRAP(%rdi), %ebx
+	cmpl	$2, %ebx
+	jne	4f
+	int	$2			/* by the gate, which has the NMI's stack; its IRET lets the next NMI in */
+	jmp	.Lfki_tramp_done
+4:
 	movq	TRAMP_IDT_TABLE_VA(%rdi), %rsi
 	shlq	$4, %rbx
 	movzwq	(%rsi,%rbx), %rdx
@@ -277,6 +285,36 @@ SYM_CODE_START(fki_user_syscall)
 .Lfki_ring0_unexpected:
 	ud2
 SYM_CODE_END(fki_user_syscall)
+
+/*
+ * An NMI while the user IDT is loaded, on Linux's NMI stack. Linux's entry takes one from Ring 3 on the task's stack from its top, as a
+ * task in Ring 3 has nothing there; here the caller's frames are. So one from Ring 3 ends the slice as an interrupt does: its frame goes
+ * to the slice's stack, and Linux gets the NMI when its state is back. One from Ring 0 (on the way in or out) is Linux's as it is.
+ */
+SYM_CODE_START(fki_user_nmi)
+	UNWIND_HINT_IRET_REGS
+	testb	$3, 8(%rsp)
+	jnz	1f
+	ANNOTATE_RETPOLINE_SAFE
+	jmp	*fki_linux_nmi(%rip)
+1:
+	swapgs
+	pushq	%rdx
+	movq	%rsp, %rdx
+	movq	%gs:cpu_tss_rw + TRAMP_TSS_SP0, %rsp
+	UNWIND_HINT_IRET_REGS base=%rdx offset=8
+	pushq	40(%rdx)		/* SS, RSP, RFLAGS, CS, RIP */
+	pushq	32(%rdx)
+	pushq	24(%rdx)
+	pushq	16(%rdx)
+	pushq	8(%rdx)
+	UNWIND_HINT_IRET_REGS
+	pushq	$0
+	pushq	$2
+	movq	(%rdx), %rdx
+	swapgs
+	jmp	.Lfki_idt_exit_common
+SYM_CODE_END(fki_user_nmi)
 
 	.align 16
 SYM_CODE_START(fki_user_idt_stubs)
