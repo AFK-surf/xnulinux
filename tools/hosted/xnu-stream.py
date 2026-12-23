@@ -6,7 +6,7 @@ The screen is read where xnu.ko dumps it (fb_dump; give xnu.ko fb_dump_ms=16 and
 host (H.264 or VP8) and pushed to one browser; input comes back on a data channel and goes to XnuInput (input_in), as
 tools/hosted/xnu-input.py writes it. macOS takes no part: no Screen Sharing, no capture in the guest.
 
-    xnu-stream.py [--fb /dev/shm/xnu-fb.raw] [--input /var/tmp/xnu-input] [--fps 60]
+    xnu-stream.py [--fb /dev/shm/xnu-fb.raw] [--input /var/tmp/xnu-input] [--audio [PATH]] [--fps 60]
                   [--http 127.0.0.1:8555] [--media-port 8556] [--advertise 127.0.0.1] [--codec h264|vp8] [--kbps 8000]
                   [--turn-server HOST:PORT --turn-secret-file PATH [--turn-local HOST:PORT]]
 
@@ -30,6 +30,9 @@ Command-Tab) do not reach the page.
 The dump ends with 16 bytes: a 64-bit counter (odd while xnu.ko writes the rows), then the width and the height of the
 display's mode, whose rows start the file. The stream is in that mode and follows it when it changes (xnu.ko's fb_mode).
 The dump stands still while a host program shows the frames itself (tools/hosted/xnu-vt --output gpu).
+
+With --audio (default /dev/xnu-shm), the stereo 48 kHz sound ring published by kexts/XnuShm (tools/hosted/xnu-sound)
+is Opus-encoded and bundled onto the same WebRTC connection (no extra ports).
 
 Not done yet: the pointer's image (macOS gives it as a layer of its own, which is not in the dump: the page shows the
 browser's pointer, so it moves at once). The page connects again by itself when the streamer or the hosted system restarts.
@@ -170,6 +173,110 @@ def turn_credentials(secret_file, ttl=600):
     cred = base64.b64encode(hmac.new(secret, username.encode('utf-8'), hashlib.sha1).digest()).decode('ascii')
     return username, cred
 MEDIA_PORTS = 8
+SOUND_BYTES = 65536         # XnuShm publication size (tools/hosted/xnu-sound/xnu-sound.h)
+SOUND_MAGIC = 0x31444e53    # "SND1"
+SOUND_RATE = 48000          # stereo s16
+SOUND_FRAMES = 8192         # 171 ms ring
+SOUND_RING_OFF = 4096       # offset of ring[] in struct xnu_sound
+
+
+class SoundRing:
+    """Reader for the stereo s16 48 kHz ring in /dev/xnu-shm (tools/hosted/xnu-sound/xnu-sound.h)."""
+    def __init__(self, path, wait_fn=None):
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
+        except PermissionError:
+            fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+        self.fd = fd
+        self.mm = None
+        self.poller = select.poll()
+        self.taken = self.runs = 0
+        self.attached = False
+        try:
+            if wait_fn is not None:
+                wp = select.poll()
+                wp.register(fd, select.POLLIN)
+                while not wait_fn():
+                    ev = wp.poll(100)
+                    if ev and (ev[0][1] & select.POLLIN):
+                        break
+                if wait_fn():
+                    self.close()
+                    return
+            size = os.lseek(fd, 0, os.SEEK_END)
+            if size != SOUND_BYTES:
+                raise ValueError('%s is %d bytes, expected %d' % (path, size, SOUND_BYTES))
+            self.mm = mmap.mmap(fd, SOUND_BYTES, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ)
+            self.poller.register(fd, 0)   # only POLLHUP (withdrawal) wakes the 2 ms poll
+        except Exception:
+            self.close()
+            raise
+
+    def poll_hup(self, timeout_ms=2):
+        for _, ev in self.poller.poll(timeout_ms):
+            if ev & select.POLLHUP:
+                return True
+        return False
+
+    def read(self):
+        """New stereo s16 frames since the last call, or b'' while waiting, restarting, or lapped."""
+        if self.mm is None:
+            return b''
+        magic, _, written, runs = struct.unpack_from('<IIQQ', self.mm, 0)
+        if magic != SOUND_MAGIC:
+            self.attached = False
+            return b''
+        if not self.attached or runs != self.runs or written < self.taken or written - self.taken > SOUND_FRAMES:
+            self.taken, self.runs, self.attached = written, runs, True
+            return b''
+        n = written - self.taken
+        if not n:
+            return b''
+        start = (self.taken % SOUND_FRAMES) * 4
+        nbytes = n * 4
+        ring_bytes = SOUND_FRAMES * 4
+        if start + nbytes <= ring_bytes:
+            data = self.mm[SOUND_RING_OFF + start:SOUND_RING_OFF + start + nbytes]
+        else:
+            first = ring_bytes - start
+            data = (self.mm[SOUND_RING_OFF + start:SOUND_RING_OFF + ring_bytes]
+                    + self.mm[SOUND_RING_OFF:SOUND_RING_OFF + nbytes - first])
+        self.taken = written
+        return data
+
+    def close(self):
+        if self.mm is not None:
+            self.mm.close()
+            self.mm = None
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+
+def build_pipeline(a):
+    """GStreamer launch description: video (+ optional Opus audio) into one bundled webrtcbin."""
+    w, h = a.width, a.height
+    if a.codec == 'vp8':
+        enc = ('vp8enc deadline=1 cpu-used=10 threads=3 error-resilient=default keyframe-max-dist=600 end-usage=cbr '
+               'target-bitrate=%d lag-in-frames=0 ! rtpvp8pay ! application/x-rtp,media=video,encoding-name=VP8,clock-rate=90000,payload=96'
+               % (a.kbps * 1000))
+    else:
+        enc = ('x264enc tune=zerolatency speed-preset=ultrafast bitrate=%d key-int-max=600 bframes=0 threads=3 sliced-threads=true ! '
+               'video/x-h264,profile=constrained-baseline ! rtph264pay config-interval=-1 aggregate-mode=zero-latency ! '
+               'application/x-rtp,media=video,encoding-name=H264,clock-rate=90000,payload=96' % a.kbps)
+    desc = (
+        'appsrc name=src is-live=true format=time do-timestamp=true block=false max-buffers=2 leaky-type=downstream '
+        'caps=video/x-raw,format=BGRx,width=%d,height=%d,framerate=%d/1 ! videoconvert n-threads=2 ! video/x-raw,format=I420 ! '
+        '%s ! webrtcbin name=wb bundle-policy=max-bundle' % (w, h, a.fps, enc)
+    )
+    if getattr(a, 'audio', ''):
+        desc += (
+            ' appsrc name=asrc is-live=true format=time do-timestamp=true block=false max-buffers=32 leaky-type=downstream '
+            'caps=audio/x-raw,format=S16LE,layout=interleaved,rate=%d,channels=2 ! '
+            'audioconvert ! opusenc frame-size=20 inband-fec=true ! rtpopuspay ! '
+            'application/x-rtp,media=audio,encoding-name=OPUS,clock-rate=48000,payload=97 ! wb.' % SOUND_RATE
+        )
+    return desc
 
 
 class Session:
@@ -178,20 +285,9 @@ class Session:
         self.a, self.input, self.closed = a, inp, False
         self.pushed = self.reads = 0
         self.started = time.time()
-        w, h = a.width, a.height
-        if a.codec == 'vp8':
-            enc = ('vp8enc deadline=1 cpu-used=10 threads=3 error-resilient=default keyframe-max-dist=600 end-usage=cbr '
-                   'target-bitrate=%d lag-in-frames=0 ! rtpvp8pay ! application/x-rtp,media=video,encoding-name=VP8,clock-rate=90000,payload=96'
-                   % (a.kbps * 1000))
-        else:
-            enc = ('x264enc tune=zerolatency speed-preset=ultrafast bitrate=%d key-int-max=600 bframes=0 threads=3 sliced-threads=true ! '
-                   'video/x-h264,profile=constrained-baseline ! rtph264pay config-interval=-1 aggregate-mode=zero-latency ! '
-                   'application/x-rtp,media=video,encoding-name=H264,clock-rate=90000,payload=96' % a.kbps)
-        self.pipe = Gst.parse_launch(
-            'appsrc name=src is-live=true format=time do-timestamp=true block=false max-buffers=2 leaky-type=downstream '
-            'caps=video/x-raw,format=BGRx,width=%d,height=%d,framerate=%d/1 ! videoconvert n-threads=2 ! video/x-raw,format=I420 ! '
-            '%s ! webrtcbin name=wb bundle-policy=max-bundle' % (w, h, a.fps, enc))
+        self.pipe = Gst.parse_launch(build_pipeline(a))
         self.src, self.wb = self.pipe.get_by_name('src'), self.pipe.get_by_name('wb')
+        self.asrc = self.pipe.get_by_name('asrc')
         ice = self.wb.get_property('ice-agent')
         KEEP.append(ice)   # webrtcbin holds it by a floating reference, which the binding takes: never let go of it here
         self.turn_ice = None
@@ -221,6 +317,8 @@ class Session:
             self.channel.connect('on-message-string', self.on_message)
         self.pipe.set_state(Gst.State.PLAYING)
         threading.Thread(target=self.frames, daemon=True).start()
+        if self.asrc is not None:
+            threading.Thread(target=self.audio_frames, daemon=True).start()
 
     def negotiate(self, wb):
         def created(promise):
@@ -325,6 +423,26 @@ class Session:
             time.sleep(max(0.0, poll - (time.monotonic() - t)))
         mm.close(); f.close()
 
+    def audio_frames(self):
+        """Poll /dev/xnu-shm every 2 ms and push stereo s16 PCM into the Opus appsrc."""
+        # Prime opusenc/rtpopuspay caps with one 20 ms silent frame so webrtcbin negotiates even while macOS is quiet.
+        self.asrc.emit('push-buffer', Gst.Buffer.new_wrapped(bytes(SOUND_RATE // 50 * 4)))
+        try:
+            ring = SoundRing(self.a.audio, wait_fn=lambda: self.closed)
+        except (OSError, ValueError) as e:
+            print('audio:', e, file=sys.stderr, flush=True)
+            return
+        try:
+            while not self.closed and ring.mm is not None:
+                if ring.poll_hup(2):
+                    print('audio: %s ended' % self.a.audio, file=sys.stderr, flush=True)
+                    break
+                pcm = ring.read()
+                if pcm and self.asrc.emit('push-buffer', Gst.Buffer.new_wrapped(pcm)) != Gst.FlowReturn.OK and not self.closed:
+                    break
+        finally:
+            ring.close()
+
     def close(self, replaced=False):
         if not self.closed:
             self.closed = True
@@ -344,13 +462,14 @@ class Session:
 PAGE = r'''<!doctype html><meta charset=utf-8><title>xnulinux</title>
 <style>html,body{margin:0;height:100%;background:#111;color:#bbb;font:13px system-ui;overflow:hidden}
 video{position:absolute;inset:0;margin:auto;max-width:100%;max-height:100%;outline:none}
-#s{position:fixed;left:8px;bottom:6px;background:#000a;padding:2px 6px;border-radius:4px;pointer-events:none}</style>
-<video id=v autoplay muted playsinline tabindex=0></video><div id=s>connecting</div>
+#s{position:fixed;left:8px;bottom:6px;background:#000a;padding:2px 6px;border-radius:4px;pointer-events:none}
+#a{position:fixed;right:8px;bottom:6px;background:#000a;color:#bbb;border:1px solid #444;border-radius:4px;padding:2px 8px;font:inherit;cursor:pointer}</style>
+<video id=v autoplay muted playsinline tabindex=0></video><div id=s>connecting</div><button id=a type=button hidden>unmute</button>
 <script>
-const v = document.getElementById('v'), s = document.getElementById('s');
+const v = document.getElementById('v'), s = document.getElementById('s'), a = document.getElementById('a');
 const token = new URLSearchParams(location.search).get('k') || '';
 const authHeaders = token ? { 'X-Xnu-Token': token } : {};
-let pc, ch, last = null, replaced = false;
+let pc, ch, media = null, last = null, replaced = false, userMuted = false;
 const send = m => { if (ch && ch.readyState === 'open') ch.send(JSON.stringify(m)); };
 let again = 0;
 function retry(why) {   // the streamer or the hosted system restarted, or the first try came too early: connect again
@@ -369,9 +488,14 @@ async function start() {
   const offer = await resp.json();
   if (!offer.sdp) throw new Error(offer.error || 'no offer');
   const cfg = offer.iceServers ? { iceServers: offer.iceServers, iceTransportPolicy: offer.iceTransportPolicy || 'all' } : undefined;
+  media = new MediaStream();
+  v.srcObject = null;
+  a.hidden = true;
   pc = new RTCPeerConnection(cfg);
   pc.ontrack = e => {
-    v.srcObject = e.streams[0] || new MediaStream([e.track]);
+    if (!media.getTracks().includes(e.track)) media.addTrack(e.track);
+    if (v.srcObject !== media) v.srcObject = media;
+    if (e.track.kind === 'audio') { a.hidden = false; a.textContent = v.muted ? 'unmute' : 'mute'; }
     for (const r of pc.getReceivers()) { if ('jitterBufferTarget' in r) r.jitterBufferTarget = 0; if ('playoutDelayHint' in r) r.playoutDelayHint = 0; }
   };
   pc.ondatachannel = e => {
@@ -409,7 +533,8 @@ v.addEventListener('pointermove', e => { for (const c of (e.getCoalescedEvents ?
 // The modifiers as the browser has them now, sent with every button, key and wheel message: a key-up that never reached
 // this page (a system shortcut took the keyboard away with Command down) must not leave the key down on the other side.
 const mods = e => (e.metaKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
-v.addEventListener('pointerdown', e => { if (replaced) { start().catch(err => retry('failed: ' + err.message)); e.preventDefault(); return; } v.focus(); v.setPointerCapture(e.pointerId); send({ t: 'm', ...at(e) }); send({ t: 'b', b: e.button, d: 1, mods: mods(e) }); e.preventDefault(); });
+a.addEventListener('click', () => { v.muted = !v.muted; userMuted = v.muted; a.textContent = v.muted ? 'unmute' : 'mute'; v.play().catch(() => {}); v.focus(); });
+v.addEventListener('pointerdown', e => { if (replaced) { start().catch(err => retry('failed: ' + err.message)); e.preventDefault(); return; } v.focus(); if (!a.hidden && v.muted && !userMuted) { v.muted = false; a.textContent = 'mute'; v.play().catch(() => {}); } v.setPointerCapture(e.pointerId); send({ t: 'm', ...at(e) }); send({ t: 'b', b: e.button, d: 1, mods: mods(e) }); e.preventDefault(); });
 v.addEventListener('pointerup', e => { send({ t: 'm', ...at(e) }); send({ t: 'b', b: e.button, d: 0, mods: mods(e) }); e.preventDefault(); });
 v.addEventListener('contextmenu', e => e.preventDefault());
 // Scrolling goes over by the pixel, as the browser reports it (two fingers on a trackpad, either way). With ?gestures=1
@@ -433,6 +558,7 @@ window.xnuStats = async () => {   // for a check without a person: what arrives 
   const o = { state: pc && pc.connectionState, width: v.videoWidth, height: v.videoHeight, channel: ch && ch.readyState };
   for (const r of (await pc.getStats()).values()) {
     if (r.type === 'inbound-rtp' && r.kind === 'video') Object.assign(o, { frames: r.framesDecoded, fps: r.framesPerSecond, dropped: r.framesDropped, bytes: r.bytesReceived, jitterBufferMs: r.jitterBufferEmittedCount ? 1000 * r.jitterBufferDelay / r.jitterBufferEmittedCount : null, decoder: r.decoderImplementation });
+    if (r.type === 'inbound-rtp' && r.kind === 'audio') Object.assign(o, { audioBytes: r.bytesReceived, audioPackets: r.packetsReceived, audioJitterBufferMs: r.jitterBufferEmittedCount ? 1000 * r.jitterBufferDelay / r.jitterBufferEmittedCount : null });
     if (r.type === 'candidate-pair' && r.nominated) Object.assign(o, { rttMs: 1000 * r.currentRoundTripTime });
     if (r.type === 'remote-candidate') o.remote = r.protocol + ' ' + r.address + ':' + r.port;
   }
@@ -669,10 +795,13 @@ def main():
     p.add_argument('--turn-server', default=''); p.add_argument('--turn-local', default='')
     p.add_argument('--turn-secret-file', default='')
     p.add_argument('--codec', choices=('h264', 'vp8'), default='h264'); p.add_argument('--kbps', type=int, default=8000)
+    p.add_argument('--audio', nargs='?', const='/dev/xnu-shm', default='', metavar='PATH')
     p.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
     a = p.parse_args()
     if a.turn_server and not a.turn_secret_file:
         sys.exit('--turn-server requires --turn-secret-file')
+    if a.audio and not os.path.exists(a.audio):
+        sys.exit('%s does not exist: is fki.ko loaded?' % a.audio)
     mode = dump_mode(a.fb)
     if not mode:
         sys.exit('%s has no frame: is the hosted system up, with xnu.ko fb_dump=%s?' % (a.fb, a.fb))
@@ -683,10 +812,11 @@ def main():
         worker(a)
         return
     token = secrets.token_hex(16)
+    audio_note = ('  audio %s' % a.audio) if a.audio else ''
     if a.turn_server:
-        print('page http://%s/?k=%s  media relay via %s (vm via %s)  %s %d kbit/s' % (a.http, token, a.turn_server, a.turn_local or a.turn_server, a.codec, a.kbps), flush=True)
+        print('page http://%s/?k=%s  media relay via %s (vm via %s)  %s %d kbit/s%s' % (a.http, token, a.turn_server, a.turn_local or a.turn_server, a.codec, a.kbps, audio_note), flush=True)
     else:
-        print('page http://%s/?k=%s  media %s:%d-%d (offered as %s)  %s %d kbit/s' % (a.http, token, a.host_ip, a.media_port, a.media_port + MEDIA_PORTS - 1, a.advertise, a.codec, a.kbps), flush=True)
+        print('page http://%s/?k=%s  media %s:%d-%d (offered as %s)  %s %d kbit/s%s' % (a.http, token, a.host_ip, a.media_port, a.media_port + MEDIA_PORTS - 1, a.advertise, a.codec, a.kbps, audio_note), flush=True)
     serve(a, [x for x in sys.argv[1:] if x != '--worker'], token=token)
 
 
