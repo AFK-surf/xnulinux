@@ -395,6 +395,9 @@ pointer moved off `TPIDR_EL1`, the host installs XNU's kernel entries into Linux
   a general protection fault. Seen with QEMU's `nmi` command.
 - The image and boot data need 128 MiB in one piece below 4 GiB (256 MiB with Apple's kexts). A machine that has run for a while, or whose
   crash kernel is there, may not have it: `xnu.ko` then says so and does not start.
+- For a machine's own kernel, memory can be set aside at boot: `nokaslr memmap=256M%0x10000000-1 memmap=5888M%0x500000000-1` (where the
+  firmware's map has RAM), and `fki.ko carve_base=0x10000000,0x500000000 carve_mb=256,5888`. The image goes to the first region and XNU's
+  memory to the second. Checked with macOS in a VM with UEFI (its second region at 4 GiB).
 - Not covered: Linux with indirect branch tracking on (`CONFIG_X86_KERNEL_IBT` and a CPU that has it): XNU has no `ENDBR`.
 - `fki.ko` flushes a CPU's TLB itself (a change of CR4.PGE): Linux 7.0 exports `__flush_tlb_all()` to KVM only.
 - `0036`: the lock of a physical page's list of mappings (`bit_lock`, a spin in assembly) answers TLB flushes as the other locks

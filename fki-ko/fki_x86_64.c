@@ -32,7 +32,6 @@
 #include "fki_internal.h"
 #include "fki_x86_user.h"
 #include <linux/delay.h>
-#include <linux/efi.h>
 #include <linux/gfp.h>
 #include <linux/ioport.h>
 #include <linux/irqflags.h>
@@ -48,6 +47,7 @@
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 #include <asm/desc.h>
+#include <asm/e820/api.h>
 #include <asm/fpu/api.h>
 #include <asm/io.h>
 #include <asm/msr.h>
@@ -85,7 +85,6 @@ static struct page *(*p_cma_alloc)(struct cma *, unsigned long, unsigned int, bo
 static bool (*p_cma_release)(struct cma *, const struct page *, unsigned long);
 static set_memory_fn p_set_memory_x, p_set_memory_nx;
 static unsigned long p_stext, p_end;
-static int (*p_efi_mem_type)(unsigned long);	/* the firmware's memory map: is the carve-out RAM at all */
 static unsigned int *p_tsc_khz;			/* TSC ticks per millisecond */
 static bool fki_tsc_ok;
 static const gate_desc *p_idt_table;
@@ -114,7 +113,6 @@ static int fki_resolve(void)
 	p_set_memory_nx = (set_memory_fn)lookup("set_memory_nx");
 	p_stext = lookup("_stext");
 	p_end = lookup("_end");
-	p_efi_mem_type = (void *)lookup("efi_mem_type");
 	p_tsc_khz = (unsigned int *)lookup("tsc_khz");
 	fki_tsc_ok = p_tsc_khz && *p_tsc_khz;
 	p_idt_table = (const gate_desc *)lookup("idt_table");
@@ -395,20 +393,23 @@ EXPORT_SYMBOL(fki_phys_peek);
 
 /* ---- contiguous memory and the (absent) top foreign window ---- */
 
-static unsigned long carve_base, carve_mb, reserve_mb;
-module_param(carve_base, ulong, 0444);
-module_param(carve_mb, ulong, 0444);
+/* memory Linux was told to leave alone (mem=, memmap=SIZE%BASE-1): one region, or one below 4 GiB for the image and one more */
+#define FKI_CARVES 2
+static unsigned long carve_base[FKI_CARVES], carve_mb[FKI_CARVES], reserve_mb;
+module_param_array(carve_base, ulong, NULL, 0444);
+module_param_array(carve_mb, ulong, NULL, 0444);
 module_param(reserve_mb, ulong, 0444);
 static struct page *resv_pg;
 static unsigned long resv_cnt;
-static bool resv_used, carve_used;
+static bool resv_used;
 
 static void fki_reserve(void)
 {
 	unsigned long cnt = ALIGN(reserve_mb << 20, SZ_2M) >> PAGE_SHIFT;
 
-	if (carve_mb)
-		pr_info("fki: %lu MiB at %#lx for the foreign kernel's DRAM (outside the host's memory)\n", carve_mb, carve_base);
+	for (int i = 0; i < FKI_CARVES; i++)
+		if (carve_mb[i])
+			pr_info("fki: %lu MiB at %#lx for the foreign kernel's DRAM (outside the host's memory)\n", carve_mb[i], carve_base[i]);
 	if (!reserve_mb || fki_resolve() || !p_cma_area || !*p_cma_area || !p_cma_alloc)
 		return;
 	resv_pg = p_cma_alloc(*p_cma_area, cnt, get_order(SZ_2M), true);
@@ -425,21 +426,13 @@ static int fki_carve_check(unsigned long base, unsigned long len)
 		pr_err("fki: carve-out [%#lx, %#lx) overflows physical address space\n", base, end);
 		return -EINVAL;
 	}
-	/* (-ENOTSUPP: there is no firmware map to ask. An address the map does not have is no memory at all.) */
-	if (p_efi_mem_type && p_efi_mem_type(base) != -ENOTSUPP) {
-		unsigned long a;
-
-		for (a = base; a < end; a += SZ_2M) {
-			int t = p_efi_mem_type(a);
-
-			if (t != EFI_LOADER_CODE && t != EFI_LOADER_DATA && t != EFI_BOOT_SERVICES_CODE &&
-			    t != EFI_BOOT_SERVICES_DATA && t != EFI_CONVENTIONAL_MEMORY) {
-				pr_err("fki: carve-out [%#lx, %#lx) is not all RAM (EFI type %d at %#lx); refusing to map (check carve_base, carve_mb and the machine's memory size)\n",
-				       base, end, t, a);
-				return -EINVAL;
-			}
+	/* RAM by the firmware's map, before the command line changed it (the EFI map is not whole after the boot) */
+	for (unsigned long a = base; a < end; a += PAGE_SIZE)
+		if (!e820__mapped_raw_any(a, a + PAGE_SIZE, E820_TYPE_RAM)) {
+			pr_err("fki: carve-out [%#lx, %#lx) is not all RAM (not at %#lx); refusing to map (check carve_base, carve_mb and the machine's memory size)\n",
+			       base, end, a);
+			return -EINVAL;
 		}
-	}
 	if (p_stext && p_end) {
 		/* x86 keeps the kernel image physical range in e820; derive it from the symbol addresses */
 		unsigned long k_start = __pa_symbol(p_stext);
@@ -464,19 +457,31 @@ static int fki_carve_check(unsigned long base, unsigned long len)
 	return 0;
 }
 
-/* The carve-out with struct pages, kept until fki goes: a driver may still hold pages of an earlier run. */
-static struct dev_pagemap carve_pgmap;
-static void *carve_va;
+/* The carve-outs with struct pages, kept until fki goes: a driver may still hold pages of an earlier run. */
+static struct fki_carve {
+	struct dev_pagemap pgmap;
+	void *va;
+	bool used;
+	unsigned long live;	/* bytes of it a foreign kernel has now */
+} carves[FKI_CARVES];
 static DEFINE_SPINLOCK(carve_lock);
-static unsigned long carve_live;	/* bytes of it a foreign kernel has now */
 
-/* The foreign kernel's page at pa, with a reference; NULL for an address outside the carve-out it has now. */
+/* Whether pa is a page of a carve-out a foreign kernel has now; under carve_lock. */
+static bool fki_carve_has(unsigned long pa)
+{
+	for (int i = 0; i < FKI_CARVES; i++)
+		if (!(pa & ~PAGE_MASK) && pa >= carve_base[i] && pa - carve_base[i] < carves[i].live)
+			return true;
+	return false;
+}
+
+/* The foreign kernel's page at pa, with a reference; NULL for an address outside the carve-outs it has now. */
 struct page *fki_foreign_page(unsigned long pa)
 {
 	struct page *pg = NULL;
 
 	spin_lock(&carve_lock);
-	if (!(pa & ~PAGE_MASK) && pa >= carve_base && pa - carve_base < carve_live) {
+	if (fki_carve_has(pa)) {
 		pg = pfn_to_page(PHYS_PFN(pa));
 		get_page(pg);
 	}
@@ -490,41 +495,44 @@ int fki_foreign_held(unsigned long pa)
 	int held = -EFAULT;
 
 	spin_lock(&carve_lock);
-	if (!(pa & ~PAGE_MASK) && pa >= carve_base && pa - carve_base < carve_live)
+	if (fki_carve_has(pa))
 		held = page_count(pfn_to_page(PHYS_PFN(pa))) > 1;
 	spin_unlock(&carve_lock);
 	return held;
 }
 
-static bool fki_carve_held(void)
+static bool fki_carve_held(const struct fki_carve *c)
 {
 	unsigned long pfn;
 
-	for (pfn = PHYS_PFN(carve_pgmap.range.start); pfn <= PHYS_PFN(carve_pgmap.range.end); pfn++)
+	for (pfn = PHYS_PFN(c->pgmap.range.start); pfn <= PHYS_PFN(c->pgmap.range.end); pfn++)
 		if (page_count(pfn_to_page(pfn)) > 1)
 			return true;
 	return false;
 }
 
-static void *fki_carve_map(void)
+static int fki_carve_map(int i)
 {
+	struct fki_carve *c = &carves[i];
 	void *va;
+	int err;
 
-	if (carve_va)
-		return carve_va;
-	if (fki_carve_check(carve_base, carve_mb << 20))
-		return NULL;
-	carve_pgmap.type = MEMORY_DEVICE_GENERIC;
-	carve_pgmap.range.start = carve_base;
-	carve_pgmap.range.end = carve_base + ALIGN_DOWN(carve_mb << 20, SZ_2M) - 1;
-	carve_pgmap.nr_range = 1;
-	va = memremap_pages(&carve_pgmap, numa_node_id());
+	if (c->va)
+		return 0;
+	err = fki_carve_check(carve_base[i], carve_mb[i] << 20);
+	if (err)
+		return err;
+	c->pgmap.type = MEMORY_DEVICE_GENERIC;
+	c->pgmap.range.start = carve_base[i];
+	c->pgmap.range.end = carve_base[i] + ALIGN_DOWN(carve_mb[i] << 20, SZ_2M) - 1;
+	c->pgmap.nr_range = 1;
+	va = memremap_pages(&c->pgmap, numa_node_id());
 	if (IS_ERR(va)) {
-		pr_warn("fki: no pages for the carve-out at %#lx (%ld)\n", carve_base, PTR_ERR(va));
-		return NULL;
+		pr_err("fki: no pages for the carve-out at %#lx (%ld)\n", carve_base[i], PTR_ERR(va));
+		return PTR_ERR(va);
 	}
-	carve_va = va;
-	return va;
+	c->va = va;
+	return 0;
 }
 
 static int
@@ -536,28 +544,25 @@ fki_contig_alloc_do(unsigned long size, fki_u64 limit, struct fki_region *r)
 
 	if (err)
 		return err;
-	if (carve_mb && !carve_used && ALIGN(size, SZ_2M) <= carve_mb << 20 && !(carve_base & (SZ_2M - 1)) &&
-	    (!limit || (fki_u64)carve_base + ALIGN(size, SZ_2M) <= limit)) {
-		unsigned long clen = ALIGN(size, SZ_2M);
-		void *va;
+	for (int i = 0; i < FKI_CARVES; i++) {
+		unsigned long len = ALIGN(size, SZ_2M);
 
-		err = fki_carve_check(carve_base, clen);
+		if (carves[i].used || !carve_mb[i] || len > ALIGN_DOWN(carve_mb[i] << 20, SZ_2M) || size < SZ_2M || (carve_base[i] & (SZ_2M - 1)) ||
+		    (limit && (fki_u64)carve_base[i] + len > limit))
+			continue;
+		err = fki_carve_map(i);
 		if (err)
 			return err;
-		va = fki_carve_map();
-		if (va) {
-			carve_used = true;
-			r->va = va;
-			r->size = clen;
-			memset(r->va, 0, r->size);
-			r->pa = carve_base;
-			r->handle = (void *)4UL;	/* bit 2: the carve-out */
-			spin_lock(&carve_lock);
-			carve_live = min(clen, (unsigned long)range_len(&carve_pgmap.range));
-			spin_unlock(&carve_lock);
-			return 0;
-		}
-		pr_warn("fki: carve-out at %#lx not mappable\n", carve_base);
+		carves[i].used = true;
+		r->va = carves[i].va;
+		r->size = len;
+		memset(r->va, 0, r->size);
+		r->pa = carve_base[i];
+		r->handle = (void *)(4UL | i << 3);	/* bit 2: a carve-out */
+		spin_lock(&carve_lock);
+		carves[i].live = len;
+		spin_unlock(&carve_lock);
+		return 0;
 	}
 	if (resv_pg && !resv_used && ALIGN(size, SZ_2M) >> PAGE_SHIFT <= resv_cnt &&
 	    (!limit || (fki_u64)PFN_PHYS(page_to_pfn(resv_pg)) + ALIGN(size, SZ_2M) <= limit)) {
@@ -620,11 +625,13 @@ EXPORT_SYMBOL(fki_contig_alloc_max);
 
 void fki_contig_free(struct fki_region *r)
 {
-	if ((unsigned long)r->handle == 4) {
+	if ((unsigned long)r->handle < FKI_CARVES << 3) {
+		struct fki_carve *c = &carves[(unsigned long)r->handle >> 3];
+
 		spin_lock(&carve_lock);
-		carve_live = 0;
+		c->live = 0;
 		spin_unlock(&carve_lock);
-		carve_used = false;
+		c->used = false;
 		return;
 	}
 	if ((unsigned long)r->handle & 2) {
@@ -1071,14 +1078,16 @@ void fki_arch_exit(void)
 	fki_user_pgds_free();
 	if (resv_pg && !resv_used)
 		p_cma_release(*p_cma_area, resv_pg, resv_cnt);
-	if (carve_va) {
+	for (int i = 0; i < FKI_CARVES; i++) {
 		unsigned int n = 0;
 
-		while (fki_carve_held()) {	/* a driver's pin outlives the file that gave it the page */
+		if (!carves[i].va)
+			continue;
+		while (fki_carve_held(&carves[i])) {	/* a driver's pin outlives the file that gave it the page */
 			if (n++ % 100 == 0)
 				pr_warn("fki: the host still holds pages of the carve-out; waiting for them\n");
 			msleep(100);
 		}
-		memunmap_pages(&carve_pgmap);
+		memunmap_pages(&carves[i].pgmap);
 	}
 }
