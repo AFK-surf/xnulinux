@@ -4,7 +4,7 @@
 
 The screen is read where xnu.ko dumps it (fb_dump; give xnu.ko fb_dump_ms=16 and a file in /dev/shm), encoded on the
 host (H.264 or VP8) and pushed to one browser; input comes back on a data channel and goes to XnuInput (input_in), as
-tools/hosted/xnu-input.py writes it. macOS takes no part: no Screen Sharing, no capture in the guest.
+tools/hosted/xnu-input.py writes it. Screen capture takes no part from macOS: no Screen Sharing, no capture in the guest.
 
     xnu-stream.py [--fb /dev/shm/xnu-fb.raw] [--input /var/tmp/xnu-input] [--audio [PATH]] [--fps 60]
                   [--http 127.0.0.1:8555] [--media-port 8556] [--advertise 127.0.0.1] [--codec h264|vp8] [--kbps 8000]
@@ -31,13 +31,16 @@ The dump ends with 16 bytes: a 64-bit counter (odd while xnu.ko writes the rows)
 display's mode, whose rows start the file. The stream is in that mode and follows it when it changes (xnu.ko's fb_mode).
 The dump stands still while a host program shows the frames itself (tools/hosted/xnu-vt --output gpu).
 
-With --audio (default /dev/xnu-shm), the stereo 48 kHz sound ring published by kexts/XnuShm (tools/hosted/xnu-sound)
-is Opus-encoded and bundled onto the same WebRTC connection (no extra ports).
+With --audio [PATH] (default /dev/xnu-shm), the stereo 48 kHz sound ring published by kexts/XnuShm and XnuAudio.driver
+(docs/sound.md) is Opus-encoded (opusenc/rtpopuspay, in gstreamer1.0-plugins-{base,good}) and bundled onto the same
+WebRTC connection (no extra ports). /dev/xnu-shm defaults to 0600 root and requires read/write open for MAP_SHARED; grant
+the streamer user access to the device (or adjust --input ownership) so the same process can open both. If the hosted
+system withdraws and republishes /dev/xnu-shm, the audio reader automatically reopens and reattaches.
 
 Not done yet: the pointer's image (macOS gives it as a layer of its own, which is not in the dump: the page shows the
 browser's pointer, so it moves at once). The page connects again by itself when the streamer or the hosted system restarts.
 """
-import argparse, base64, hashlib, hmac, json, math, mmap, secrets, os, select, signal, socket, struct, subprocess, sys, threading, time, urllib.parse
+import argparse, base64, errno, hashlib, hmac, json, math, mmap, secrets, os, select, signal, socket, struct, subprocess, sys, threading, time, urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 GLib = Gst = GstSdp = GstWebRTC = None
@@ -180,30 +183,57 @@ SOUND_FRAMES = 8192         # 171 ms ring
 SOUND_RING_OFF = 4096       # offset of ring[] in struct xnu_sound
 
 
+def validate_audio_path(path):
+    """Verify --audio PATH is non-empty and openable O_RDWR (required by /dev/xnu-shm MAP_SHARED)."""
+    if path == '':
+        return '--audio path must not be empty'
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
+    except FileNotFoundError as e:
+        if path == '/dev/xnu-shm':
+            return '%s does not exist: is fki.ko loaded?' % path
+        return '%s: %s' % (path, e.strerror)
+    except PermissionError as e:
+        return '%s: %s (shared mapping requires read/write access; /dev/xnu-shm defaults to 0600 root)' % (path, e.strerror)
+    except OSError as e:
+        return '%s: %s' % (path, e.strerror)
+    os.close(fd)
+    return None
+
+
 class SoundRing:
     """Reader for the stereo s16 48 kHz ring in /dev/xnu-shm (tools/hosted/xnu-sound/xnu-sound.h)."""
     def __init__(self, path, wait_fn=None):
-        try:
-            fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
-        except PermissionError:
-            fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+        # /dev/xnu-shm maps shared only, which takes a descriptor opened for writing (matching xnu-sound-play.c).
+        fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
+        self.path = path
         self.fd = fd
         self.mm = None
         self.poller = select.poll()
         self.taken = self.runs = 0
         self.attached = False
+        self.discont = True
         try:
             if wait_fn is not None:
                 wp = select.poll()
                 wp.register(fd, select.POLLIN)
                 while not wait_fn():
                     ev = wp.poll(100)
-                    if ev and (ev[0][1] & select.POLLIN):
+                    if not ev:
+                        continue
+                    rev = ev[0][1]
+                    if rev & (select.POLLERR | select.POLLNVAL):
+                        raise OSError(errno.EIO, 'poll error on %s (events=%#x)' % (path, rev))
+                    if rev & select.POLLHUP:
+                        raise OSError(errno.ESTALE, '%s publication withdrawn' % path)
+                    if rev & select.POLLIN:
                         break
                 if wait_fn():
                     self.close()
                     return
             size = os.lseek(fd, 0, os.SEEK_END)
+            if size == 0 and wait_fn is not None:
+                raise OSError(errno.ENXIO, '%s has no active publication' % path)
             if size != SOUND_BYTES:
                 raise ValueError('%s is %d bytes, expected %d' % (path, size, SOUND_BYTES))
             self.mm = mmap.mmap(fd, SOUND_BYTES, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ)
@@ -214,20 +244,23 @@ class SoundRing:
 
     def poll_hup(self, timeout_ms=2):
         for _, ev in self.poller.poll(timeout_ms):
+            if ev & (select.POLLERR | select.POLLNVAL):
+                raise OSError(errno.EIO, 'poll error on %s (events=%#x)' % (self.path, ev))
             if ev & select.POLLHUP:
                 return True
         return False
 
     def read(self):
-        """New stereo s16 frames since the last call, or b'' while waiting, restarting, or lapped."""
+        """New stereo s16 frames since the last call, or b'' while waiting, restarting, lapped, or overwritten."""
         if self.mm is None:
             return b''
         magic, _, written, runs = struct.unpack_from('<IIQQ', self.mm, 0)
         if magic != SOUND_MAGIC:
             self.attached = False
+            self.discont = True
             return b''
         if not self.attached or runs != self.runs or written < self.taken or written - self.taken > SOUND_FRAMES:
-            self.taken, self.runs, self.attached = written, runs, True
+            self.taken, self.runs, self.attached, self.discont = written, runs, True, True
             return b''
         n = written - self.taken
         if not n:
@@ -241,6 +274,12 @@ class SoundRing:
             first = ring_bytes - start
             data = (self.mm[SOUND_RING_OFF + start:SOUND_RING_OFF + ring_bytes]
                     + self.mm[SOUND_RING_OFF:SOUND_RING_OFF + nbytes - first])
+        # Re-check header after copying: discard torn PCM if the writer restarted or lapped self.taken mid-copy.
+        magic2, _, written2, runs2 = struct.unpack_from('<IIQQ', self.mm, 0)
+        if magic2 != SOUND_MAGIC or runs2 != runs or written2 < written or written2 - self.taken > SOUND_FRAMES:
+            self.attached = magic2 == SOUND_MAGIC
+            self.taken, self.runs, self.discont = written2, runs2, True
+            return b''
         self.taken = written
         return data
 
@@ -269,9 +308,11 @@ def build_pipeline(a):
         'caps=video/x-raw,format=BGRx,width=%d,height=%d,framerate=%d/1 ! videoconvert n-threads=2 ! video/x-raw,format=I420 ! '
         '%s ! webrtcbin name=wb bundle-policy=max-bundle' % (w, h, a.fps, enc)
     )
-    if getattr(a, 'audio', ''):
+    if a.audio:
+        # 100 ms byte budget (19200 B = 4800 frames * 4 B) keeps latency bounded across variable poll sizes;
+        # audio_frames() assigns sample-counted PTS and duration directly (do-timestamp=false).
         desc += (
-            ' appsrc name=asrc is-live=true format=time do-timestamp=true block=false max-buffers=32 leaky-type=downstream '
+            ' appsrc name=asrc is-live=true format=time do-timestamp=false block=false max-buffers=0 max-bytes=19200 leaky-type=downstream '
             'caps=audio/x-raw,format=S16LE,layout=interleaved,rate=%d,channels=2 ! '
             'audioconvert ! opusenc frame-size=20 inband-fec=true ! rtpopuspay ! '
             'application/x-rtp,media=audio,encoding-name=OPUS,clock-rate=48000,payload=97 ! wb.' % SOUND_RATE
@@ -423,25 +464,76 @@ class Session:
             time.sleep(max(0.0, poll - (time.monotonic() - t)))
         mm.close(); f.close()
 
+    def _running_time(self):
+        clock = self.pipe.get_clock()
+        base = self.pipe.get_base_time()
+        if clock is None or base == Gst.CLOCK_TIME_NONE:
+            return 0
+        now = clock.get_time()
+        return max(0, now - base)
+
+    def _push_audio(self, pcm, pts, duration, discont=False):
+        buf = Gst.Buffer.new_wrapped(pcm)
+        buf.pts = pts
+        buf.duration = duration
+        if discont:
+            buf.set_flags(Gst.BufferFlags.DISCONT)
+        ret = self.asrc.emit('push-buffer', buf)
+        if ret != Gst.FlowReturn.OK:
+            if not self.closed:
+                print('audio: push failed: %s' % ret, file=sys.stderr, flush=True)
+            return False
+        return True
+
     def audio_frames(self):
-        """Poll /dev/xnu-shm every 2 ms and push stereo s16 PCM into the Opus appsrc."""
-        # Prime opusenc/rtpopuspay caps with one 20 ms silent frame so webrtcbin negotiates even while macOS is quiet.
-        self.asrc.emit('push-buffer', Gst.Buffer.new_wrapped(bytes(SOUND_RATE // 50 * 4)))
-        try:
-            ring = SoundRing(self.a.audio, wait_fn=lambda: self.closed)
-        except (OSError, ValueError) as e:
-            print('audio:', e, file=sys.stderr, flush=True)
+        """Poll /dev/xnu-shm every 2 ms and push sample-timed stereo s16 PCM into the Opus appsrc."""
+        if self.closed:
             return
-        try:
-            while not self.closed and ring.mm is not None:
-                if ring.poll_hup(2):
-                    print('audio: %s ended' % self.a.audio, file=sys.stderr, flush=True)
-                    break
-                pcm = ring.read()
-                if pcm and self.asrc.emit('push-buffer', Gst.Buffer.new_wrapped(pcm)) != Gst.FlowReturn.OK and not self.closed:
-                    break
-        finally:
-            ring.close()
+        # Prime opusenc/rtpopuspay caps with one 20 ms silent frame so webrtcbin negotiates even while macOS is quiet.
+        prime_frames = SOUND_RATE // 50
+        if not self._push_audio(bytes(prime_frames * 4), self._running_time(), prime_frames * Gst.SECOND // SOUND_RATE, discont=True):
+            return
+        anchor_pts, frames_sent = None, 0
+        while not self.closed:
+            try:
+                ring = SoundRing(self.a.audio, wait_fn=lambda: self.closed)
+            except OSError as e:
+                if e.errno in (errno.ENXIO, errno.ESTALE) and not self.closed:
+                    time.sleep(0.05)
+                    continue
+                if not self.closed:
+                    print('audio:', e, file=sys.stderr, flush=True)
+                return
+            except ValueError as e:
+                if not self.closed:
+                    print('audio:', e, file=sys.stderr, flush=True)
+                return
+            try:
+                while not self.closed and ring.mm is not None:
+                    if ring.poll_hup(2):
+                        print('audio: %s withdrawn, waiting for next publication' % self.a.audio, file=sys.stderr, flush=True)
+                        anchor_pts, frames_sent = None, 0
+                        break
+                    pcm = ring.read()
+                    if not pcm:
+                        continue
+                    nframes = len(pcm) // 4
+                    rt = self._running_time()
+                    discont = False
+                    if (anchor_pts is None or ring.discont
+                            or abs((anchor_pts + frames_sent * Gst.SECOND // SOUND_RATE) - rt) > 200 * Gst.MSECOND):
+                        anchor_pts, frames_sent, ring.discont, discont = rt, 0, False, True
+                    start = frames_sent * Gst.SECOND // SOUND_RATE
+                    end = (frames_sent + nframes) * Gst.SECOND // SOUND_RATE
+                    frames_sent += nframes
+                    if not self._push_audio(pcm, anchor_pts + start, end - start, discont=discont):
+                        return
+            except OSError as e:
+                if not self.closed:
+                    print('audio:', e, file=sys.stderr, flush=True)
+                return
+            finally:
+                ring.close()
 
     def close(self, replaced=False):
         if not self.closed:
@@ -488,30 +580,39 @@ async function start() {
   const offer = await resp.json();
   if (!offer.sdp) throw new Error(offer.error || 'no offer');
   const cfg = offer.iceServers ? { iceServers: offer.iceServers, iceTransportPolicy: offer.iceTransportPolicy || 'all' } : undefined;
-  media = new MediaStream();
+  const myMedia = new MediaStream();
+  media = myMedia;
   v.srcObject = null;
   a.hidden = true;
-  pc = new RTCPeerConnection(cfg);
-  pc.ontrack = e => {
-    if (!media.getTracks().includes(e.track)) media.addTrack(e.track);
-    if (v.srcObject !== media) v.srcObject = media;
+  const myPc = new RTCPeerConnection(cfg);
+  pc = myPc;
+  myPc.ontrack = e => {
+    if (pc !== myPc) return;
+    if (!myMedia.getTracks().includes(e.track)) myMedia.addTrack(e.track);
+    if (v.srcObject !== myMedia) v.srcObject = myMedia;
     if (e.track.kind === 'audio') { a.hidden = false; a.textContent = v.muted ? 'unmute' : 'mute'; }
-    for (const r of pc.getReceivers()) { if ('jitterBufferTarget' in r) r.jitterBufferTarget = 0; if ('playoutDelayHint' in r) r.playoutDelayHint = 0; }
+    if (e.track.kind === 'video' && e.receiver) {
+      if ('jitterBufferTarget' in e.receiver) e.receiver.jitterBufferTarget = 0;
+      if ('playoutDelayHint' in e.receiver) e.receiver.playoutDelayHint = 0;
+    }
   };
-  pc.ondatachannel = e => {
+  myPc.ondatachannel = e => {
+    if (pc !== myPc) return;
     ch = e.channel;
     ch.onmessage = ev => {
+      if (pc !== myPc) return;
       try {
         if (JSON.parse(ev.data).t === 'replaced') {
           replaced = true;
           clearTimeout(again);
-          if (pc) { pc.onconnectionstatechange = null; pc.close(); }
+          myPc.onconnectionstatechange = null; myPc.close();
+          v.srcObject = null; a.hidden = true;
           s.textContent = 'taken over by another tab — click to reconnect';
         }
       } catch {}
     };
   };
-  pc.onconnectionstatechange = () => { if (replaced) return; s.textContent = pc.connectionState; if (['failed', 'disconnected', 'closed'].includes(pc.connectionState)) retry(pc.connectionState); };
+  myPc.onconnectionstatechange = () => { if (pc !== myPc || replaced) return; s.textContent = myPc.connectionState; if (['failed', 'disconnected', 'closed'].includes(myPc.connectionState)) retry(myPc.connectionState); };
   await pc.setRemoteDescription({ type: 'offer', sdp: offer.sdp });
   await pc.setLocalDescription(await pc.createAnswer());
   await new Promise(done => {
@@ -524,17 +625,29 @@ async function start() {
   await fetch('answer', { method: 'POST', headers: authHeaders, body: pc.localDescription.sdp });
 }
 function at(e) {   // the pointer's place on the screen, 0..1 each way, inside the picture as the page scales it
-  const r = v.getBoundingClientRect(), a = (v.videoWidth || 16) / (v.videoHeight || 10);
+  const r = v.getBoundingClientRect(), ar = (v.videoWidth || 16) / (v.videoHeight || 10);
   let w = r.width, h = r.height;
-  if (w / h > a) w = h * a; else h = w / a;
+  if (w / h > ar) w = h * ar; else h = w / ar;
   return { x: (e.clientX - r.left - (r.width - w) / 2) / w, y: (e.clientY - r.top - (r.height - h) / 2) / h };
 }
 v.addEventListener('pointermove', e => { for (const c of (e.getCoalescedEvents ? e.getCoalescedEvents().slice(-1) : [e])) send({ t: 'm', ...at(c) }); });
 // The modifiers as the browser has them now, sent with every button, key and wheel message: a key-up that never reached
 // this page (a system shortcut took the keyboard away with Command down) must not leave the key down on the other side.
 const mods = e => (e.metaKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
-a.addEventListener('click', () => { v.muted = !v.muted; userMuted = v.muted; a.textContent = v.muted ? 'unmute' : 'mute'; v.play().catch(() => {}); v.focus(); });
-v.addEventListener('pointerdown', e => { if (replaced) { start().catch(err => retry('failed: ' + err.message)); e.preventDefault(); return; } v.focus(); if (!a.hidden && v.muted && !userMuted) { v.muted = false; a.textContent = 'mute'; v.play().catch(() => {}); } v.setPointerCapture(e.pointerId); send({ t: 'm', ...at(e) }); send({ t: 'b', b: e.button, d: 1, mods: mods(e) }); e.preventDefault(); });
+function setMuted(muted, explicit) {
+  if (explicit) userMuted = muted;
+  v.muted = muted;
+  a.textContent = muted ? 'unmute' : 'mute';
+  if (!muted) {
+    const p = v.play();
+    if (p && p.catch) p.catch(err => {
+      if (err && err.name === 'AbortError') return;
+      v.muted = true; a.textContent = 'unmute'; s.textContent = 'audio blocked — click unmute';
+    });
+  }
+}
+a.addEventListener('click', () => { setMuted(!v.muted, true); v.focus(); });
+v.addEventListener('pointerdown', e => { if (replaced) { start().catch(err => retry('failed: ' + err.message)); e.preventDefault(); return; } v.focus(); if (e.button === 0 && !a.hidden && v.muted && !userMuted) setMuted(false, false); v.setPointerCapture(e.pointerId); send({ t: 'm', ...at(e) }); send({ t: 'b', b: e.button, d: 1, mods: mods(e) }); e.preventDefault(); });
 v.addEventListener('pointerup', e => { send({ t: 'm', ...at(e) }); send({ t: 'b', b: e.button, d: 0, mods: mods(e) }); e.preventDefault(); });
 v.addEventListener('contextmenu', e => e.preventDefault());
 // Scrolling goes over by the pixel, as the browser reports it (two fingers on a trackpad, either way). With ?gestures=1
@@ -558,7 +671,7 @@ window.xnuStats = async () => {   // for a check without a person: what arrives 
   const o = { state: pc && pc.connectionState, width: v.videoWidth, height: v.videoHeight, channel: ch && ch.readyState };
   for (const r of (await pc.getStats()).values()) {
     if (r.type === 'inbound-rtp' && r.kind === 'video') Object.assign(o, { frames: r.framesDecoded, fps: r.framesPerSecond, dropped: r.framesDropped, bytes: r.bytesReceived, jitterBufferMs: r.jitterBufferEmittedCount ? 1000 * r.jitterBufferDelay / r.jitterBufferEmittedCount : null, decoder: r.decoderImplementation });
-    if (r.type === 'inbound-rtp' && r.kind === 'audio') Object.assign(o, { audioBytes: r.bytesReceived, audioPackets: r.packetsReceived, audioJitterBufferMs: r.jitterBufferEmittedCount ? 1000 * r.jitterBufferDelay / r.jitterBufferEmittedCount : null });
+    if (r.type === 'inbound-rtp' && r.kind === 'audio') { const d = r.jitterBufferDelay, c = r.jitterBufferEmittedCount; Object.assign(o, { audioBytes: r.bytesReceived, audioPackets: r.packetsReceived, audioJitterBufferMs: Number.isFinite(d) && Number.isFinite(c) && c > 0 ? 1000 * d / c : null }); }
     if (r.type === 'candidate-pair' && r.nominated) Object.assign(o, { rttMs: 1000 * r.currentRoundTripTime });
     if (r.type === 'remote-candidate') o.remote = r.protocol + ' ' + r.address + ':' + r.port;
   }
@@ -795,13 +908,15 @@ def main():
     p.add_argument('--turn-server', default=''); p.add_argument('--turn-local', default='')
     p.add_argument('--turn-secret-file', default='')
     p.add_argument('--codec', choices=('h264', 'vp8'), default='h264'); p.add_argument('--kbps', type=int, default=8000)
-    p.add_argument('--audio', nargs='?', const='/dev/xnu-shm', default='', metavar='PATH')
+    p.add_argument('--audio', nargs='?', const='/dev/xnu-shm', default=None, metavar='PATH')
     p.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
     a = p.parse_args()
     if a.turn_server and not a.turn_secret_file:
         sys.exit('--turn-server requires --turn-secret-file')
-    if a.audio and not os.path.exists(a.audio):
-        sys.exit('%s does not exist: is fki.ko loaded?' % a.audio)
+    if a.audio is not None:
+        err = validate_audio_path(a.audio)
+        if err:
+            sys.exit(err)
     mode = dump_mode(a.fb)
     if not mode:
         sys.exit('%s has no frame: is the hosted system up, with xnu.ko fb_dump=%s?' % (a.fb, a.fb))
