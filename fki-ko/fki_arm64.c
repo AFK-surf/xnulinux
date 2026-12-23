@@ -672,11 +672,19 @@ void fki_arch_linux_runs(void (*fn)(void *), void *arg)
 	unsigned long sp = current_stack_pointer;
 	int cpu = smp_processor_id();
 
+	/*
+	 * The foreign kernel may run with debug and SError exceptions masked (PSTATE.D, PSTATE.A).
+	 * Linux local_irq_enable() unmasks I only, so clear D and A while fn runs (otherwise
+	 * __switch_to() warns on unexpected DAIF 0x3c0 when fn schedules) and restore daif on return.
+	 */
+	write_sysreg(daif & ~(PSR_D_BIT | PSR_A_BIT), daif);
+	isb();
 	if (on_task_stack(current, sp, 1))
 		fn(arg);
 	else
 		fki_run_on_stack(fn, arg, (char *)fki_alt_stack[cpu] + THREAD_SIZE);
 	write_sysreg(daif, daif);
+	isb();
 }
 
 static void fki_read_mpidr(void *p) { *(u64 *)p = read_cpuid_mpidr(); }
