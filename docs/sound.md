@@ -27,6 +27,12 @@ On the host, with the hosted system running, pipe the player into any program th
 
 The player ends when the hosted system stops, and is started again with it.
 
+## Over WebRTC
+
+`tools/hosted/xnu-stream.py --audio` reads the same `/dev/xnu-shm` ring, encodes it as Opus, and bundles it onto the
+existing WebRTC connection alongside the screen (no extra ports). The viewer page starts muted per browser autoplay
+rules and unmutes on the first click or via the corner toggle.
+
 ## What it does not do
 
 - Output only: no microphone.

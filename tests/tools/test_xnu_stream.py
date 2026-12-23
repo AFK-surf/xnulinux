@@ -292,5 +292,121 @@ class SessionCloseTest(unittest.TestCase):
         mock_exit.assert_called_once_with(0)
 
 
+class SoundRingTest(unittest.TestCase):
+    def _make_shm(self, size=None):
+        size = xnu_stream.SOUND_BYTES if size is None else size
+        f = tempfile.NamedTemporaryFile(delete=False)
+        f.truncate(size)
+        f.close()
+        self.addCleanup(os.unlink, f.name)
+        return f.name
+
+    def _write_hdr(self, path, magic, written, runs):
+        with open(path, 'r+b') as f:
+            f.seek(0)
+            f.write(struct.pack('<IIQQ', magic, 0, written, runs))
+
+    def _write_frames(self, path, start_frame, frames):
+        with open(path, 'r+b') as f:
+            for i, (l, r) in enumerate(frames):
+                slot = (start_frame + i) % xnu_stream.SOUND_FRAMES
+                f.seek(xnu_stream.SOUND_RING_OFF + slot * 4)
+                f.write(struct.pack('<hh', l, r))
+
+    def test_rejects_wrong_size(self):
+        path = self._make_shm(size=4096)
+        with self.assertRaises(ValueError):
+            xnu_stream.SoundRing(path)
+
+    def test_attach_read_wrap_restart_and_lap(self):
+        path = self._make_shm()
+        ring = xnu_stream.SoundRing(path)
+        self.addCleanup(ring.close)
+
+        # Before XnuAudio writes magic, nothing is emitted.
+        self.assertEqual(ring.read(), b'')
+
+        # First valid observation attaches at current written cursor without replaying stale ring contents.
+        self._write_hdr(path, xnu_stream.SOUND_MAGIC, 8190, 1)
+        self.assertEqual(ring.read(), b'')
+
+        # Write 4 frames across the end of the 8192-frame ring (slots 8190, 8191, 0, 1).
+        samples = [(10, -10), (20, -20), (30, -30), (40, -40)]
+        self._write_frames(path, 8190, samples)
+        self._write_hdr(path, xnu_stream.SOUND_MAGIC, 8194, 1)
+        pcm = ring.read()
+        self.assertEqual(pcm, b''.join(struct.pack('<hh', l, r) for l, r in samples))
+        self.assertEqual(ring.read(), b'')
+
+        # A new run drops unread frames and re-anchors at written.
+        self._write_hdr(path, xnu_stream.SOUND_MAGIC, 8210, 2)
+        self.assertEqual(ring.read(), b'')
+        self._write_frames(path, 8210, [(55, -55)])
+        self._write_hdr(path, xnu_stream.SOUND_MAGIC, 8211, 2)
+        self.assertEqual(ring.read(), struct.pack('<hh', 55, -55))
+
+        # Being lapped (> SOUND_FRAMES ahead) drops stale audio and re-anchors cleanly.
+        self._write_hdr(path, xnu_stream.SOUND_MAGIC, 8211 + xnu_stream.SOUND_FRAMES + 5, 2)
+        self.assertEqual(ring.read(), b'')
+
+    def test_wait_fn_exits_early_when_closed(self):
+        path = self._make_shm()
+        ring = xnu_stream.SoundRing(path, wait_fn=lambda: True)
+        self.assertIsNone(ring.mm)
+        self.assertEqual(ring.fd, -1)
+        self.assertEqual(ring.read(), b'')
+
+
+class BuildPipelineTest(unittest.TestCase):
+    def _args(self, **kw):
+        defaults = dict(width=1280, height=720, fps=60, codec='h264', kbps=8000, audio='')
+        defaults.update(kw)
+        return argparse.Namespace(**defaults)
+
+    def test_video_only_omits_audio_branch(self):
+        desc = xnu_stream.build_pipeline(self._args())
+        self.assertIn('x264enc', desc)
+        self.assertIn('webrtcbin name=wb bundle-policy=max-bundle', desc)
+        self.assertNotIn('name=asrc', desc)
+        self.assertNotIn('opusenc', desc)
+
+    def test_audio_appends_bundled_opus_branch(self):
+        desc = xnu_stream.build_pipeline(self._args(codec='vp8', audio='/dev/xnu-shm'))
+        self.assertIn('vp8enc', desc)
+        self.assertIn('appsrc name=asrc', desc)
+        self.assertIn('rate=48000,channels=2', desc)
+        self.assertIn('opusenc frame-size=20 inband-fec=true', desc)
+        self.assertIn('encoding-name=OPUS,clock-rate=48000,payload=97 ! wb.', desc)
+
+    def test_page_supports_multitrack_and_mute_toggle(self):
+        self.assertIn('media.addTrack(e.track)', xnu_stream.PAGE)
+        self.assertIn('<button id=a', xnu_stream.PAGE)
+
+    def test_audio_frames_primes_opus_caps_before_waiting(self):
+        pushed = []
+        session = xnu_stream.Session.__new__(xnu_stream.Session)
+        session.closed = True
+        session.a = argparse.Namespace(audio='/nonexistent/xnu-shm')
+
+        class FakeAsrc:
+            def emit(self, signal_name, buf):
+                pushed.append((signal_name, buf))
+                return 'OK'
+
+        class FakeGst:
+            class Buffer:
+                @staticmethod
+                def new_wrapped(data):
+                    return data
+
+        session.asrc = FakeAsrc()
+        stderr = io.StringIO()
+        with mock.patch.object(xnu_stream, 'Gst', FakeGst), mock.patch('sys.stderr', stderr):
+            session.audio_frames()
+        self.assertEqual(len(pushed), 1)
+        self.assertEqual(pushed[0][0], 'push-buffer')
+        self.assertEqual(len(pushed[0][1]), xnu_stream.SOUND_RATE // 50 * 4)
+
+
 if __name__ == '__main__':
     unittest.main()
