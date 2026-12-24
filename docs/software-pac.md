@@ -1,8 +1,15 @@
 # Hosts without pointer authentication
 
 `fki.ko` with `soft_pac=1` runs macOS on arm64 CPUs without `FEAT_PAuth`. It is experimental. Tested on one host, a
-Radxa Dragon Q6A (QCS6490: Cortex-A55 and Cortex-A78, ARMv8.2, 12 GB of RAM, Linux 7.0): macOS 27.2 reaches the Finder
-with the software Metal plugin.
+Radxa Dragon Q6A (QCS6490: Cortex-A55 and Cortex-A78, ARMv8.2, 12 GB of RAM, Linux 7.0): macOS 27.2 boots to its desktop
+on four CPUs with the software Metal plugin. From an SD card the Dock is there about two minutes after the start; the
+first login took about twenty, most of it for rendering icons.
+
+![About This Mac on a host without pointer authentication](images/software-pac-about.jpg)
+
+![Terminal on the same host](images/software-pac-terminal.jpg)
+
+macOS itself still reports `hw.optional.arm.FEAT_PAuth: 1`.
 
 Pointers stay unsigned everywhere, so **this mode has none of arm64e's protection** against forged pointers. Do not run
 it where that protection matters.
