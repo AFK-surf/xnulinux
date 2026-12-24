@@ -146,7 +146,8 @@ Apple's installer (`tart` or another Virtualization.framework installer).
    `xnu.ko`.
 4. **macOS updates.** The user's disk and kernel collection must come from the builds the kit supports. When we
    ship a kit for a new macOS build, the user reruns step 1 (`link.sh` with the new kit) and step 2. Until then,
-   macOS's Software Update must stay off: an updated disk will not match the kernel collection. If the disk's build is
+   nothing may be installed with macOS's Software Update: an updated disk will not match the kernel collection.
+   `scripts/mk-macvm-disk.sh` turns the automatic installation off. If the disk's build is
    older than the kernelcache's, set `AMFI_PLATFORM` (default 27, the 27.3 disk's; `scripts/kc-amfi-platform.py`; 26 for a 27.0.1 disk) when running
    `link.sh`.
 

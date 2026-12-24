@@ -61,9 +61,11 @@ for dst in sys.argv[2:]:
         sys.exit(f"refusing to overwrite SRC ({src}) with output path {dst}")
 PY
 GPU=${GPU:-$PWD/gpu/xnu-cpu-metal/dist/XnuCpuMetal.bundle}
-# bluetoothd: no Bluetooth controller; it fails to boot the chip and exits, and launchd starts it again every few seconds
+# bluetoothd: no Bluetooth controller; it fails to boot the chip and exits, and launchd starts it again every few seconds.
+# xprotectd: exits every 10 s without the EndpointSecurity kext, which the kernel collection does not have.
 DISABLE="com.apple.watchdogd com.apple.iomfb_bics_daemon com.apple.audiomxd com.apple.audio.coreaudiod com.apple.PerfPowerServices
- com.apple.PerfPowerServicesExtended com.apple.oahd com.apple.oahd-root-helper com.apple.bluetoothd ${DISABLE:-}"
+ com.apple.PerfPowerServicesExtended com.apple.oahd com.apple.oahd-root-helper com.apple.bluetoothd
+ com.apple.security.xprotectd ${DISABLE:-}"
 # Runs only when the run has failed (a run that succeeds takes the trap off first), so the exit status is not 0 already.
 cleanup() {
   local i m held=0
@@ -214,6 +216,19 @@ disabled.update({label: True for label in os.environ["DISABLE"].split()})
 with open(p, "wb") as f:
     plistlib.dump(disabled, f)
 os.chown(p, 0, 0); os.chmod(p, 0o644)
+# No automatic updates (macOS 27 still looks for them): the kernel collection belongs to the installed build, and macOS
+# would install a security response.
+p = D + "/Library/Preferences/com.apple.SoftwareUpdate.plist"
+os.makedirs(os.path.dirname(p), exist_ok=True)
+update = {}
+if os.path.exists(p):
+    with open(p, "rb") as f:
+        update = plistlib.load(f)
+update.update({key: False for key in ("AutomaticDownload", "AutomaticallyInstallMacOSUpdates", "ConfigDataInstall",
+                                      "CriticalUpdateInstall")})
+with open(p, "wb") as f:
+    plistlib.dump(update, f)
+os.chown(p, 0, 0); os.chmod(p, 0o644)
 # The hosted keyboard's type (ANSI), as Keyboard Setup Assistant records it for a keyboard it cannot identify by itself
 # (xnulinux Keyboard, vendor 0x1209, product 0x5801: "<product>-<vendor>-0"); without it the assistant opens at each login.
 p = D + "/Library/Preferences/com.apple.keyboardtype.plist"
@@ -228,7 +243,7 @@ os.makedirs(os.path.dirname(p), exist_ok=True)
 with open(p, "w") as f:
     f.write("kern.memorystatus_highwater_enabled=0\n")
 os.chown(p, 0, 0); os.chmod(p, 0o644)
-print("console shell job, no screen saver, %d daemons disabled, keyboard type, sysctl.conf" % len(disabled))
+print("console shell job, no screen saver, %d daemons disabled, no automatic updates, keyboard type, sysctl.conf" % len(disabled))
 PY
 # The boot cryptexes' contents where dyld finds them without a graft: on a Mac, dyld in launchd grafts the OS and App
 # cryptexes (Preboot/<group>/cryptex1/current/{os,app}.dmg) onto Preboot/Cryptexes/{OS,App} from the ignition blob
