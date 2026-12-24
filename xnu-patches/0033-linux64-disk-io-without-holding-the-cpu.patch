@@ -1,0 +1,105 @@
+From: xnulinux
+Subject: [PATCH] linux64: the system disk's I/O does not hold a CPU
+
+linux64_disk_rw and linux64_disk_sync made the CPU wait in the host for the file. An fsync on an SD card takes longer
+than the 0.65 s XNU's other CPUs wait for one: task_restartable_ranges_synchronize panicked with "wait_while_equals32
+timeout" while the CPU it had sent an IPI was in the host. The I/O now runs in a thread of the host's
+(LINUX64_CALL_DISK_START) and the calling thread sleeps until LINUX64_EVENT_DISK. The call that waits stays for a caller
+that cannot sleep and for a host with no thread free.
+---
+--- a/bsd/kern/linux64_host.c
++++ b/bsd/kern/linux64_host.c
+@@ -26,6 +26,9 @@
+ #include <net/ethernet.h>
+ #include <kern/kalloc.h>
+ #include <kern/locks.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <arm/machine_routines.h>
+ #include <mach/vm_param.h>
+ #include <kern/thread_call.h>
+ #include <os/atomic_private.h>
+@@ -114,10 +117,45 @@
+ 	return size;
+ }
+ 
++/*
++ * One I/O on the system disk in a thread of the host's, while this one sleeps: a flush of the host's disk can take longer
++ * than the other CPUs wait for this one (task_restartable_ranges_synchronize panics after 0.65 s). false: nothing was
++ * done, the caller is to make the call that holds the CPU (it cannot sleep, or the host has no thread free).
++ */
++static int linux64_disk_event;
++
++static bool
++linux64_disk_io(struct linux64_disk_io *io)
++{
++	if (!preemption_enabled() || !ml_get_interrupts_enabled()) {
++		return false;
++	}
++	linux64_call(LINUX64_CALL_DISK_START, io);
++	if (!io->started) {
++		return false;
++	}
++	while (!os_atomic_load(&io->done, acquire)) {
++		assert_wait(&linux64_disk_event, THREAD_UNINT);
++		if (os_atomic_load(&io->done, acquire)) {
++			(void)clear_wait(current_thread(), THREAD_AWAKENED);
++		} else {
++			(void)thread_block(THREAD_CONTINUE_NULL);
++		}
++	}
++	return true;
++}
++
+ long linux64_disk_rw(int write, void *buffer, unsigned long length, unsigned long offset);
+ long
+ linux64_disk_rw(int write, void *buffer, unsigned long length, unsigned long offset)
+ {
++	struct linux64_disk_io io = {
++		.rw = { .write = (uint64_t)write, .off = offset, .len = length, .buf = buffer },
++	};
++
++	if (linux64_hook != 0 && linux64_disk_io(&io)) {
++		return io.rw.result;
++	}
+ 	return linux64_rw(LINUX64_CALL_DISK_RW, write, buffer, length, offset);
+ }
+ 
+@@ -126,9 +164,13 @@
+ long
+ linux64_disk_sync(void)
+ {
++	struct linux64_disk_io io = { .sync = 1 };
+ 	int64_t result = -L64_ENXIO;
+ 
+ 	if (linux64_hook != 0) {
++		if (linux64_disk_io(&io)) {
++			return io.rw.result;
++		}
+ 		linux64_call(LINUX64_CALL_DISK_SYNC, &result);
+ 	}
+ 	return (long)result;
+@@ -204,6 +246,9 @@
+ {
+ 	unsigned int events = os_atomic_xchg(&linux64_host_events, 0, acquire);
+ 
++	if (events & LINUX64_EVENT_DISK) {
++		thread_wakeup(&linux64_disk_event);
++	}
+ 	for (unsigned int chan = 0; chan < LINUX64_CHANNELS; chan++) {
+ 		thread_call_t call = os_atomic_load(&linux64_chans[chan].call, acquire);
+ 
+--- a/osfmk/arm/machine_routines_common.c
++++ b/osfmk/arm/machine_routines_common.c
+@@ -1470,7 +1470,10 @@
+ 	unsigned int slot = linux64_cpu_slot();
+ 
+ 	if (os_atomic_load(&linux64_ipi_pending[slot], relaxed) && os_atomic_xchg(&linux64_ipi_pending[slot], 0, acquire)) {
+-		cpu_signal_handler();
++		/* a CPU that is not started has no signals: it is a host's event then (the disk's first read is that early) */
++		if (os_atomic_load(&getCpuDatap()->cpu_flags, relaxed) & StartedState) {
++			cpu_signal_handler();
++		}
+ 	}
+ 	/* the host's events come as an interrupt of the boot CPU's: its pending word, and what for in linux64_host_events */
+ 	if (__improbable(os_atomic_load(&linux64_host_events, relaxed) != 0)) {

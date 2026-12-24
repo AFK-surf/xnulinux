@@ -217,6 +217,18 @@ static char *disk;
 module_param(disk, charp, 0444);
 static void *dk_file; static fki_u64 dk_size;
 /*
+ * LINUX64_CALL_DISK_START: the threads that do the block disk's I/O while XNU's CPUs run on. io is claimed by the CPU
+ * that starts one (0 -> io) and free again when the thread is done with it.
+ */
+#define DISK_THREADS 4
+static struct disk_thread {
+	void *thread;
+	struct linux64_disk_io *io;
+	unsigned slot;			/* of the XNU CPU that started it */
+	volatile unsigned long ready;	/* io and slot are set */
+} disk_threads[DISK_THREADS];
+static unsigned long disk_thread_bytes;
+/*
  * What iBoot tells an APFS boot in /chosen: the system volume's UUID (boot-uuid; boot-arg rd=uuid finds the root by it) and
  * the volume group's folder in Preboot (apfs-preboot-uuid: kern.apfsprebootuuid, from which dyld's libignition grafts the
  * boot cryptexes, the OS cryptex with the dyld shared cache, before launchd runs).
@@ -675,6 +687,76 @@ static void host_events_post(unsigned slot)
 	/* XNU takes the events on whichever of its CPUs gets to them first (an exchange with 0): or them in, in one step */
 	__atomic_fetch_or(xnu_host_events, ev, __ATOMIC_RELEASE);
 	__atomic_store_n(&xnu_ipi_pending[slot], 1, __ATOMIC_RELEASE);
+}
+
+static int disk_fn(void *arg)
+{
+	struct disk_thread *t = arg;
+
+	for (;;) {
+		struct linux64_disk_io *io;
+		unsigned slot;
+		long r;
+
+		fki_thread_wait(&t->ready);
+		if (!t->ready) {
+			if (fki_thread_should_stop())
+				return 0;
+			continue;
+		}
+		io = t->io;
+		slot = t->slot;
+		if (io->sync)
+			r = fki_file_fsync(dk_file);
+		else if (io->rw.write)
+			r = fki_file_pwrite(dk_file, io->rw.buf, (unsigned long)io->rw.len, io->rw.off);
+		else
+			r = fki_file_pread(dk_file, io->rw.buf, (unsigned long)io->rw.len, io->rw.off);
+		if (r > 0)
+			__atomic_fetch_add(&disk_thread_bytes, (unsigned long)r, __ATOMIC_RELAXED);
+		t->ready = 0;
+		__atomic_store_n(&t->io, 0, __ATOMIC_RELEASE);
+		io->rw.result = r;
+		__atomic_store_n(&io->done, 1, __ATOMIC_RELEASE);	/* io is XNU's again */
+		__atomic_fetch_or(xnu_host_events, LINUX64_EVENT_DISK, __ATOMIC_RELEASE);
+		__atomic_store_n(&xnu_ipi_pending[slot], 1, __ATOMIC_RELEASE);
+		fki_kick_cpu(linux_cpu_of_slot[slot]);
+	}
+}
+
+static void disk_start(struct linux64_disk_io *io, unsigned slot)
+{
+	io->started = 0;
+	for (int i = 0; dk_file && i < DISK_THREADS; i++) {
+		struct disk_thread *t = &disk_threads[i];
+		struct linux64_disk_io *free = 0;
+
+		if (!t->thread || !__atomic_compare_exchange_n(&t->io, &free, io, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+			continue;
+		io->started = 1;	/* before the thread has it: when it is done, io may be gone */
+		t->slot = slot;
+		__atomic_store_n(&t->ready, 1, __ATOMIC_RELEASE);
+		fki_thread_wake(t->thread);
+		return;
+	}
+}
+
+/* On the CPUs after XNU's, where there are any: the threads share theirs only with Linux */
+static void disk_threads_start(void)
+{
+	int n = fki_num_cpus();
+
+	for (int i = 0; dk_file && i < DISK_THREADS; i++)
+		disk_threads[i].thread = fki_thread_start(disk_fn, &disk_threads[i], cpus + i < n ? cpus + i : n - 1, "xnu-disk");
+}
+
+/* XNU has stopped: each thread ends after the I/O it has, which is in XNU's memory */
+static void disk_threads_stop(void)
+{
+	for (int i = 0; i < DISK_THREADS; i++) {
+		fki_thread_stop(disk_threads[i].thread);
+		disk_threads[i].thread = 0;
+	}
 }
 
 /*
@@ -1156,6 +1238,10 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
 	}
 	if (call == LINUX64_CALL_DISK_SYNC) {		/* the block disk's file to stable storage: *a1 = 0 or -errno */
 		if (a1) *(long long *)a1 = dk_file ? fki_file_sync(dk_file) : -6;
+		return 0;
+	}
+	if (call == LINUX64_CALL_DISK_START) {		/* either of the two, in one of disk_threads[] */
+		if (a1) disk_start((struct linux64_disk_io *)a1, this_slot());
 		return 0;
 	}
 	if (call == LINUX64_CALL_KEYSTORE_RW) {		/* the keystore file: q->result = bytes moved or -errno */
@@ -1760,7 +1846,7 @@ static void acct_report(void)
 			last_n[c] = n; last_t[c] = t;
 		}
 	}
-	unsigned long disk = 0;
+	unsigned long disk = __atomic_load_n(&disk_thread_bytes, __ATOMIC_RELAXED);
 	for (int cpu = 0; cpu < cpus; cpu++) disk += READ_ONCE(acct_disk_cpu[cpu]);
 	put_str(&p, "%o diskKB="); p = put_dec(p, (disk - last_disk) >> 10);
 	last_disk = disk;
@@ -2634,6 +2720,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 		cpu_thread[c] = fki_thread_start(cpu_fn, (void *)(unsigned long)c, c, "xnu-cpu");
 		if (!cpu_thread[c]) { logkv("xnu: cannot make a thread for CPU, running with CPUs below it:", (u64_t)c); cpus = c; }
 	}
+	disk_threads_start();
 	logs("xnu: entering arm_init");
 	stop_state = STOP_ACTIVE_ONE;
 	cpu_hot[0].in_xnu_state = 1;
@@ -2647,6 +2734,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 		fki_thread_stop(cpu_thread[c]);
 		cpu_thread[c] = 0;
 	}
+	disk_threads_stop();
 	xnu_host_events = 0;
 	xnu_ipi_pending = 0;
 	xnu_chans_close();

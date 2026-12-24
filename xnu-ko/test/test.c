@@ -140,7 +140,7 @@ void fki_thread_wake(void *thread)
  * A host file is 1 MB long when opened. Read past that (what was appended after the load, as input_in's records are):
  * host_in, or host_in_err when it is not 0. fki_file_sync answers host_sync and counts the calls.
  */
-static const void *host_in; static unsigned long host_in_len; static long host_in_err, host_sync; static int host_syncs;
+static const void *host_in; static unsigned long host_in_len; static long host_in_err, host_sync; static int host_syncs, host_thread_io;
 void *fki_file_open(const char *path, int writable, fki_u64 *size) { if (size) *size = 1 << 20; return host_files ? &host_files : 0; }
 long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 off)
 {
@@ -160,6 +160,9 @@ long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off
 	memcpy(host_out + off, buf, len);
 	return (long)len;
 }
+/* the same from a helper thread, which is not inside fki_enter() */
+long fki_file_pread(void *file, void *buf, unsigned long len, fki_u64 off) { host_thread_io++; return fki_file_rw(file, 0, buf, len, off); }
+long fki_file_fsync(void *file) { host_thread_io++; return fki_file_sync(file); }
 void fki_file_close(void *file) {}
 long fki_net_send(const void *frame, unsigned long len) { return -19; }
 long fki_net_recv(void *buf, unsigned long len) { return 0; }
@@ -309,6 +312,8 @@ int fki_utcb_fpu_read(void *utcb, void *buf, unsigned long len) { return -95; }
 int fki_utcb_fpu_write(void *utcb, const void *buf, unsigned long len) { return -95; }
 
 /* ---- world.S ---- */
+static int run_bad;		/* what in_run found wrong */
+static int run_result(void) { return run_bad; }
 static void (*in_run)(void);		/* a case's: XNU's calls into the host while it runs, before the one that ends the run */
 long xnu_world_call(unsigned long fn, unsigned long arg)
 {
@@ -1141,6 +1146,54 @@ static int not_synced(void)
 }
 static int c_disk_sync_none(void) { small(); return insmod(0, not_synced); }
 
+/*
+ * LINUX64_CALL_DISK_START: the I/O is a thread's from there on; done, it is in XNU's memory with the disk event and the
+ * pending word of the CPU that started it. With every thread taken, or no disk, nothing is started.
+ */
+static void disk_threads_in_run(void)
+{
+	volatile unsigned int *events = (void *)(region.va + EVENTS), *pending = (void *)(region.va + PENDING);
+	struct linux64_disk_io io[DISK_THREADS + 1] = { 0 };
+	char data[16] = "";
+	int bad = 0, i;
+
+	host_in = "from the disk"; host_in_len = 13; host_sync = -5;
+	for (i = 0; i <= DISK_THREADS; i++) {
+		io[i].sync = i != 1;
+		io[i].rw = (struct linux64_rw_req){ .off = 1 << 20, .len = sizeof(data), .buf = data, .result = 1 };
+		xnu_hook(LINUX64_CALL_DISK_START, (unsigned long)&io[i], 0);
+	}
+	for (i = 0; i <= DISK_THREADS; i++)
+		CK(io[i].started == (i < DISK_THREADS) && !io[i].done, "I/O %d of %d threads: started %u, done %u", i, DISK_THREADS, io[i].started, io[i].done);
+	CK(!host_syncs && !*events && !pending[0], "before a thread ran: %d fsyncs, events %#x, pending %u", host_syncs, *events, pending[0]);
+	host_kicked_mask = 0;
+	disk_fn(&disk_threads[1]);
+	CK(io[1].done == 1 && io[1].rw.result == 13 && !memcmp(data, "from the disk", 13), "the read: done %u, result %lld", io[1].done, (long long)io[1].rw.result);
+	CK(*events == LINUX64_EVENT_DISK && pending[0] == 1 && host_kicked_mask == 1, "the read's event: events %#x, pending %u, kicked %#x", *events, pending[0], host_kicked_mask);
+	CK(!io[0].done && !host_syncs, "another thread's I/O was done with it");
+	xnu_hook(LINUX64_CALL_DISK_START, (unsigned long)&io[DISK_THREADS], 0);
+	CK(io[DISK_THREADS].started == 1, "a thread that is free again was not given an I/O");
+	for (i = 0; i < DISK_THREADS; i++)
+		disk_fn(&disk_threads[i]);
+	for (i = 0; i <= DISK_THREADS; i++)
+		CK(io[i].done == 1 && (i == 1 || io[i].rw.result == -5), "I/O %d: done %u, result %lld", i, io[i].done, (long long)io[i].rw.result);
+	CK(host_syncs == DISK_THREADS, "%d fsyncs for %d flushes", host_syncs, DISK_THREADS);
+	CK(host_thread_io == DISK_THREADS + 1, "%d of %d I/Os by the calls for a helper thread", host_thread_io, DISK_THREADS + 1);
+	*events = 0; pending[0] = 0;
+	run_bad = bad;
+}
+static int c_disk_threads(void) { small(); host_files = 1; disk = "/var/tmp/disk.img"; in_run = disk_threads_in_run; return insmod(0, run_result); }
+static void no_disk_in_run(void)
+{
+	struct linux64_disk_io io = { .started = 1 };
+	int bad = 0;
+
+	xnu_hook(LINUX64_CALL_DISK_START, (unsigned long)&io, 0);
+	CK(!io.started && !io.done, "an I/O without a disk: started %u, done %u", io.started, io.done);
+	run_bad = bad;
+}
+static int c_disk_threads_none(void) { small(); in_run = no_disk_in_run; return insmod(0, run_result); }
+
 /* input_in: whole records appended since the load, then 0 while none wait, a read error as it is (the next read starts
  * where it would have); without it, -ENODEV */
 static long input_read(void *buf, unsigned long len)
@@ -1346,7 +1399,6 @@ static int c_shm(void)
  * channels XNU has open, in its linux64_host_events, with that CPU's linux64_ipi_pending word, after whatever call it
  * was. Nothing is written where there is no event, or none of XNU's. The run over, XNU's channels are closed.
  */
-static int run_bad;
 static void events_in_run(void)
 {
 	volatile unsigned int *events = (void *)(region.va + EVENTS), *pending = (void *)(region.va + PENDING);
@@ -1416,12 +1468,11 @@ static void panic_stops_all_in_run(void)
 	cpu_running[2] = 0;
 	run_bad = bad;
 }
-static int panic_stops_all_after(void) { return run_bad; }
 static int c_panic_stops_all(void)
 {
 	small(); sym("_linux64_cpu_entry", TARGET); firmware[0].size = st->stroff + st->strsize;
 	host_cpus = 4; cpus = 4; in_run = panic_stops_all_in_run;
-	return insmod(0, panic_stops_all_after);
+	return insmod(0, run_result);
 }
 
 /* what a load is refused for, with nothing left held: no image; a kernel without the hook; one built for another linux64_abi.h */
@@ -1776,12 +1827,12 @@ static int c_kc(void)
 		CK(a == is, "macho_sym(\"%s\") is %#llx, not %#llx", syms[i].name, X(a), X(is));
 	}
 	pac_rewrite_calls = 0;
-	CK(rewrite_kernel_pac(&img) == 0 && pac_rewrite_calls == 3,
-	   "PAC loader selected the kernel text, stubs, and kext text");
+	CK(rewrite_kernel_pac(&img) == 0 && pac_rewrite_calls == 2,
+	   "PAC loader selected the kernel text and stubs, and not corecrypto's text");
 	CK(*(u32_t *)(kc_at + 4 * PG + 0x100) == 0xd42d5800 &&
 	   *(u32_t *)(kc_at + 4 * PG + 0x500) == 0xd42d5800 &&
-	   *(u32_t *)(kc_at + 5 * PG) == 0xd42d5800,
-	   "PAC loader passed the expected executable section addresses");
+	   !memcmp(kc_at + 5 * PG, file + 5 * PG, PG),
+	   "PAC loader passed the expected executable section addresses and left corecrypto as it was");
 	CK(*(u32_t *)(kc_at + 4 * PG + 0xfc) == BRK &&
 	   *(u32_t *)(kc_at + 4 * PG + 0x400) == BRK &&
 	   *(u32_t *)(kc_at + 6 * PG + 0x100) == BRK,
@@ -1928,6 +1979,8 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "hostdisk: rd=md0 and no RAMDisk", c_hostdisk },
 	{ "disk=: a flush is the host's fsync, -EIO from it as it is", c_disk_sync },
 	{ "no disk=: a flush is -ENXIO, no fsync", c_disk_sync_none },
+	{ "disk I/O in the host's threads, its event and result", c_disk_threads },
+	{ "no disk=: no I/O is started", c_disk_threads_none },
 	{ "input_in: whole records appended since the load, 0 while none wait, a read error as it is and then the same records", c_input },
 	{ "no input_in: -ENODEV, so XnuInput stops polling", c_input_none },
 	{ "the console's input is what the host wrote to channel 0, which is not XNU's to open", c_console },

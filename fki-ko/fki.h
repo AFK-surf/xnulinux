@@ -243,8 +243,13 @@ long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 of
  */
 long fki_file_sync(void *file);
 void fki_file_close(void *file);
-/* Write to a host file from ordinary Linux context (a host thread, not inside fki_enter()); bytes written or -errno. */
+/*
+ * From ordinary Linux context (a helper thread, not inside fki_enter()): read from and write to a host file, bytes moved
+ * or -errno, and what fki_file_sync() does. A foreign buf must be mapped for as long as the call takes.
+ */
+long fki_file_pread(void *file, void *buf, unsigned long len, fki_u64 off);
 long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off);
+long fki_file_fsync(void *file);
 /*
  * A host call (from inside fki_enter()): len bytes at req to the Linux service reading /dev/xnu-hostcall, its reply into
  * reply (at most max bytes). Returns the reply's length or a negative errno (-ETIMEDOUT: no service answered).

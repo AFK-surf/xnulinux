@@ -63,6 +63,7 @@ enum linux64_call {
 					 * negative errno into *a1 */
 	LINUX64_CALL_CHAN           = 824,	/* a1 = struct linux64_chan_req: one of the byte channels to the host's processes */
 	LINUX64_CALL_SHM            = 825,	/* a1 = struct linux64_shm_req: memory of XNU's for the host's processes to map */
+	LINUX64_CALL_DISK_START     = 826,	/* a1 = struct linux64_disk_io: DISK_RW or DISK_SYNC in a thread of the host's */
 	LINUX64_CALL_HOSTCALL       = 830,	/* a1 = struct linux64_hostcall_req: a message to a Linux service and its reply */
 	LINUX64_CALL_CPU_START      = 840,	/* a1 = a CPU's MPIDR, a2 = its cpu_data_t: the host enters linux64_cpu_entry(a2) there */
 	LINUX64_CALL_IPI            = 841,	/* a1 = the target CPU's MPIDR: its linux64_ipi_pending slot is set; make it look */
@@ -200,6 +201,18 @@ struct linux64_rw_req {
 	__INT64_TYPE__ result;
 };
 
+/*
+ * An I/O on the system disk that does not hold XNU's CPU: LINUX64_CALL_DISK_START returns once a thread of the host's has
+ * it (started = 1), or at once when none is free (started = 0: nothing was done). The host then writes rw.result, sets
+ * done, its last access to this and to rw.buf, and raises LINUX64_EVENT_DISK.
+ */
+struct linux64_disk_io {
+	struct linux64_rw_req rw;	/* sync: only its result (0 or a negative errno) */
+	__UINT32_TYPE__ sync;	/* 1: LINUX64_CALL_DISK_SYNC, 0: LINUX64_CALL_DISK_RW */
+	__UINT32_TYPE__ started;
+	__UINT32_TYPE__ done;
+};
+
 /* A host call: request and reply in XNU memory. result: the reply's length or -errno. */
 struct linux64_hostcall_req {
 	const void *req;
@@ -264,6 +277,7 @@ struct linux64_shm_req {
  * behind it.
  */
 #define LINUX64_EVENT_CHAN(n) (1U << (n))
+#define LINUX64_EVENT_DISK (1U << 31)	/* a struct linux64_disk_io is done; set with the pending word of the CPU that started it */
 
 struct linux64_assert_info {
 	const char *file;
