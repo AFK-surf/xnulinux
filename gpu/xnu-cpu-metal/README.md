@@ -58,3 +58,6 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
 - A GLSL sampler array indexed by a loop's variable is, in ANGLE's Metal shader, an array of texture and sampler
   addresses read at a run-time index. `patches/metal2vulkan/0008` keeps the two members' addresses apart there (each
   access is at its member's offset modulo the element's size), so a texture is still one of the textures.
+- A program with an LLVM of its own (Blender's `liboslexec.dylib`) gets it into every other LLVM of its process whose C++
+  symbols are exported: they are weak definitions, and dyld takes the first library's. So `libvulkan_lvp.dylib` exports
+  `vk_icd*` alone, and a Metal source is compiled in Metal's service (`_MTLDevice`'s own `newLibraryWithSource:`).
