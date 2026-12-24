@@ -1,18 +1,24 @@
 # Hosts without pointer authentication
 
 `fki.ko` with `soft_pac=1` runs macOS on arm64 CPUs without `FEAT_PAuth`. It is experimental. Tested on one host, a
-Radxa Dragon Q6A (QCS6490: Cortex-A55 and Cortex-A78, ARMv8.2, 12 GB of RAM, Linux 7.0): macOS 27.2 boots to its desktop
-on four CPUs with the software Metal plugin. From an SD card the Dock is there about two minutes after the start; the
-first login took about twenty, most of it for rendering icons.
+Radxa Dragon Q6A (QCS6490: Cortex-A55 and Cortex-A78, ARMv8.2, 12 GB of RAM, Linux 7.0) with macOS 27.2 and 27.3 on an
+SD card. Four of its CPUs and 8400 MB are the hosted system's. ssh answers 38 seconds after the start and the Dock is
+there after about two minutes; the first login takes about twenty, most of it for rendering icons.
 
-![About This Mac on a host without pointer authentication](images/software-pac-about.jpg)
+![The desktop of macOS 27.3 on a host without pointer authentication](images/software-pac-desktop.jpg)
 
-![Terminal on the same host](images/software-pac-terminal.jpg)
+![Chess on the same host, drawn by the CPU](images/software-pac-chess.jpg)
 
 macOS itself still reports `hw.optional.arm.FEAT_PAuth: 1`.
 
 Pointers stay unsigned everywhere, so **this mode has none of arm64e's protection** against forged pointers. Do not run
 it where that protection matters.
+
+## Setup
+
+1. Load `fki.ko` with `soft_pac=1`.
+2. Run `scripts/pac-keep.py` in the hosted macOS, or give it the mounted Preboot volume of the system disk, and add the
+   `linux64_pac_keep=...` it prints to `xnu.ko`'s `bootargs`. Its addresses belong to one macOS build.
 
 ## What happens to the PAC instructions
 
@@ -24,15 +30,24 @@ The hints (`PACIBSP`, `AUTIBSP`, ...) execute as NOPs on such a CPU. Every other
 | the kernel's corecrypto | stays as Apple signed it, because its self-test hashes it. `fki.ko` emulates each instruction where it traps. |
 | main executables | rewritten when a page is read from disk (patch 0028) |
 | all other user code | the first trap in 4 KB of code rewrites that code (patch 0031). `PACGA` gives 0. |
-| the user's libcorecrypto | traps until `cc_fips_test` has passed at boot, then as other user code. `linux64_pac_keep=` (made by `scripts/pac-keep.py`) names its unslid addresses in the shared cache of the installed macOS build; without this boot-arg the code of the row above is never rewritten and traps every time. |
+| the user's libcorecrypto | traps until `cc_fips_test` has passed at boot, then as other user code. `linux64_pac_keep=` names its unslid addresses in the shared cache; without this boot-arg the code of the row above is never rewritten and traps every time. |
 
-macOS is built for the M1. Its instructions that ARMv8.2 lacks (SHA3, SHA512, FCMA, FHM, FJCVTZS, FRINTTS, FLAGM) are
-emulated in the user's code (patch 0032).
+## What else macOS expects of its CPU
+
+macOS is built for the M1, an ARMv8.5 CPU.
+
+- **Instructions.** SHA3, SHA512, FCMA, FHM, FJCVTZS, FRINTTS and FLAGM are emulated in the user's code (patch 0032).
+- **16-byte loads in one piece (`FEAT_LSE2`).** `objc_msgSend` reads a cache entry, the method's name and its address, with
+  one `LDP`. On a CPU without `FEAT_LSE2` the name can come with an address that is still 0, and the program jumps to 0.
+  Patch 0031 rewrites the four lookup functions to look again (`tests/hosted/objc-cache-race.m`). A CPU with PAC and without
+  `FEAT_LSE2` has the same race, and this rewriting does not run there. Other code that relies on such loads is not
+  looked for.
+- **Real-time memory.** Mappings with the real-time cache mode were device memory, on which unaligned accesses and
+  `DC ZVA` fault. They are normal memory now (patch 0036). This applies to every host.
 
 ## Limitations
 
 - The rewriting changes pages of the page cache, not the disk. A program that reads such a file (a copy, `codesign -v`)
   after its code has run can get the rewritten bytes. The shared cache and libraries outside of it are concerned.
-- A crash report of such a process says "Text page corruption detected": the text no longer matches its signature. It
-  is not the cause of the crash.
-- The addresses in `linux64_pac_keep=` belong to one macOS build.
+- A crash report of such a process says "Text page corruption detected" or "A memory corruption was found in executable
+  text": the text no longer matches its signature. It is not the cause of the crash.
