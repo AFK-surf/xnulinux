@@ -7,6 +7,9 @@ equivalents (linux64/linux64_pac_identity.h) when a page is read from the file.
 Every exec then comes to apple_protect_pager_setup(). Of processes that start one executable at the same time, those that
 lose the race to create its pager got the winner's without a reference and released it all the same: the pager went away
 under the others, which died of SIGBUS at their next page of text. They take the reference now.
+
+Most processes now have such a pager, and more than 20 unused ones are trimmed. That happened in last_unmap() and could
+deadlock two exiting processes; it happens in an exec now.
 ---
 --- a/osfmk/kern/page_decrypt.h
 +++ b/osfmk/kern/page_decrypt.h
@@ -45,7 +48,21 @@ under the others, which died of SIGBUS at their next page of text. They take the
  			if (offset + cur_offset + offset_in_page <
  			    pager->crypto_start ||
  			    offset + cur_offset + offset_in_page >=
-@@ -1121,6 +1132,8 @@
+@@ -827,7 +838,12 @@
+ 
+ 	count_unmapped = (apple_protect_pager_count -
+ 	    apple_protect_pager_count_mapped);
+-	if (count_unmapped > apple_protect_pager_cache_limit) {
++	/*
++	 * LINUX64: not from last_unmap(), whose caller holds the object in "mapping in progress". The trimming waits for that
++	 * state of other objects: two processes that exit, each about to trim the pager the other has just unmapped, waited
++	 * for each other for good, and so did every exec of the two programs. An exec trims, when it releases its reference.
++	 */
++	if (!locked && count_unmapped > apple_protect_pager_cache_limit) {
+ 		/* we have too many unmapped pagers:  trim some */
+ 		needs_trimming = TRUE;
+ 	} else {
+@@ -1121,6 +1137,8 @@
  	if (!queue_end(&apple_protect_pager_queue,
  	    (queue_entry_t) pager2)) {
  		/* we lost the race, down with the loser... */
@@ -54,7 +71,7 @@ under the others, which died of SIGBUS at their next page of text. They take the
  		lck_mtx_unlock(&apple_protect_pager_lock);
  		vm_object_deallocate(pager->backing_object);
  		pager->backing_object = VM_OBJECT_NULL;
-@@ -1491,6 +1504,20 @@
+@@ -1491,6 +1509,20 @@
  	}
  }
  
