@@ -17,6 +17,9 @@
 @interface NSObject (XnuCpuMetalPlugin)
 - (id)initWithAcceleratorPort:(unsigned)port;
 @end
+@protocol XnuComputeDescriptorSPI
+- (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d error:(NSError **)e;
+@end
 
 static int run_render_pass_test(id<MTLDevice> dev, NSString *triMetallibPath) {
     printf("\n=== [Test A] Render Pass (clear blue + orange triangle -> 64x64 RGBA8) ===\n");
@@ -665,6 +668,67 @@ static int run_browser_pass_test(id<MTLDevice> dev, NSString *triMetallibPath) {
     return failed ? 1 : 0;
 }
 
+// What QuartzCore asks of the device for a wide-gamut display: a frame drawn into a two-plane 10-bit surface ('b3a8') is in
+// the surface when the command buffer completes, and a compute pipeline comes of newComputePipelineStateWithDescriptor:error:.
+static int run_quartzcore_test(id<MTLDevice> dev, NSString *triMetallibPath) {
+    printf("\n=== [Test D] QuartzCore: two-plane 10-bit surfaces, compute pipeline from a descriptor ===\n");
+    int failed = 0;
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    const NSUInteger w = 1472, h = 92, row = w * 4;
+    for (NSUInteger format : (const NSUInteger[]){ 550, 551 }) {   // RGB10A8_2P_XR10, and its sRGB form
+        IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)@{ (id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h),
+            (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfaceBytesPerRow: @(row), (id)kIOSurfacePixelFormat: @((uint32_t)'b3a8') });
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)format width:w height:h mipmapped:NO];
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        id<MTLTexture> tex = surf ? [dev newTextureWithDescriptor:td iosurface:surf plane:0] : nil;
+        if (!tex) { printf("FAIL: no texture of format %lu over a surface\n", (unsigned long)format); failed++; if (surf) CFRelease(surf); continue; }
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = tex;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(1, 0.5, 0, 1);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        [[cb renderCommandEncoderWithDescriptor:pass] endEncoding];
+        [cb commit]; [cb waitUntilCompleted];
+        IOSurfaceLock(surf, kIOSurfaceLockReadOnly, nullptr);
+        const uint32_t *px = (const uint32_t *)IOSurfaceGetBaseAddress(surf);
+        size_t other = 0;
+        for (size_t i = 0; i < w * h; i++) other += px[i] != px[0];
+        if (!px[0] || other) { printf("FAIL: format %lu: the surface holds %08x, and %zu other texels\n", (unsigned long)format, px[0], other); failed++; }
+        IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, nullptr);
+
+        uint32_t in[7 * 5], out[9 * 5];   // a region of 7 by 5, taken back in rows of 9
+        for (uint32_t i = 0; i < 35; i++) in[i] = (i * 2654435761u) & 0x3fffffff;
+        memset(out, 0xaa, sizeof out);
+        MTLRegion r = MTLRegionMake2D(101, 33, 7, 5);
+        [tex replaceRegion:r mipmapLevel:0 withBytes:in bytesPerRow:7 * 4];
+        [tex getBytes:out bytesPerRow:9 * 4 fromRegion:r mipmapLevel:0];
+        int bad = 0;
+        for (int y = 0; y < 5; y++) for (int x = 0; x < 9; x++)
+            bad += x < 7 ? (out[y * 9 + x] & 0x3fffffff) != in[y * 7 + x] : out[y * 9 + x] != 0xaaaaaaaa;
+        if (bad) { printf("FAIL: format %lu: %d words of a region differ after replaceRegion: and getBytes:\n", (unsigned long)format, bad); failed++; }
+        CFRelease(surf);
+    }
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:triMetallibPath] error:&err];
+    MTLComputePipelineDescriptor *cd = [[MTLComputePipelineDescriptor alloc] init];
+    cd.computeFunction = [lib newFunctionWithName:@"fill_index"];
+    err = nil;
+    __weak id<MTLComputePipelineState> weakState = nil;
+    @autoreleasepool {
+        id<MTLComputePipelineState> state = nil;
+        @autoreleasepool { state = [(id<XnuComputeDescriptorSPI>)dev newComputePipelineStateWithDescriptor:cd error:&err]; weakState = state; }
+        if (!state) {
+            printf("FAIL: newComputePipelineStateWithDescriptor:error: returned nil, error %s\n", err.localizedDescription.UTF8String ?: "(null)"); failed++;
+        } else if (!weakState) {   // a "new" method's object is the caller's: the pool above has nothing to take from it
+            printf("FAIL: newComputePipelineStateWithDescriptor:error: gave a state its caller does not own\n"); failed++; (void)CFBridgingRetain(state);
+        }
+        state = nil;
+    }
+    printf("QuartzCore verdict: %s\n", failed ? "FAIL" : "PASS");
+    return failed ? 1 : 0;
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
         if (argc < 3) {
@@ -705,8 +769,9 @@ int main(int argc, const char **argv) {
         printf("Loaded device: %s\n", dev.name.UTF8String);
         int rc1 = run_render_pass_test(dev, [NSString stringWithUTF8String:argv[2]]);
         int rc3 = run_browser_pass_test(dev, [NSString stringWithUTF8String:argv[2]]);
+        int rc4 = run_quartzcore_test(dev, [NSString stringWithUTF8String:argv[2]]);
         // (the comparison with the Mac's own GPU is not this device's business under the sandbox)
         int rc2 = noWrite ? 0 : run_coreimage_blur_test(dev);
-        return (rc1 == 0 && rc2 == 0 && rc3 == 0) ? 0 : 1;
+        return (rc1 == 0 && rc2 == 0 && rc3 == 0 && rc4 == 0) ? 0 : 1;
     }
 }

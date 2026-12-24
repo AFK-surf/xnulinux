@@ -844,6 +844,15 @@ pub extern "C" fn xm2v_texture_gpu_resource_id(tex: *const Texture) -> u64 {
     guard(0, || Ok(get(tex)?.gpu_resource_id().0))
 }
 
+/// The bytes of one texel (one block) in a caller's memory. `texture_level_info` answers two for the two-plane formats
+/// RGB10A8_2P_XR10 (550) and its sRGB form (551); a copy of either moves the color plane's four.
+fn texel_bytes(format: u64, bytes_per_block: u64) -> u64 {
+    match format {
+        550 | 551 => 4,
+        _ => bytes_per_block,
+    }
+}
+
 /// The bytes `replaceRegion:` and `getBytes:` touch for a region of `[w, h, d]` texels of `tex`: those calls give
 /// no length. A pitch of 0 means the bytes themselves; a PVRTC level takes its bytes whole.
 fn region_bytes(tex: &Texture, [w, h, d]: [u64; 3], bytes_per_row: u64, bytes_per_image: u64) -> u64 {
@@ -856,7 +865,7 @@ fn region_bytes(tex: &Texture, [w, h, d]: [u64; 3], bytes_per_row: u64, bytes_pe
         true => (info.blocks_across.max(2), info.blocks_down.max(2)),
         false => (info.blocks_across, info.blocks_down.max(1)),
     };
-    let row = across * info.bytes_per_block;
+    let row = across * texel_bytes(format, info.bytes_per_block);
     let pitch = if bytes_per_row == 0 || pvrtc { row } else { bytes_per_row };
     let image = pitch * (rows - 1) + row;
     let step = if bytes_per_image == 0 { pitch * rows } else { bytes_per_image };
