@@ -51,6 +51,32 @@ linux64_pac_identity_load(unsigned int word)
 }
 
 /*
+ * objc_msgSend() and its kin read a method cache's bucket, {imp, sel}, with one LDP and count on that being one access.
+ * On a CPU without FEAT_LSE2 it is not: while another CPU fills the bucket the selector can come without its
+ * implementation, and the message went to address 0. After a hit two EORs prepare the check of the imp's signature, which
+ * unsigned pointers do not have. The first of them, text[i], becomes CBZ x17 to where a miss goes: it looks the method up.
+ *
+ *	ldp x17, x9, [x13], #-16; cmp x9, x1; b.ne 1f; eor xN, xN, x1; eor xN, xN, x16; ...; 1: cbz x9, miss
+ *
+ * Returns text[i] if it is any other instruction. text is words long.
+ */
+static inline unsigned int
+linux64_objc_cache_hit(const volatile unsigned int *text, unsigned int i, unsigned int words)
+{
+	unsigned int word = text[i], n = word & 31;
+
+	if (word != (0xca010000U | n << 5 | n) || i < 3 || i + 1 >= words || text[i + 1] != (0xca100000U | n << 5 | n) ||
+	    text[i - 3] != 0xa8ff25b1U || text[i - 2] != 0xeb01013fU || (text[i - 1] & 0xff80001fU) != 0x54000001U) {
+		return word;
+	}
+	unsigned int cbz = i - 1 + ((text[i - 1] >> 5) & 0x3ffffU);	/* the branch is a forward one */
+	if (cbz >= words || (text[cbz] & 0xff00001fU) != 0xb4000009U) {
+		return word;
+	}
+	return 0xb4000011U | (((text[cbz] >> 5) + (cbz - i)) & 0x7ffffU) << 5;
+}
+
+/*
  * Whether word is one the functions above return for a PAC instruction. None of those is ever undefined: where one is
  * found at an address that trapped as undefined, another CPU has rewritten it since, and it is to be executed again.
  */

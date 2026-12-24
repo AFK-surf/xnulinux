@@ -6,6 +6,9 @@ traps. At the first trap in 4 KB of user code its PAC instructions become the pl
 (linux64/linux64_pac_identity.h), in the page of the page cache all processes share. Another CPU may trap there
 meanwhile: what it finds at its pc is then a plain instruction, and it executes that. libcorecrypto's text stays Apple's
 until the boot's self-test, which hashes it, has passed.
+
+The same CPUs do not read a pair of registers as one access (FEAT_LSE2), which objc_msgSend()'s look into a method
+cache counts on: linux64_objc_cache_hit() makes a hit without an implementation a miss.
 ---
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
@@ -30,7 +33,7 @@ until the boot's self-test, which hashes it, has passed.
  /*
   * Copyright (c) 2012-2023 Apple Inc. All rights reserved.
   *
-@@ -3913,6 +3915,102 @@
+@@ -3913,6 +3915,104 @@
  _Static_assert(__builtin_offsetof(struct linux64_el0_frame, neon) == 288, "linux64_el0_frame layout");
  _Static_assert(sizeof(struct linux64_el0_frame) == 36 * 8 + 528, "linux64_el0_frame size");
  
@@ -118,6 +121,8 @@ until the boot's self-test, which hashes it, has passed.
 +		uint32_t plain = linux64_pac_identity(word);
 +		if (i == trapped) {
 +			plain = linux64_pac_identity_load(plain);
++		} else if (shared && plain == word) {
++			plain = linux64_objc_cache_hit(text, i, 1024);
 +		}
 +		if (plain != word && !(shared && linux64_pac_kept(va + 4 * i))) {
 +			text[i] = plain;
@@ -133,7 +138,7 @@ until the boot's self-test, which hashes it, has passed.
  static void __attribute__((noreturn))
  linux64_el0_dispatch(const uint64_t x[31], uint64_t sp, uint64_t pc, uint64_t cpsr_raw, uint64_t esr, uint64_t far)
  {
-@@ -3944,7 +4042,11 @@
+@@ -3944,7 +4044,11 @@
  			if (ESR_EC(esr) == ESR_EC_UNCATEGORIZED) {
  				uint32_t opcode;
  				memcpy(&opcode, (const void *)phystokv(pa), sizeof(opcode));
@@ -146,7 +151,7 @@ until the boot's self-test, which hashes it, has passed.
  			} else {
  				linux64_call(LINUX64_CALL_USER_PAC_INSN, &pac);
  			}
-@@ -3974,6 +4076,9 @@
+@@ -3974,6 +4078,9 @@
  				}
  			}
  			if (pac.err == 0) {
