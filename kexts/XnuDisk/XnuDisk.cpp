@@ -105,11 +105,13 @@ bool XnuDisk::start(IOService *provider)
     OSDictionary *protocol = OSDictionary::withCapacity(2);
     OSDictionary *device = OSDictionary::withCapacity(2);
     if (protocol && device) {
-        OSString *virt = OSString::withCString(kIOPropertyPhysicalInterconnectTypeVirtual);
+        // Not "Virtual Interface": that is a disk image's, and apfs_boot_util mounts no VM volume when the root is on one,
+        // so there was no swap file and memory pressure killed processes. On this disk it makes the volume when it has none.
+        OSString *interconnect = OSString::withCString(kIOPropertyPhysicalInterconnectTypePCIExpress);
         OSString *internal = OSString::withCString(kIOPropertyInternalKey);
         OSString *product = OSString::withCString(fProduct);
         OSString *vendor = OSString::withCString(fVendor);
-        protocol->setObject(kIOPropertyPhysicalInterconnectTypeKey, virt);
+        protocol->setObject(kIOPropertyPhysicalInterconnectTypeKey, interconnect);
         protocol->setObject(kIOPropertyPhysicalInterconnectLocationKey, internal);
         device->setObject(kIOPropertyProductNameKey, product);
         device->setObject(kIOPropertyVendorNameKey, vendor);
@@ -124,7 +126,7 @@ bool XnuDisk::start(IOService *provider)
         OSSafeReleaseNULL(chosen);
         setProperty(kIOPropertyProtocolCharacteristicsKey, protocol);
         setProperty(kIOPropertyDeviceCharacteristicsKey, device);
-        OSSafeReleaseNULL(virt);
+        OSSafeReleaseNULL(interconnect);
         OSSafeReleaseNULL(internal);
         OSSafeReleaseNULL(product);
         OSSafeReleaseNULL(vendor);
