@@ -14,8 +14,9 @@ KERNEL is the kernel, linked at the addresses of its slots in the collection (th
 The output's addresses are the kernel's: the collection's header sits as far below the kernel's __TEXT as in BASE.
 
 Every pointer goes into the collection's chained fixups (DYLD_CHAINED_PTR_64_KERNEL_CACHE). A kept kext's pointers into
-BASE's kernel go to the same symbol in KERNEL (BASE's kernel symbol table names them); --rebind sends the pointer at
-ADDRESS (in BASE) to another of KERNEL's symbols.
+BASE's kernel go to the same symbol in KERNEL (BASE's kernel symbol table names them), one into a symbol's bytes as
+far into the symbol of that name, which has to be that long in KERNEL; --rebind sends the pointer at ADDRESS (in BASE)
+to another of KERNEL's symbols.
 
 A native kext's spec (JSON): name, bundle, version, objects (a JSON list of object files; relative paths are from the
 directory kclink runs in), start, stop, libraries, personalities, plist (more Info.plist keys), patch_personalities
@@ -237,15 +238,16 @@ def main():
     for n, t, sc, d, v in old_kernel.symbols():
         if not t & N_STAB and (t & N_TYPE) == N_SECT:
             old_ksyms.setdefault(v, []).append(n)
-    ksyms, kexports = {}, {}
+    old_starts = sorted(old_ksyms)
+    ksyms, kexports, kstarts = {}, {}, set()
     for n, t, sc, d, v in kernel.symbols():
         if not t & N_STAB and (t & N_TYPE) == N_SECT:
+            kstarts.add(v)
             if t & N_EXT:
                 kexports[n] = ksyms[n] = v
             else:
                 ksyms.setdefault(n, v)
-    old_addrs = sorted(old_ksyms)
-    new_addrs = sorted(set(ksyms.values()))
+    kstarts = sorted(kstarts)
 
     def in_old_kernel(va):
         return any(s.contains(va) for s in old_kernel.segments if s.name != '__LINKEDIT')
@@ -272,7 +274,7 @@ def main():
             fail(f'--rebind {r}: no {sym} in the kernel')
         rebinds[int(a, 0) - old_hdr] = ksyms[sym]
     old_fixups = kc_read_fixups(bbuf, old_hdr, None)
-    unbound, n_kept, to_kernel, into = {}, 0, 0, 0
+    unbound, n_kept, to_kernel = {}, 0, 0
     for loc, f in old_fixups.items():
         owner = kept_owner(old_hdr + loc)
         if owner is None:
@@ -285,29 +287,21 @@ def main():
             fixups[loc] = Fixup(u64(f.target + slide), f.key, f.div, f.addr_div)
             continue
         if in_old_kernel(f.target):
-            names, addend = old_ksyms.get(f.target, []), 0
-            if not names:
-                # A pointer into a symbol rather than at it (FairPlayIOKit has kernel_map+4 and ipc_kernel_map+4):
-                # the symbol below it, the same distance into the new kernel's copy, if that copy is that long
-                i = bisect.bisect_right(old_addrs, f.target) - 1
-                if i >= 0 and in_old_kernel(old_addrs[i]):
-                    names, addend = old_ksyms[old_addrs[i]], f.target - old_addrs[i]
+            i = bisect.bisect_right(old_starts, f.target)
+            start = old_starts[i - 1] if i else f.target
+            names, into = old_ksyms.get(start, []), f.target - start
             new = next((kexports[n] for n in names if n in kexports), None)
             if new is None:
                 new = next((ksyms[n] for n in names if n in ksyms), None)
-            if new is not None and addend:
-                j = bisect.bisect_right(new_addrs, new)
-                if j < len(new_addrs) and new + addend >= new_addrs[j]:
-                    new = None	# past the symbol's end in the new kernel: not the same object
+            if new is not None and into:
+                i = bisect.bisect_right(kstarts, new)
+                new = new + into if i == len(kstarts) or new + into < kstarts[i] else None
             if new is None:
-                unbound.setdefault(owner, set()).add(
-                    f'{names[0] if names else "?"}{f"+{addend:#x}" if addend else ""} ({f.target:#x})')
+                unbound.setdefault(owner, set()).add(f'{names[0] if names else "?"}{f"+{into:#x}" if into else ""}'
+                                                     f' ({f.target:#x})')
                 continue
             to_kernel += 1
-            if addend:
-                into += 1
-                print(f'{owner}: {names[0]}+{addend:#x}')
-            fixups[loc] = Fixup(new + addend, f.key, f.div, f.addr_div)
+            fixups[loc] = Fixup(new, f.key, f.div, f.addr_div)
             continue
         unbound.setdefault(owner, set()).add(f'{f.target:#x}, in no kept kext')
     if rebinds:
@@ -317,8 +311,7 @@ def main():
             print(f'{owner}: pointers to nothing in the output: {", ".join(sorted(what)[:12])}'
                   f'{" ..." if len(what) > 12 else ""}', file=sys.stderr)
         fail('kept kexts point at what is not kept')
-    print(f'kept kexts: {n_kept} chained pointers ({to_kernel} into the kernel, by symbol'
-          f'{f"; {into} into a symbol, at an offset" if into else ""})')
+    print(f'kept kexts: {n_kept} chained pointers ({to_kernel} into the kernel, by symbol)')
 
     # native kexts: laid out, placed, then linked against the kernel, the kept kexts and each other
     specs = []
@@ -414,6 +407,11 @@ def main():
             # the slots this kext does not override must be its superclass's: a header that does not match the
             # superclass the collection has shows here
             vt, nvt = spec['vtable'], kx.vtable()
+            # the spec's slot count is the superclass's own in this collection: a superclass that gained virtual methods
+            # (macOS 27.3's IOMobileFramebuffer is larger) has slots the check below would not look at
+            real = max((j for j in range(bvt[1]) if slot(bvt, j) is not None), default=-1) + 1
+            if vt['slots'] != real:
+                fail(f'{spec["bundle"]}: the spec says {vt["base"]}\'s vtable has {vt["slots"]} slots, this collection\'s has {real}')
             own = [(kx.segs[s]['addr'], kx.segs[s]['addr'] + kx.segs[s]['size']) for s in kx.segs if kx.segs[s]['size']]
             bad = []
             for j in range(vt['slots']):

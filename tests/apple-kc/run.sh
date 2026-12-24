@@ -9,9 +9,8 @@ POC=$(cd "$(dirname "$0")/../.." && pwd); T=$(mktemp -d); trap 'rm -rf "$T"' EXI
 check() { local name=$1; shift; if "$@"; then echo "ok   $name"; else echo "FAIL $name"; sed 's/^/       /' "$T/out"; fails=$((fails + 1)); fi; }
 
 dvm() {	# what package.sh reads of macOS-DroidVM's tree, in $T/w/dvm
-	rm -rf "$T/w"; mkdir -p "$T/w/dvm/out/k27" "$T/w/dvm/out/kc" "$T/w/dvm/configs" "$T/w/dvm/obj" "$T/w/notes"
+	rm -rf "$T/w"; mkdir -p "$T/w/dvm/out/k27" "$T/w/dvm/out/kc" "$T/w/dvm/obj" "$T/w/notes"
 	echo kernel > "$T/w/dvm/out/k27/kernel-k27.macho"; echo kc > "$T/w/dvm/out/kc/kc27.bin"; echo obj > "$T/w/dvm/obj/K.o"
-	echo '{"ipsw":{"url":"https://example.invalid/x.ipsw"}}' > "$T/w/dvm/configs/macos-27.2-26B123.json"
 	echo "[\"$T/w/dvm/obj/K.o\"]" > "$T/w/dvm/obj/objects.json"; echo notes > "$T/w/notes/todo.txt"
 	echo '{"name":"K","objects":"obj/objects.json"}' > "$T/w/dvm/K.json"; echo "$T/w/dvm/K.json" > "$T/w/dvm/out/k27/natives.txt"
 }
@@ -59,7 +58,7 @@ printf 'import sys\nopen(sys.argv[3], "w").write("NEW\\n"); print("wrote", sys.a
 printf 'import os\ndef corecrypto_loaded_sha256(buf):\n    assert buf[:] == b"FINAL\\n"\n    if os.environ.get("FAIL_DIGEST"):\n        raise ValueError("bad digest input")\n    return "a" * 64\n' > "$T/poc/scripts/kclink/macho.py"
 printf 'import sys\nopen(sys.argv[1], "w").write("FINAL\\n")\n' > "$T/poc/scripts/kc-amfi-platform.py"
 : > "$T/lk/kit/kernel.macho"; printf '\xcf\xfa\xed\xfe a stand-in kernelcache\n' > "$T/lk/kc.macho"
-printf '{"kernelcache_sha256":"%s","kernelcache":"a stand-in","ipsw":"https://example.invalid/x.ipsw","amfi_platform":26,"keep":["com.apple.a"],"rebind":["0x1=_x"],"native":["kexts/K/K.json"]}\n' \
+printf '{"kernelcache_sha256":"%s","kernelcache":"a stand-in","ipsw":"https://example.invalid/x.ipsw","amfi_platform":27,"keep":["com.apple.a"],"rebind":["0x1=_x"],"native":["kexts/K/K.json"]}\n' \
 	"$(sha256sum "$T/lk/kc.macho" | cut -d' ' -f1)" > "$T/lk/kit/kit.json"
 link() { ( cd "$T/lk" && "$@" bash "$T/poc/scripts/apple-kc/link.sh" kit kc.macho out.bin ) > "$T/out" 2>&1; }
 check "link.sh: links with its work directory in the kit" eval 'link env && [ "$(cat "$T/lk/out.bin")" = FINAL ] && [ -s "$T/lk/kit/.work/kclink.log" ]'

@@ -7,6 +7,11 @@
 # into ordinary arm64 ones), $OUT/bin/venus-compute (arm64) with its shader $OUT/bin/compute.spv, and $OUT/bin/venus-hostptr.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
+FLAGS_FILE="$HERE/../../scripts/darwin-target-flags.txt"
+[ -f "$FLAGS_FILE" ] || { echo "$FLAGS_FILE: missing" >&2; exit 1; }
+{ read -ra TARGET_FLAGS || true; ! read -r _extra && [ -z "${_extra:-}" ]; } < "$FLAGS_FILE" || { echo "$FLAGS_FILE: expected a single line" >&2; exit 1; }
+[ "${#TARGET_FLAGS[@]}" -gt 0 ] || { echo "$FLAGS_FILE: empty" >&2; exit 1; }
+MESON_TARGET_FLAGS=$(printf "'%s', " "${TARGET_FLAGS[@]}"); MESON_TARGET_FLAGS="[${MESON_TARGET_FLAGS%, }]"
 MESA=26.3.1
 ARCHS=${ARCHS:-arm64 arm64e}
 W=${W:-$HOME/w/venus-darwin}; mkdir -p "$W"; cd "$W"; W=$PWD; OUT=${OUT:-$W/out}	# W absolute: PATH and meson's --prefix below
@@ -26,12 +31,18 @@ mkdir -p mesa/src/virtio/vulkan/xnudrm
 cp "$HERE"/../xnu-drm/darwin/* "$HERE"/../xnu-drm/xnudrm_proto.h mesa/src/virtio/vulkan/xnudrm/
 for ARCH in $ARCHS; do
   cat > cross-$ARCH.txt <<X
+[constants]
+target_args = $MESON_TARGET_FLAGS
 [binaries]
 c = ['/usr/bin/clang', '-arch', '$ARCH']
 cpp = ['/usr/bin/clang++', '-arch', '$ARCH']
 objc = ['/usr/bin/clang', '-arch', '$ARCH']
 ar = '/usr/bin/ar'
 strip = '/usr/bin/strip'
+[built-in options]
+c_args = target_args
+cpp_args = target_args
+objc_args = target_args
 [host_machine]
 system = 'darwin'
 cpu_family = 'aarch64'
@@ -67,9 +78,9 @@ lipo -create $(for a in $ARCHS; do echo "$W/out-$a/lib/libvulkan_virtio.dylib"; 
 lipo -info "$OUT"/lib/libvulkan_virtio.dylib
 mkdir -p "$OUT"/bin
 # the test talks to the driver directly (no loader in the hosted system): vk_icdGetInstanceProcAddr
-/usr/bin/clang -arch arm64 -O2 -I mesa/include "$HERE"/test/compute.c -o "$OUT"/bin/venus-compute
+/usr/bin/clang -arch arm64 "${TARGET_FLAGS[@]}" -O2 -I mesa/include "$HERE"/test/compute.c -o "$OUT"/bin/venus-compute
 # this process's memory as a buffer's and an image's (VK_EXT_external_memory_host)
-/usr/bin/clang -arch arm64 -O2 -I mesa/include "$HERE"/test/hostptr.c -o "$OUT"/bin/venus-hostptr
+/usr/bin/clang -arch arm64 "${TARGET_FLAGS[@]}" -O2 -I mesa/include "$HERE"/test/hostptr.c -o "$OUT"/bin/venus-hostptr
 # and its shader, which it takes as its argument (glslang: brew install glslang)
 if command -v glslangValidator >/dev/null; then glslangValidator -V "$HERE"/test/compute.comp -o "$OUT"/bin/compute.spv >/dev/null
 else echo "no glslangValidator: $OUT/bin/venus-compute needs compute.spv, made from $HERE/test/compute.comp (build-linux.sh makes one too)" >&2; fi

@@ -117,7 +117,7 @@ chmod +x dvm/toolchains/linux/toolchain/bin/migcom
 for r in iokit/DEVELOPMENT/IOPlatformExpert.cpo.json bsd/DEVELOPMENT/bsd_init.o.json; do
   echo '{"directory": "/", "file": "x.c", "arguments": ["cc", "-c", "x.c", "-o", "x.o"]}' > "$O/build/xnu/k27-obj/DEVELOPMENT_ARM64_BCM2837/$r"
 done
-for k in XnuCPU XnuDisk XnuDrm XnuChan XnuEthernet; do mkdir -p $O/native-kexts/$k; echo '[]' > $O/native-kexts/$k/objects.json; done	# vm-xnu-rebuild.sh's
+for k in XnuCPU XnuDisk XnuDrm XnuChan XnuShm XnuEthernet; do mkdir -p $O/native-kexts/$k; echo '[]' > $O/native-kexts/$k/objects.json; done	# vm-xnu-rebuild.sh's
 echo 'Darwin Kernel Version 27.2.0: a stand-in' > $X/kernel-k27.macho
 # run with a space in both names, beside directories named as the part before it: a path split at the space would be
 # another directory, which fetch would remove (rm -rf) and the build would write into
@@ -128,7 +128,7 @@ check "free-kc/build.sh with DVM='the dvm' FREE_KC_WORK='free kc': the collectio
 check "... and the directories 'free' and 'the' beside them are left as they were" \
   eval '[ "$(ls -A free) $(ls -A the) $(cat free/sentinel the/sentinel)" = "sentinel sentinel keep
 keep" ]'
-check "... of its nine open-source kexts and xnulinux's five (XnuCPU, XnuDisk, XnuDrm, XnuChan, XnuEthernet): 14" grep -qx 'wrote .* with 14 kexts' "$T/out"
+check "... of its nine open-source kexts and xnulinux's six (XnuCPU, XnuDisk, XnuDrm, XnuChan, XnuShm, XnuEthernet): 15" grep -qx 'wrote .* with 15 kexts' "$T/out"
 check '... resolves $(PRODUCT_BUNDLE_IDENTIFIER) for IONetworkingFamily, triggers, nfs and strips XnuEthernet patch_personalities' \
   python3 -c '
 import json
@@ -141,6 +141,16 @@ assert "patch_personalities" not in eth and eth["vtable"]["base_kext"] == "com.a
 '
 check '... its objects in FREE_KC_WORK, none beside the sources they were compiled from' \
   eval '[ -s free-kc/obj/corecrypto/objects.json ] && [ -z "$(find "$R/kexts" free-kc/src -name objects.json)" ]'
+check '... kcc.py sets -mcpu=generic -march=armv8.2-a+aes+sha2+pauth even when the kernel recipe has none' \
+  called '^cc .*-mcpu=generic -march=armv8\.2-a\+aes\+sha2\+pauth '
+: > "$T/calls"
+rec="$O/build/xnu/k27-obj/DEVELOPMENT_ARM64_BCM2837/bsd/DEVELOPMENT/bsd_init.o.json"
+cp "$rec" "$T/bsd_init.o.json.orig"
+echo '{"directory": "/", "file": "x.c", "arguments": ["cc", "--target=arm64e-apple-ios26.0", "-mcpu=apple-m1", "-march=armv8.5-a", "-c", "x.c", "-o", "x.o"]}' > "$rec"
+DVM=dvm python3 "$R/scripts/free-kc/kcc.py" "$T/kcc-out" --macos --cflag=-march=armv8.3-a "$E/hfs/core/a.c" >> "$T/out" 2>&1; ks=$?
+mv "$T/bsd_init.o.json.orig" "$rec"
+check '... kcc.py drops recipe -mcpu/-march and lets --cflag override after the default target' \
+  eval '[ $ks = 0 ] && called "^cc -mcpu=generic -march=armv8\.2-a\+aes\+sha2\+pauth -march=armv8\.3-a .*--target=arm64e-apple-macos26\.0 " && not called "apple-m1|armv8\.5-a"'
 [ $FAILED = $f ] || tail -8 "$T/out" | sed 's/^/    | /'
 
 # build-host.sh: make gets the output directory the header promises ($W/out/linux), whatever directory it runs in

@@ -260,7 +260,7 @@ if ! pgrep -f "insmod xnu-ko/xnu.ko" >/dev/null && [ ! -d /sys/module/xnu ]; the
   fi
   # --wait has said why as well, and goes on to keep the run's log and to end with 3, as for any run that ended
 else
-  echo "booting: console scripts/xnu-console.sh, screen tools/hosted/fb2png.py $FB_DUMP"
+  echo "booting: console scripts/xnu-console.sh, screen tools/hosted/fb2png.py $FB_DUMP screen.png"
   [ $WAIT = 1 ] || exit 0
 fi
 

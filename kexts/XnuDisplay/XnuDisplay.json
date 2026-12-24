@@ -34,7 +34,7 @@
     "class": "XnuDisplay",
     "base": "IOMobileFramebufferLegacy",
     "base_kext": "com.apple.iokit.IOMobileGraphicsFamily",
-    "slots": 473,
+    "slots": 483,
     "ignore_slots": [
       16
     ]

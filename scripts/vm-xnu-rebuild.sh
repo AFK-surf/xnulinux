@@ -1,8 +1,9 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-only
 # Inside the VM: apply xnulinux's XNU patches to the k27 tree, rebuild the kernel incrementally, build xnulinux's kexts,
-# and (when the macOS 27.2 kernelcache is there) relink the kernel collection with Apple's kexts. The kernel's segment slots
-# inside the collection (k27/segaddrs.sh) follow the kernel's size: when kc27-layout.py moves them, the kernel is linked again.
+# and (when the macOS 27.3 kernelcache is there) relink the kernel collection with Apple's kexts. The kernel's segment slots
+# inside the collection (k27/segaddrs.sh) follow the kernel's size: a first link without them is measured, and only the
+# second, at the slots scripts/free-kc/kernel-slots.py works out, is kept.
 set -e -o pipefail	# a failed kernel build stops here: never repackage the previous kernel
 POC=${POC:-$(cd "$(dirname "$0")/.." && pwd)}	# this repository: its patches, kexts and linker
 cd ~/w/dvm
@@ -18,14 +19,23 @@ T=out/k27/xnu
 # patches again. A file that comes out as it was keeps its old time, so the build recompiles only what changed (assert.h
 # and cpu_data.h are included everywhere: touching them rebuilds the whole kernel)
 P="$POC/xnu-patches"
-FILES=$(cat $T/.linux64-patched 2>/dev/null; grep -h '^+++ b/' "$P"/*.patch | sed 's|^+++ b/||')
+PATCHES=("$P"/*.patch)
+# XNU_ASSERTIONS=0: the kernel without assert(), read-write lock owner records and proc reference backtraces
+# (xnu-patches/options/no-assertions.patch, after the series). It changes the kernel's configuration: the whole kernel
+# is compiled again when the setting changes
+case ${XNU_ASSERTIONS:-1} in
+  1) ;;
+  0) PATCHES+=("$P/options/no-assertions.patch") ;;
+  *) echo "XNU_ASSERTIONS=$XNU_ASSERTIONS: 0 or 1" >&2; exit 1 ;;
+esac
+FILES=$(cat $T/.linux64-patched 2>/dev/null; grep -h '^+++ b/' "${PATCHES[@]}" | sed 's|^+++ b/||')
 SNAP=$(mktemp -d)
 for f in $FILES; do [ -e $T/$f ] && mkdir -p $SNAP/$(dirname $f) && cp -p $T/$f $SNAP/$f; done
 for f in $FILES; do git -C $T checkout -q -- $f 2>/dev/null || rm -f $T/$f; done
-for p in "$P"/*.patch; do git -C $T apply "$p"; echo "applied $(basename "$p")"; done
+for p in "${PATCHES[@]}"; do git -C $T apply "$p"; echo "applied $(basename "$p")"; done
 for f in $FILES; do [ -e $SNAP/$f ] && cmp -s $SNAP/$f $T/$f && touch -r $SNAP/$f $T/$f; done
 rm -rf $SNAP
-grep -h '^+++ b/' "$P"/*.patch | sed 's|^+++ b/||' > $T/.linux64-patched
+grep -h '^+++ b/' "${PATCHES[@]}" | sed 's|^+++ b/||' > $T/.linux64-patched
 # the machine layer's headers (shared with xnu.ko), where every component's sources find them
 mkdir -p $T/EXTERNAL_HEADERS/linux64
 for h in "$P"/include/*.h; do cmp -s "$h" $T/EXTERNAL_HEADERS/linux64/$(basename "$h") || cp "$h" $T/EXTERNAL_HEADERS/linux64/; done
@@ -40,23 +50,24 @@ mirror() {	# mirror SRC DST: DST holds exactly SRC's files
 rm -rf $T/osfmk/corecrypto $T/osfmk/arm64/corecrypto
 mirror "$P"/corecrypto/include/corecrypto $T/EXTERNAL_HEADERS/corecrypto
 mirror "$P"/corecrypto/kernel $T/osfmk/xnulinux_crypto
+# the measuring link, without slots (k27/segaddrs.sh is this script's output): slots left from an earlier kernel can be too
+# small for this one, and ld stops on them. The measured kernel is moved aside, where nothing packages it
+: > k27/segaddrs.sh
 t=$SECONDS; JOBS=12 bash k27/build-kernel27.sh 2>&1 | tail -15; echo "kernel: $((SECONDS - t)) s"
+mv out/k27/kernel-k27.macho out/k27/kernel-measure.macho
 sudo mkdir -p /lib/firmware/xnu	# where xnu.ko takes the kernel and the collection from: a new host has none
-cp k27/segaddrs.sh /tmp/segaddrs.before
-if [ -e "$KC" ]; then
-  python3 k27/kc27-layout.py "$KC" out/k27/kernel-k27.macho --write k27/segaddrs.sh | tail -2
-elif [ -e "$POC"/scripts/free-kc/kernel-slots.py ]; then
-  # no kernelcache to lay the kernel's slots out by: the same slots from layout numbers (scripts/free-kc/layout.json).
-  # Without this the kernel kept macOS-DroidVM's committed slots, too small for it: __TEXT_EXEC was linked over __KLD
-  python3 "$POC"/scripts/free-kc/kernel-slots.py "$POC"/scripts/free-kc/layout.json out/k27/kernel-k27.macho --write k27/segaddrs.sh | tail -1
-fi
-if ! cmp -s /tmp/segaddrs.before k27/segaddrs.sh; then
-  echo "kernel slots moved: linking the kernel again"
-  JOBS=12 bash k27/build-kernel27.sh 2>&1 | tail -3
-fi
+# the kernel's slots in the collection, from layout.json and the measured kernel's sizes; with the kernelcache the script
+# also checks that layout.json is of that one's macOS build
+SLOTS_OF=(); [ -e "$KC" ] && SLOTS_OF=(--kernelcache "$KC")
+python3 "$POC"/scripts/free-kc/kernel-slots.py "$POC"/scripts/free-kc/layout.json out/k27/kernel-measure.macho --write k27/segaddrs.sh \
+  "${SLOTS_OF[@]}" | tail -1
+rm out/k27/kernel-measure.macho
+[ -s k27/segaddrs.sh ] || { echo "k27/segaddrs.sh: kernel-slots.py wrote no slots" >&2; exit 1; }
+echo "linking the kernel at its slots"
+JOBS=12 bash k27/build-kernel27.sh 2>&1 | tail -3
 # xnulinux's own kexts (kexts/*/NAME.json + NAME.cpp), built against the k27 kernel's objects. With or without Apple's
-# kernelcache: the collection without Apple's kexts (scripts/free-kc/build.sh) links XnuCPU, XnuDisk, XnuDrm and XnuChan
-# too, and compiles its kexts against build/netinc; with the kernelcache they are linked into the collection below
+# kernelcache: the collection without Apple's kexts (scripts/free-kc/build.sh) links XnuCPU, XnuDisk, XnuDrm, XnuChan and
+# XnuShm too, and compiles its kexts against build/netinc; with the kernelcache they are linked into the collection below
 NATIVE=()
 # IONetworkingFamily's kernel headers (IOKit/network/*.h) for XnuEthernet: Apple's open source IONetworkingFamily-188 (APSL,
 # fetched here, not kept in the repository), whose __PRIVATE_SPI__ declarations name the reserved slots 2-5 the shipped family
@@ -89,7 +100,7 @@ if [ -e "$KC" ]; then
 fi
 if [ -e "$KC" ] && [ -z "${KERNELCACHE_FOR_KIT:-}" ]; then
   # the collection (scripts/kclink): the kernel, xnulinux's kexts, and the Apple kexts of scripts/apple-kc/keep.txt from
-  # macOS 27.2's kernelcache
+  # macOS 27.3's kernelcache
   t=$SECONDS
   python3 "$POC"/scripts/kclink/kclink.py "$KC" out/k27/kernel-k27.macho out/k27/kc-k27.bin \
     --keep $(grep -v '^#' "$POC"/scripts/apple-kc/keep.txt) --native "${NATIVE[@]}" \
@@ -97,8 +108,8 @@ if [ -e "$KC" ] && [ -z "${KERNELCACHE_FOR_KIT:-}" ]; then
     { tail -5 out/k27/kclink.log; echo "kclink failed: out/k27/kclink.log"; exit 1; }
   grep -E '^wrote|vtable check' out/k27/kclink.log; echo "collection: $((SECONDS - t)) s"
   # AMFI of the collection's macOS expects the code-signature platform version of that build; the system disk's binaries
-  # carry their own (macOS 27.0.1: 26 where 27.2's AMFI expects 27)
-  python3 "$POC"/scripts/kc-amfi-platform.py out/k27/kc-k27.bin ${AMFI_PLATFORM:-26}
+  # carry their own (a macOS 27.0.1 disk's carry 26 where 27.3's AMFI expects 27: AMFI_PLATFORM=26; 27.3's own disk carries 27)
+  python3 "$POC"/scripts/kc-amfi-platform.py out/k27/kc-k27.bin ${AMFI_PLATFORM:-27}
   sudo cp out/k27/kc-k27.bin /lib/firmware/xnu/kc.bin
 fi
 ls -la out/k27/kernel-k27.macho

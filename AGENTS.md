@@ -22,8 +22,10 @@ it differs.
 - No Apple binaries are in the repository or its releases: no kexts, kernelcaches, system disks, trust caches, and no
   prebuilt `xnu.ko` (it is built on the host against the running kernel, `docs/hosted-service.md`). Users bring Apple's
   parts from their own installation; the documentation does not interpret Apple's license for them.
-- The host is any arm64 Linux with 4K pages, Linux at EL1 and hardware pointer authentication (`FEAT_PAuth`): `fki.ko`
-  refuses a kernel at EL2 (VHE) or a CPU without PAC. Nothing here depends on one particular hypervisor or virtual
+- The host must use 4 KiB pages and 48-bit virtual addresses. It is an arm64 Linux at EL1 with hardware pointer
+  authentication (`FEAT_PAuth`), and `fki.ko` refuses a kernel at EL2 (VHE) or a CPU without PAC. The module rejects
+  active 52-bit addressing (`TCR_EL1.DS`, `FEAT_LPA2`) or stage 1 permission indirection (`TCR2_EL1.PIE`, `FEAT_S1PIE`).
+  It reads `TCR2_EL1` only on CPUs that implement it. Nothing here depends on one particular hypervisor or virtual
   machine monitor; a host-specific integration lives in that host's own project and meets xnulinux at `fki.h`.
 
 ## Keeping `AGENTS.md` true

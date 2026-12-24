@@ -22,7 +22,6 @@ from mkcollection import (BASE, KPI, PAGE, SPEC_ONE, SPEC_THREE, SPEC_TWO, Workd
 
 SLIDE = 0x8000000
 ONE, TWO, THREE = 'org.example.kext.one', 'org.example.kext.two', 'org.example.kext.three'
-FOUR = 'org.example.kext.four'
 
 
 def spans(kc, name):
@@ -103,6 +102,10 @@ class Natives(unittest.TestCase):
         bad_o.pointer(bad_vt, 24, bad_kf)
         self.assertIn("slots [0, 1] of Sub's vtable are not Base's",
                       self.refused('--native', self.w.native(SPEC_ONE, [base_o]), self.w.native(sub_spec, [bad_o])))
+        # a spec that counts fewer slots than the base has (a superclass that grew) is refused, whatever the slots hold
+        few_spec = dict(SPEC_TWO, vtable={'class': 'Sub', 'base': 'Base', 'base_kext': ONE, 'slots': 1})
+        self.assertIn("the spec says Base's vtable has 1 slots, this collection's has 2",
+                      self.refused('--native', self.w.native(SPEC_ONE, [base_o]), self.w.native(few_spec, [sub_o])))
 
     def test_auth_ptr_and_refgrps_preserve_pac_fixups(self):
         """(__DATA, __auth_ptr) and (__DATA_CONST, __auth_ptr) land in __DATA_CONST,__auth_ptr with full PAC fixup
@@ -285,27 +288,6 @@ class Kept(unittest.TestCase):
         # one that is not exported, too
         self.assertEqual(second.pointer(first.natives['_table'] + SLIDE + 8), (self.ksyms2['_kernel_private'], None))
 
-    def test_a_pointer_into_a_kernel_symbol(self):
-        """A kept kext's pointer into a symbol of the kernel rather than at it (FairPlayIOKit has kernel_map+4): the
-        same distance into the symbol of that name in the new kernel."""
-        o = Object()
-        t = o.text(RET, RET)
-        d = o.section('__DATA', '__data', bytes(8), 3)
-        o.define('_four_start', t)
-        o.define('_four_stop', t, 4)
-        o.define('_four_pointer', d)
-        o.pointer(d, 0, o.undefined('_kernel_private'), 4)
-        spec = dict(SPEC_THREE, name='Four', bundle=FOUR, start='_four_start', stop='_four_stop')
-        status, _, err = self.w.link('--native', self.w.native(spec, [o]), output='four.kc')
-        assert status == 0, err
-        status, log, err = self.w.link('--keep', FOUR, base='four.kc', kernel='kernel2', output='four-again.kc')
-        self.assertEqual(status, 0, err)
-        self.assertIn(f'{FOUR}: _kernel_private+0x4', log)
-        self.assertIn('1 into a symbol, at an offset', log)
-        first, again = self.w.collection('four.kc'), self.w.collection('four-again.kc')
-        self.assertEqual(again.pointer(first.natives['_four_pointer'] + SLIDE),
-                         (self.ksyms2['_kernel_private'] + 4, None))
-
     def test_their_entries_in_the_prelink_info(self):
         for name in (ONE, TWO):
             was, now = self.first.kexts[name], self.second.kexts[name]
@@ -356,6 +338,29 @@ class Kept(unittest.TestCase):
             spec = dict(SPEC_THREE, patch_personalities=patch)
             status, out, err = self.relink('--native', self.w.native(spec, kext_three('_kernel_data')))
             self.assertEqual((status, err), (1, f'kclink: {why}\n'))
+
+    def test_a_pointer_into_a_symbol_of_the_kernel(self):
+        """As far into the symbol of that name in the new kernel, if the symbol is that long there."""
+        w = self.w
+        status, out, err = w.link('--native', w.native(SPEC_THREE, kext_three('_kernel_data', 4)), output='into.kc')
+        self.assertEqual((status, err), (0, ''))
+        at = w.collection('into.kc').natives['_three_pointer']
+        status, out, err = w.link('--keep', THREE, base='into.kc', kernel='kernel2', output='again.kc')
+        self.assertEqual((status, err), (0, ''))
+        self.assertEqual(w.collection('again.kc').pointer(at + SLIDE), (self.ksyms2['_kernel_data'] + 4, None))
+        w.kernel('kernel3', base=BASE + SLIDE, data_at=0x40, data_symbols=[('_kernel_next', 0x42)])
+        status, out, err = w.link('--keep', THREE, base='into.kc', kernel='kernel3', output='again.kc')
+        self.assertEqual(status, 1)
+        was = self.ksyms['_kernel_data'] + 4
+        self.assertIn(f'{THREE}: pointers to nothing in the output: _kernel_data+0x4 ({was:#x})', err)
+        # below the kernel's first symbol: no name for it
+        status, out, err = w.link('--native', w.native(SPEC_THREE, kext_three('_kernel_start', -0x10000)),
+                                  output='below.kc')
+        self.assertEqual((status, err), (0, ''))
+        status, out, err = w.link('--keep', THREE, base='below.kc', kernel='kernel2', output='again.kc')
+        self.assertEqual(status, 1)
+        was = self.ksyms['_kernel_start'] - 0x10000
+        self.assertIn(f'{THREE}: pointers to nothing in the output: ? ({was:#x})', err)
 
     def test_a_kept_kext_that_points_into_one_that_is_not(self):
         w = self.w

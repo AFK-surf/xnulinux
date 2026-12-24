@@ -1,4 +1,4 @@
-# Apple's kexts the hosted macOS keeps from macOS 27.2's kernelcache (bundle IDs, one per line), with every kext they
+# Apple's kexts the hosted macOS keeps from macOS 27.3's kernelcache (bundle IDs, one per line), with every kext they
 # depend on (scripts/kclink/kclink.py --keep)
 com.apple.security.AppleImage4
 com.apple.driver.AppleMobileFileIntegrity
@@ -37,6 +37,6 @@ com.apple.iokit.IOAVFamily
 com.apple.driver.AppleVirtualPlatform
 com.apple.driver.AppleVPCredentialManager
 com.apple.driver.AppleVPKeyStore
-# FairPlay's kernel side, which fairplayd needs: without it fairplayd exits and launchd starts it again every ten seconds,
-# and the Apple Account's iCloud sign-in has no Absinthe (NAC) signature
+# fairplayd's kernel side (matches IOResources): without it fairplayd exits as soon as launchd starts it, and what waits
+# for it never answers (AMPLibraryAgent)
 com.apple.driver.FairPlayIOKit
