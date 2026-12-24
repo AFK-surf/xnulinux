@@ -62,10 +62,11 @@ for dst in sys.argv[2:]:
 PY
 GPU=${GPU:-$PWD/gpu/xnu-cpu-metal/dist/XnuCpuMetal.bundle}
 # bluetoothd: no Bluetooth controller; it fails to boot the chip and exits, and launchd starts it again every few seconds.
-# xprotectd: exits every 10 s without the EndpointSecurity kext, which the kernel collection does not have.
+# xprotectd, endpointsecurityd: exit again and again without the EndpointSecurity kext, which the kernel collection does
+# not have. prngseedd: exits every 10 s, since there is no Secure Enclave to reseed from.
 DISABLE="com.apple.watchdogd com.apple.iomfb_bics_daemon com.apple.audiomxd com.apple.audio.coreaudiod com.apple.PerfPowerServices
  com.apple.PerfPowerServicesExtended com.apple.oahd com.apple.oahd-root-helper com.apple.bluetoothd
- com.apple.security.xprotectd ${DISABLE:-}"
+ com.apple.security.xprotectd com.apple.endpointsecurity.endpointsecurityd com.apple.prngseedd ${DISABLE:-}"
 # Runs only when the run has failed (a run that succeeds takes the trap off first), so the exit status is not 0 already.
 cleanup() {
   local i m held=0
