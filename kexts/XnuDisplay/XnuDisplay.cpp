@@ -1290,7 +1290,7 @@ bool XnuDisplay::framePending(IOSurface *surface)
     return pending;
 }
 
-// Wait until the frame of a swap is in its surface. False: a newer swap came first, this one is not shown.
+// Wait until the frame of a swap is in its surface. False: it did not come, and there is a newer swap to show.
 bool XnuDisplay::awaitFrame(IOSurface *surface)
 {
     // The surface itself says whether it carries the value, at every swap: a surface of a new WindowServer can come with
@@ -1306,14 +1306,19 @@ bool XnuDisplay::awaitFrame(IOSurface *surface)
         return true;
     const uint64_t begin = mach_absolute_time();
     uint64_t ns = 0;
-    bool pending = true, newer = false;
+    bool pending = true;
     IOLockLock(fCopyLock);
-    while (!fCopyStop && (pending = framePending(surface)) && !(newer = fCopyNext && !fCopyRefresh) && ns < 100000000) {
+    // Also when a newer swap has come: the device draws frames in order, two at most at a time, so this one is finished first,
+    // and leaving each for the next one would never show an animation whose frames take longer than the time between them. A
+    // frame drawn on the CPU can take a tenth of a second, and seconds when a shader has to be compiled. After 10 s its process
+    // is gone or stuck.
+    while (!fCopyStop && (pending = framePending(surface)) && ns < 10000000000ULL) {
         AbsoluteTime deadline;
-        clock_interval_to_deadline(250, kMicrosecondScale, &deadline);
+        clock_interval_to_deadline(ns < 10000000 ? 250 : 2000, kMicrosecondScale, &deadline);
         IOLockSleepDeadline(fCopyLock, &fCopyNext, deadline, THREAD_UNINT);
         absolutetime_to_nanoseconds(mach_absolute_time() - begin, &ns);
     }
+    const bool newer = fCopyNext && !fCopyRefresh;
     IOLockUnlock(fCopyLock);
     absolutetime_to_nanoseconds(mach_absolute_time() - begin, &ns);
     fSeedWaits++;
