@@ -3373,6 +3373,24 @@ static id xcmDev_newLibraryWithSource(id self, SEL, NSString *source, MTLCompile
         if (error) *error = xcmError(MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure, "Nil source");
         return nil;
     }
+    // As on a Mac, Metal's own method has its compiler service compile the source, and keeps the result on disk. In this
+    // process the compiler can break: dyld takes its weak definitions of LLVM from the first library that exports them,
+    // which is another LLVM in a program that has one (Blender's liboslexec.dylib).
+    typedef id (*NewLibraryWithSource)(id, SEL, NSString *, MTLCompileOptions *, NSError **) NS_RETURNS_RETAINED;
+    SEL sel = @selector(newLibraryWithSource:options:error:), contents = sel_registerName("libraryDataContents");
+    Method method = class_getInstanceMethod(objc_getClass("_MTLDevice"), sel);
+    if (method) {
+        NSError *why = nil;
+        id lib = ((NewLibraryWithSource)method_getImplementation(method))(self, sel, source, options, &why);
+        NSData *data = [lib respondsToSelector:contents] ? ((id (*)(id, SEL))objc_msgSend)(lib, contents) : nil;
+        if (data.length) return xcmDev_newLibraryFromNSData(self, data, "source", error);
+        if (!lib && [why.domain isEqualToString:MTLLibraryErrorDomain] && why.code == MTLLibraryErrorCompileFailure) {
+            if (error) *error = why;
+            return nil;
+        }
+        os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: no library from Metal's compiler service (%{public}s), compiling in this process",
+                     why.localizedDescription.UTF8String ?: "no data");
+    }
     NSData *text = [source dataUsingEncoding:NSUTF8StringEncoding];
     NSString *argStr = xcmCompileArguments(options);
     const char *argC = argStr.UTF8String ?: "";
