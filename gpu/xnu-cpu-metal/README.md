@@ -61,3 +61,5 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
 - A program with an LLVM of its own (Blender's `liboslexec.dylib`) gets it into every other LLVM of its process whose C++
   symbols are exported: they are weak definitions, and dyld takes the first library's. So `libvulkan_lvp.dylib` exports
   `vk_icd*` alone, and a Metal source is compiled in Metal's service (`_MTLDevice`'s own `newLibraryWithSource:`).
+- A shader argument can be a reference to an array of structs (`const constant T (&t)[]`, which Blender's shaders bind
+  their storage buffers as): its declared size is one element's. `patches/metal2vulkan/0009` takes it.

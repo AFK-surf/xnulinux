@@ -72,3 +72,17 @@ vertex VOut full_vertex(uint vid [[vertex_id]]) {
 fragment float4 full_fragment_barycentric(VOut in [[stage_in]], float3 weights [[barycentric_coord]]) {
     return float4(weights, 1.0);
 }
+
+struct Item {
+    int4 position;
+    float4 color;
+    int2 size;
+    int offset;
+    uint flags;
+};
+
+// A buffer bound as a reference to an array of structs, without a size and with one
+kernel void array_reference(const constant Item (&items [[buffer(0)]])[], const device Item (&four [[buffer(1)]])[4],
+                            device float *out [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    out[i] = items[i].color.y + float(four[i].flags);
+}

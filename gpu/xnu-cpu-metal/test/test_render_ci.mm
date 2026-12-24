@@ -716,6 +716,34 @@ static int run_barycentric_test(id<MTLDevice> dev, NSString *metallibPath) {
     return ok ? 0 : 1;
 }
 
+// A shader argument that is a reference to an array of structs (`const constant Item (&items)[]`), as Blender's are
+static int run_array_reference_test(id<MTLDevice> dev, NSString *metallibPath) {
+    printf("\n=== References to arrays of structs ===\n");
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:metallibPath] error:&err];
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"array_reference"] error:&err];
+    if (!pso) { printf("Array reference: no pipeline: %s\n", err.localizedDescription.UTF8String); return 1; }
+    struct Item { int32_t position[4]; float color[4]; int32_t size[2], offset; uint32_t flags; } items[4] = {};
+    for (uint32_t i = 0; i < 4; i++) { items[i].color[1] = 10.0f * i; items[i].flags = i + 1; }
+    id<MTLBuffer> in = [dev newBufferWithBytes:items length:sizeof(items) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> out = [dev newBufferWithLength:4 * sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:in offset:0 atIndex:0];
+    [enc setBuffer:in offset:0 atIndex:1];
+    [enc setBuffer:out offset:0 atIndex:2];
+    [enc dispatchThreads:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    const float *got = (const float *)out.contents;
+    bool ok = cb.status == MTLCommandBufferStatusCompleted;
+    for (uint32_t i = 0; i < 4; i++) ok = ok && got[i] == 11.0f * i + 1;
+    printf("Array reference verdict: %s (%g %g %g %g)\n", ok ? "PASS" : "FAIL", got[0], got[1], got[2], got[3]);
+    return ok ? 0 : 1;
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
         if (argc < 3) {
@@ -757,8 +785,9 @@ int main(int argc, const char **argv) {
         int rc1 = run_render_pass_test(dev, [NSString stringWithUTF8String:argv[2]]);
         int rc3 = run_browser_pass_test(dev, [NSString stringWithUTF8String:argv[2]]);
         int rc4 = run_barycentric_test(dev, [NSString stringWithUTF8String:argv[2]]);
+        int rc5 = run_array_reference_test(dev, [NSString stringWithUTF8String:argv[2]]);
         // (the comparison with the Mac's own GPU is not this device's business under the sandbox)
         int rc2 = noWrite ? 0 : run_coreimage_blur_test(dev);
-        return (rc1 == 0 && rc2 == 0 && rc3 == 0 && rc4 == 0) ? 0 : 1;
+        return (rc1 == 0 && rc2 == 0 && rc3 == 0 && rc4 == 0 && rc5 == 0) ? 0 : 1;
     }
 }

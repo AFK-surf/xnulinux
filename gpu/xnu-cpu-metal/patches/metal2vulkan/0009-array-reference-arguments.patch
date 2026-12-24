@@ -1,0 +1,76 @@
+diff --git a/crates/metal2vulkan-air/src/abi/check.rs b/crates/metal2vulkan-air/src/abi/check.rs
+index 17ae8ac..5f5eb57 100644
+--- a/crates/metal2vulkan-air/src/abi/check.rs
++++ b/crates/metal2vulkan-air/src/abi/check.rs
+@@ -173,6 +173,7 @@ fn entry(
+         }
+         if let (Some(layouts), Some(pointee)) = (layouts, pointees.param(e.func, p.param as usize))
+         {
++            let pointee = declared_type(m, layouts, pointee, p.ty.size, meter)?;
+             pointee_check(abi, layouts, p, pointee, &arg_site, meter)?;
+         }
+     }
+@@ -447,6 +448,27 @@ fn read_through_constant(role: &ParamRole, space: Option<AddrSpace>) -> bool {
+         && space == Some(AddrSpace::Constant)
+ }
+ 
++/// The type a pointer parameter's metadata describes: its pointee, but for a reference to an array
++/// (`constant T (&)[n]`, `constant T (&)[]`), whose pointee is that array, the element whose size
++/// `air.arg_type_size` states.
++pub(super) fn declared_type(
++    m: &Module,
++    layouts: &TypeLayouts,
++    pointee: TypeId,
++    size: Option<u32>,
++    meter: &mut Meter,
++) -> Result<TypeId, Error> {
++    let mut ty = pointee;
++    while let (Some(size), Some(Type::Array { elem, .. })) = (size, m.types().get(ty)) {
++        meter.tick(1)?;
++        if layouts.alloc_size(ty) == Some(u64::from(size)) {
++            break;
++        }
++        ty = *elem;
++    }
++    Ok(ty)
++}
++
+ /// `air.arg_type_size`, `air.arg_type_align_size`, `air.buffer_size`, and `air.struct_type_info` of
+ /// a pointer parameter against the DataLayout of its pointee.
+ pub(super) fn pointee_check(
+diff --git a/crates/metal2vulkan-air/src/abi/tests.rs b/crates/metal2vulkan-air/src/abi/tests.rs
+index e946018..eaaa8c5 100644
+--- a/crates/metal2vulkan-air/src/abi/tests.rs
++++ b/crates/metal2vulkan-air/src/abi/tests.rs
+@@ -2708,6 +2708,31 @@ fn layouts_at_the_nesting_cap_decode_on_a_small_stack() {
+     }
+ }
+ 
++/// A reference to an array (`constant T (&)[4]`, `constant T (&)[]`) states its element's size.
++#[test]
++fn array_reference_states_its_element() {
++    let mut b = ModuleBuilder::new();
++    let i32t = b.int(32);
++    let st = b.struct_ty(&[i32t, i32t]);
++    let sized = b.array(st, 4);
++    let unsized_ = b.array(st, 0);
++    let nested = b.array(sized, 3);
++    let m = b.finish().unwrap();
++    let mut me = meter();
++    let layouts = TypeLayouts::new(m.data_layout(), m.types(), &mut me).unwrap();
++    let mut declared =
++        |pointee, size| super::check::declared_type(&m, &layouts, pointee, size, &mut me).unwrap();
++    assert_eq!(declared(sized, Some(8)), st);
++    assert_eq!(declared(unsized_, Some(8)), st);
++    assert_eq!(declared(nested, Some(8)), st);
++    // the array itself, where its own size is stated
++    assert_eq!(declared(nested, Some(32)), sized);
++    assert_eq!(declared(sized, Some(32)), sized);
++    // no array, or no stated size: the pointee
++    assert_eq!(declared(st, Some(12)), st);
++    assert_eq!(declared(sized, None), sized);
++}
++
+ /// A pointer parameter's size and layout against its pointee.
+ #[test]
+ fn pointee_size_and_layout_checks() {
