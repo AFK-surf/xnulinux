@@ -665,6 +665,57 @@ static int run_browser_pass_test(id<MTLDevice> dev, NSString *triMetallibPath) {
     return failed ? 1 : 0;
 }
 
+// [[barycentric_coord]]: the device says it has it (Blender and other programs ask first), and the weights are right
+static int run_barycentric_test(id<MTLDevice> dev, NSString *metallibPath) {
+    printf("\n=== Barycentric coordinates ===\n");
+    if (!dev.supportsShaderBarycentricCoordinates) { printf("Barycentric: the device says no\n"); return 1; }
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:metallibPath] error:&err];
+    MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
+    rpd.vertexFunction = [lib newFunctionWithName:@"full_vertex"];
+    rpd.fragmentFunction = [lib newFunctionWithName:@"full_fragment_barycentric"];
+    rpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Float;
+    id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:rpd error:&err];
+    if (!pso) { printf("Barycentric: no pipeline: %s\n", err.localizedDescription.UTF8String); return 1; }
+
+    const NSUInteger N = 64;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float
+                                                                                  width:N height:N mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget;
+    td.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> target = [dev newTextureWithDescriptor:td];
+    id<MTLBuffer> readback = [dev newBufferWithLength:N * N * 16 options:MTLResourceStorageModeShared];
+    if (!target || !readback) { printf("Barycentric: no texture or buffer\n"); return 1; }
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = target;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+    id<MTLRenderCommandEncoder> renc = [cb renderCommandEncoderWithDescriptor:pass];
+    [renc setRenderPipelineState:pso];
+    [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [renc endEncoding];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    [blit copyFromTexture:target sourceSlice:0 sourceLevel:0
+             sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(N, N, 1)
+                 toBuffer:readback destinationOffset:0 destinationBytesPerRow:N * 16 destinationBytesPerImage:N * N * 16];
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+
+    const float *px = (const float *)readback.contents;
+    float worst = 0;
+    for (NSUInteger y = 0; y < N; y++) {
+        for (NSUInteger x = 0; x < N; x++) {
+            float b1 = (x + 0.5f) / (2 * N), b2 = (N - y - 0.5f) / (2 * N), want[3] = {1 - b1 - b2, b1, b2};
+            for (int i = 0; i < 3; i++) worst = fmaxf(worst, fabsf(px[(y * N + x) * 4 + i] - want[i]));
+        }
+    }
+    bool ok = cb.status == MTLCommandBufferStatusCompleted && worst < 1e-4f;
+    printf("Barycentric verdict: %s (status %lu, largest difference %g)\n", ok ? "PASS" : "FAIL", (unsigned long)cb.status, worst);
+    return ok ? 0 : 1;
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
         if (argc < 3) {
@@ -705,8 +756,9 @@ int main(int argc, const char **argv) {
         printf("Loaded device: %s\n", dev.name.UTF8String);
         int rc1 = run_render_pass_test(dev, [NSString stringWithUTF8String:argv[2]]);
         int rc3 = run_browser_pass_test(dev, [NSString stringWithUTF8String:argv[2]]);
+        int rc4 = run_barycentric_test(dev, [NSString stringWithUTF8String:argv[2]]);
         // (the comparison with the Mac's own GPU is not this device's business under the sandbox)
         int rc2 = noWrite ? 0 : run_coreimage_blur_test(dev);
-        return (rc1 == 0 && rc2 == 0 && rc3 == 0) ? 0 : 1;
+        return (rc1 == 0 && rc2 == 0 && rc3 == 0 && rc4 == 0) ? 0 : 1;
     }
 }

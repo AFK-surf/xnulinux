@@ -59,3 +59,16 @@ fragment float4 tri_fragment_pairs(VOut in [[stage_in]],
     }
     return c;
 }
+
+// One triangle over the whole target, in its barycentric weights
+vertex VOut full_vertex(uint vid [[vertex_id]]) {
+    const float2 pos[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    VOut o;
+    o.pos = float4(pos[vid], 0.0, 1.0);
+    o.color = float4(0.0);
+    return o;
+}
+
+fragment float4 full_fragment_barycentric(VOut in [[stage_in]], float3 weights [[barycentric_coord]]) {
+    return float4(weights, 1.0);
+}

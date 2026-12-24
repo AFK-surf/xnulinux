@@ -3973,6 +3973,8 @@ static Class createBackendDeviceClass(void) {
             {"supportsDepthClipMode", (IMP)xcmDev_yes, "B16@0:8"},
             {"supportsTextureCubeArray", (IMP)xcmDev_yes, "B16@0:8"},
             {"supportsNonUniformThreadgroupSize", (IMP)xcmDev_yes, "B16@0:8"},
+            {"supportsShaderBarycentricCoordinates", (IMP)xcmDev_yes, "B16@0:8"},
+            {"areBarycentricCoordsSupported", (IMP)xcmDev_yes, "B16@0:8"},
             {"supportsProgrammableBlending", (IMP)xcmDev_yes, "B16@0:8"},
             {"isFramebufferReadSupported", (IMP)xcmDev_yes, "B16@0:8"},
             {"isDepth24Stencil8PixelFormatSupported", (IMP)xcmDev_no, "B16@0:8"},
