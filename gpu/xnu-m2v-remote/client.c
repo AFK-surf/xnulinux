@@ -209,8 +209,11 @@ static void *xr_reader(void *unused) {
     for (;;) {
         struct xr_ans a;
         if (!xr_read(&a, sizeof a)) break;
-        uint8_t *d = malloc(a.len + 8);
-        if (!xr_read(d, a.len)) break;
+        if (a.len > XR_MAX_MSG || a.len > SIZE_MAX - 8) break;
+        if (a.req == XR_CALLBACK && a.len < 16) break;
+        uint8_t *d = malloc((size_t)a.len + 8);
+        if (!d) break;
+        if (!xr_read(d, (size_t)a.len)) { free(d); break; }
         pthread_mutex_lock(&rp_mu);
         if (a.req == XR_CALLBACK) {
             uint64_t token, value; memcpy(&token, d, 8); memcpy(&value, d + 8, 8); free(d);
