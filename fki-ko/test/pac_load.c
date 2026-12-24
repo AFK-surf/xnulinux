@@ -60,4 +60,25 @@ int main(void)
     state.sp += 16;
     assert(pac_execute(&state, 0xd65f0fff) == PAC_EXECUTED);
     assert(state.pc == 0x10075a548);
+
+    /* User code: the prologue's PACIBSP ran as a NOP, so the return, call and load take the pointers as they are. */
+    struct pac_execution user = {
+        .va_bits = 47, .pc = 0x100000, .sp = 0x16f897e18,
+        .disabled_keys = PAC_UNSIGNED_KEYS,
+        .keys = {[PAC_IA] = {1, 2}, [PAC_IB] = {3, 4}, [PAC_DA] = {5, 6}},
+    };
+    user.x[30] = 0x10075a548;
+    assert(pac_execute(&user, 0xd65f0fff) == PAC_EXECUTED); /* RETAB */
+    assert(user.pc == 0x10075a548);
+    user.x[8] = 0x184bbac80;
+    assert(pac_execute(&user, 0xd73f0909) == PAC_EXECUTED); /* BLRAA x8, x9 */
+    assert(user.pc == 0x184bbac80 && user.x[30] == 0x10075a54c);
+    user.x[16] = base;
+    assert(pac_execute(&user, 0xdac10a30) == PAC_EXECUTED); /* PACDA x16, x17 */
+    assert(user.x[16] == base);
+    assert(pac_execute(&user, 0xdac11a30) == PAC_EXECUTED); /* AUTDA x16, x17 */
+    assert(user.x[16] == base);
+    user.x[1] = base;
+    assert(pac_execute(&user, 0xf8600420) == PAC_MEMORY_ACCESS); /* LDRAA x0, [x1, #-4096] */
+    assert(user.memory.address == 0x11000);
 }

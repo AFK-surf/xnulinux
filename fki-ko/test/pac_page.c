@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include <assert.h>
 #include "pac_rewrite.h"
-#include "../../xnu-patches/include/linux64_pac_hint.h"
+#include "../../xnu-patches/include/linux64_pac_identity.h"
 
 int main(void)
 {
@@ -25,20 +25,29 @@ int main(void)
     assert(shadow[3] == source[3] && original[3] == 0);
     assert(source[0] == 0xd503233f && source[1023] == 0xd65f0bff);
 
-    /* Register forms assembled independently from the corresponding HINT mnemonics. */
-    assert(linux64_pac_hint_register(0xd50320ff) == 0xdac143fe); /* xpaclri */
-    assert(linux64_pac_hint_register(0xd503211f) == 0xdac10211); /* pacia1716 */
-    assert(linux64_pac_hint_register(0xd503233f) == 0xdac103fe); /* paciasp */
-    assert(linux64_pac_hint_register(0xd503231f) == 0xdac123fe); /* paciaz */
-    assert(linux64_pac_hint_register(0xd503215f) == 0xdac10611); /* pacib1716 */
-    assert(linux64_pac_hint_register(0xd503237f) == 0xdac107fe); /* pacibsp */
-    assert(linux64_pac_hint_register(0xd503235f) == 0xdac127fe); /* pacibz */
-    assert(linux64_pac_hint_register(0xd503219f) == 0xdac11211); /* autia1716 */
-    assert(linux64_pac_hint_register(0xd50323bf) == 0xdac113fe); /* autiasp */
-    assert(linux64_pac_hint_register(0xd503239f) == 0xdac133fe); /* autiaz */
-    assert(linux64_pac_hint_register(0xd50321df) == 0xdac11611); /* autib1716 */
-    assert(linux64_pac_hint_register(0xd50323ff) == 0xdac117fe); /* autibsp */
-    assert(linux64_pac_hint_register(0xd50323df) == 0xdac137fe); /* autibz */
-    assert(linux64_pac_hint_register(0xd503201f) == 0xd503201f); /* NOP */
-    assert(linux64_pac_hint_register(0xd503245f) == 0xd503245f); /* BTI c */
+    /* Pairs assembled independently from the PAC mnemonic and its plain equivalent. */
+    static const uint32_t code[][2] = {
+#include "pac_identity_cases.h"
+    };
+    for (unsigned int i = 0; i < sizeof(code) / sizeof(code[0]); ++i) {
+        assert(linux64_pac_identity(code[i][0]) == code[i][1] && pac_plain(code[i][0]) == code[i][1]);
+        assert(code[i][0] == code[i][1] || (linux64_pac_is_plain(code[i][1]) && !linux64_pac_is_plain(code[i][0])));
+    }
+    assert(pac_plain(0xd503237f) == 0xd503237f); /* PACIBSP executes as a NOP */
+    assert(pac_plain(0x9ac33041) == 0x9ac35c41); /* PACGA x1, x2, x3 becomes CRC32CX w1, w2, x3 in the kernel */
+    assert(linux64_pac_identity(0x9ac33041) == 0xaa1f03e1); /* and MOV x1, xzr for a user */
+    assert(pac_needs_trap(0x9adf3041) && linux64_pac_identity(0x9adf3041) == 0xaa1f03e1); /* PACGA x1, x2, sp */
+    assert(!pac_needs_trap(0x9ac33041) && !pac_needs_trap(0xd65f0fff) && !pac_needs_trap(0xd503201f));
+    assert(pac_needs_trap(0xd5182100) && pac_needs_trap(0xd5380620)); /* MSR APIAKeyLo_EL1, MRS ID_AA64ISAR1_EL1 */
+    assert(linux64_pac_is_plain(0xaa1f03e1));
+    /* UDF, EOR3 v0, v1, v2, v3 and LDTR x0, [x1]: undefined, or not a word the rewriting writes */
+    assert(!linux64_pac_is_plain(0) && !linux64_pac_is_plain(0xce020c20) && !linux64_pac_is_plain(0xf8400820));
+    static const uint32_t loads[][2] = {
+#include "pac_identity_loads.h"
+    };
+    for (unsigned int i = 0; i < sizeof(loads) / sizeof(loads[0]); ++i) {
+        assert(linux64_pac_identity_load(loads[i][0]) == loads[i][1]);
+        assert(linux64_pac_identity(loads[i][0]) == loads[i][0]);
+        assert(loads[i][0] == loads[i][1] || (linux64_pac_is_plain(loads[i][1]) && !linux64_pac_is_plain(loads[i][0])));
+    }
 }

@@ -17,6 +17,37 @@ static inline bool pac_user_instruction(enum pac_kind kind)
         kind != PAC_FEATURE_REGISTER;
 }
 
+/*
+ * The plain instruction that does what a PAC instruction does to unsigned pointers. Hints execute as NOPs already. The
+ * kernel keeps a checksum where it had PACGA's: it hides addresses with it, and those must stay different.
+ */
+static inline uint32_t pac_plain(uint32_t insn)
+{
+    switch (pac_decode(insn)) {
+    case PAC_REGISTER:
+    case PAC_STRIP:
+        return 0xd503201f; /* NOP */
+    case PAC_BRANCH:
+    case PAC_BRANCH_ZERO:
+        return 0xd61f0000 | (insn & 0x002003e0); /* BR, BLR */
+    case PAC_RETURN:
+        return 0xd65f03c0; /* RET */
+    case PAC_GENERIC: /* CRC32CX, for which register 31 is not SP */
+        return (insn & 0x001f0000) == 0x001f0000 ? insn : 0x9ac05c00 | (insn & 0x001f03ff);
+    default:
+        return insn;
+    }
+}
+
+/* Instructions with a result that no plain instruction gives. */
+static inline bool pac_needs_trap(uint32_t insn)
+{
+    enum pac_kind kind = pac_decode(insn);
+
+    return kind == PAC_KEY_REGISTER || kind == PAC_FEATURE_REGISTER ||
+        (kind == PAC_GENERIC && pac_plain(insn) == insn);
+}
+
 /* Count first so a failing page leaves both caller-owned outputs intact. */
 static inline int pac_user_page_count(const uint32_t source[FKI_PAC_PAGE_WORDS])
 {

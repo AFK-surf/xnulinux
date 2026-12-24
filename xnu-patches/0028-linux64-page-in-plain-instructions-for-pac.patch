@@ -1,10 +1,20 @@
+From: xnulinux
+Subject: [PATCH] linux64: page in plain instructions for the PAC ones of a main executable
+
+On a host CPU without pointer authentication the PAC instructions in a main executable's text become their plain
+equivalents (linux64/linux64_pac_identity.h) when a page is read from the file.
+
+Every exec then comes to apple_protect_pager_setup(). Of processes that start one executable at the same time, those that
+lose the race to create its pager got the winner's without a reference and released it all the same: the pager went away
+under the others, which died of SIGBUS at their next page of text. They take the reference now.
+---
 --- a/osfmk/kern/page_decrypt.h
 +++ b/osfmk/kern/page_decrypt.h
 @@ -56,6 +56,7 @@
  	volatile int    crypt_refcnt;
  };
  typedef struct pager_crypt_info pager_crypt_info_t;
-+extern int linux64_pac_hint_page(const void *, void *, unsigned long long, void *);
++extern int linux64_pac_identity_page(const void *, void *, unsigned long long, void *);
  
  typedef enum {
  	CRYPT_ORIGIN_ANY,
@@ -14,7 +24,7 @@
  #include <kern/host.h>
  #include <kern/kalloc.h>
  #include <kern/page_decrypt.h>
-+#include <linux64/linux64_pac_hint.h>
++#include <linux64/linux64_pac_identity.h>
  #include <kern/queue.h>
  #include <kern/thread.h>
  #include <kern/ipc_kobject.h>
@@ -22,33 +32,42 @@
  		for (offset_in_page = 0;
  		    offset_in_page < PAGE_SIZE;
  		    offset_in_page += 4096) {
-+			if (pager->crypt_info->page_decrypt == linux64_pac_hint_page) {
++			if (pager->crypt_info->page_decrypt == linux64_pac_identity_page) {
 +				uint64_t pos = offset + cur_offset + offset_in_page;
 +				unsigned int first = pos >= pager->crypto_start ? 0 :
 +				    (unsigned int)MIN(pager->crypto_start - pos, 4096);
 +				unsigned int end = pos >= pager->crypto_end ? 0 :
 +				    (unsigned int)MIN(pager->crypto_end - pos, 4096);
-+				ret = linux64_pac_hint_page((const void *)(src_vaddr + offset_in_page),
++				ret = linux64_pac_identity_page((const void *)(src_vaddr + offset_in_page),
 +				    (void *)(dst_vaddr + offset_in_page), first, &end);
 +				continue;
 +			}
  			if (offset + cur_offset + offset_in_page <
  			    pager->crypto_start ||
  			    offset + cur_offset + offset_in_page >=
-@@ -1491,6 +1502,20 @@
+@@ -1121,6 +1132,8 @@
+ 	if (!queue_end(&apple_protect_pager_queue,
+ 	    (queue_entry_t) pager2)) {
+ 		/* we lost the race, down with the loser... */
++		/* LINUX64: the caller releases a reference, also on the winner's pager */
++		os_ref_retain_locked_raw(&pager2->ap_pgr_hdr_ref, NULL);
+ 		lck_mtx_unlock(&apple_protect_pager_lock);
+ 		vm_object_deallocate(pager->backing_object);
+ 		pager->backing_object = VM_OBJECT_NULL;
+@@ -1491,6 +1504,20 @@
  	}
  }
  
 +/* Only instruction words inside the Mach-O section are translated. */
 +int
-+linux64_pac_hint_page(const void *src, void *dst, unsigned long long first, void *limit)
++linux64_pac_identity_page(const void *src, void *dst, unsigned long long first, void *limit)
 +{
 +	const uint32_t *input = src;
 +	uint32_t *output = dst;
 +	unsigned int end = *(const unsigned int *)limit;
 +	memcpy(dst, src, 4096);
 +	for (unsigned int off = (unsigned int)first; off < end; off += 4) {
-+		output[off / 4] = linux64_pac_hint_register(input[off / 4]);
++		output[off / 4] = linux64_pac_identity_load(linux64_pac_identity(input[off / 4]));
 +	}
 +	return 0;
 +}
@@ -87,7 +106,7 @@
 +				return LOAD_BADMACHO;
 +			}
 +			uint64_t start = vm_offset + (sec->addr - scp->vmaddr);
-+			struct pager_crypt_info info = { .page_decrypt = linux64_pac_hint_page };
++			struct pager_crypt_info info = { .page_decrypt = linux64_pac_identity_page };
 +			if (vm_map_apple_protected(map, start, start + sec->size, (vm_object_offset_t)-1,
 +			    &info, CRYPTID_APP_ENCRYPTION) != KERN_SUCCESS) {
 +				return LOAD_FAILURE;

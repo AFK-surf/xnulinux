@@ -2425,6 +2425,11 @@ static int rewrite_kernel_pac(const struct xnu_image *im)
 		const struct fileset_entry_lc *fe = (const void *)l;
 		if (fe->fileoff > im->file_size || im->file_size - fe->fileoff < sizeof(*mh))
 			return -8;
+		/* corecrypto measures its own text at start, so it keeps its bytes */
+		if (fe->entry_id < fe->cmdsize &&
+		    x_str_bounded_eq((const char *)fe + fe->entry_id, fe->cmdsize - fe->entry_id,
+				     "com.apple.kec.corecrypto"))
+			continue;
 		int err = patch_macho_sections(im, (const void *)(im->file + fe->fileoff),
 					       0, 0, 0, 0, 0, 0, 1);
 		if (err)

@@ -102,7 +102,11 @@ int fki_pac_emulate_user(struct fki_utcb_regs *regs, unsigned int insn, fki_u64 
 int fki_pac_prepare_user_page(const void *source, void *shadow, void *original);
 void fki_pac_forget_user_page(const void *shadow);
 int fki_pac_user_instruction(const void *shadow, fki_u64 user_pc, unsigned int *insn);
-/* Rewrite writable foreign text before publishing it for execution. Metadata lasts until fault unregister. */
+/*
+ * Rewrite writable foreign text before publishing it for execution: PAC instructions become what they do to unsigned
+ * pointers, and the few without an equivalent trap. Metadata lasts until fault unregister. Text that must keep its bytes
+ * can be left alone: its PAC instructions are undefined to the CPU and are emulated where they trap.
+ */
 int fki_pac_rewrite_text(void *text, unsigned long size, unsigned int va_bits,
 			 int tbi_instruction, int tbi_data);
 fki_u64 fki_counter_frequency(void);

@@ -41,7 +41,7 @@
 
 static bool soft_pac;
 module_param(soft_pac, bool, 0444);
-MODULE_PARM_DESC(soft_pac, "Emulate PAC on hosts without hardware support");
+MODULE_PARM_DESC(soft_pac, "Run PAC code on hosts without the hardware: pointers are neither signed nor checked");
 
 unsigned long fki_caps(void)
 {
@@ -241,10 +241,7 @@ static int fki_pac_execute(struct pac_execution *state, unsigned int insn)
 	state->keys[PAC_DA] = (struct pac_key){keys->da[0], keys->da[1]};
 	state->keys[PAC_DB] = (struct pac_key){keys->db[0], keys->db[1]};
 	state->keys[PAC_GA] = (struct pac_key){keys->ga[0], keys->ga[1]};
-	state->disabled_keys = (!(keys->sctlr_en & SCTLR_ELx_ENIA) << PAC_IA) |
-			       (!(keys->sctlr_en & SCTLR_ELx_ENIB) << PAC_IB) |
-			       (!(keys->sctlr_en & SCTLR_ELx_ENDA) << PAC_DA) |
-			       (!(keys->sctlr_en & SCTLR_ELx_ENDB) << PAC_DB);
+	state->disabled_keys = PAC_UNSIGNED_KEYS;
 
 	result = pac_execute(state, insn);
 	if (result == PAC_EXECUTED)
@@ -524,12 +521,12 @@ int fki_pac_rewrite_text(void *text, unsigned long size, unsigned int va_bits,
 		u32 insn = words[i];
 		enum pac_kind kind = pac_decode(insn);
 
-		if (kind == PAC_NONE)
-			continue;
 		if (kind == PAC_LOAD || kind == PAC_EXCEPTION_RETURN) {
 			error = -EOPNOTSUPP;
 			break;
 		}
+		if (!pac_needs_trap(insn))
+			continue;
 		error = xa_insert(&fki_pac_text, (start >> 2) + i,
 				  xa_mk_value(format | insn), GFP_KERNEL);
 		if (error)
@@ -538,15 +535,14 @@ int fki_pac_rewrite_text(void *text, unsigned long size, unsigned int va_bits,
 	if (error) {
 		while (i > 0) {
 			--i;
-			if (pac_decode(words[i]) != PAC_NONE)
+			if (pac_needs_trap(words[i]))
 				xa_erase(&fki_pac_text, (start >> 2) + i);
 		}
 		goto out;
 	}
 
 	for (i = 0; i < count; ++i)
-		if (pac_decode(words[i]) != PAC_NONE)
-			words[i] = FKI_PAC_BRK;
+		words[i] = pac_needs_trap(words[i]) ? FKI_PAC_BRK : pac_plain(words[i]);
 	flush_icache_range(start, start + size);
 out:
 	mutex_unlock(&fki_pac_text_lock);
@@ -583,6 +579,13 @@ static int fki_die_pre(struct kprobe *p, struct pt_regs *kregs)
 			}
 			goto handled;
 		}
+	}
+	if (ESR_ELx_EC(esr) == ESR_ELx_EC_UNKNOWN) {	/* PAC in text that must keep its bytes (corecrypto's) */
+		u32 insn;
+
+		if (!copy_from_kernel_nofault(&insn, (void *)instruction_pointer(regs), sizeof(insn)) &&
+		    pac_decode(insn) != PAC_NONE && !fki_pac_emulate_regs(regs, insn, 48, 0, 0))
+			goto handled;
 	}
 	if (h(0, esr, regs))
 		return 0;

@@ -26,6 +26,12 @@ struct pac_execution {
     struct pac_memory_access memory;
 };
 
+/*
+ * Pointers stay unsigned, the kernel's as well as the user's: the host CPU executes PAC hints as NOPs, so a key that
+ * signed or checked in the instructions that do trap would reject every return address a hint left alone. PACGA gives 0.
+ */
+#define PAC_UNSIGNED_KEYS ((1U << PAC_IA) | (1U << PAC_IB) | (1U << PAC_DA) | (1U << PAC_DB) | (1U << PAC_GA))
+
 /* TTBR0 pointer formats follow the guest TCR_EL1 saved on the world switch. */
 static inline void pac_user_address_format(struct pac_execution *state, uint64_t tcr)
 {
@@ -133,8 +139,9 @@ static inline enum pac_result pac_execute(struct pac_execution *state,
     case PAC_GENERIC:
         if (rd != 31) {
             unsigned int rm = (insn >> 16) & 31;
-            state->x[rd] = pac_hash(pac_read_reg(state, rn, false),
-                pac_read_reg(state, rm, true), state->keys[PAC_GA]) &
+            state->x[rd] = state->disabled_keys & (1U << PAC_GA) ? 0 :
+                pac_hash(pac_read_reg(state, rn, false),
+                    pac_read_reg(state, rm, true), state->keys[PAC_GA]) &
                 UINT64_C(0xffffffff00000000);
         }
         state->pc += 4;

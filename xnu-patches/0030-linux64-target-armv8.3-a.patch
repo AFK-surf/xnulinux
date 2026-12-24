@@ -1,3 +1,9 @@
+From: xnulinux
+Subject: [PATCH] linux64: build the kernel for ARMv8.3-A
+
+Apple's targets allow the compiler instructions that an ARMv8.2 host CPU does not have. ARMv8.3-A keeps the PAC
+instructions, which xnu.ko rewrites on such a CPU.
+---
 diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
 index c3969ff..d530cf0 100644
 --- a/makedefs/MakeInc.def
