@@ -68,6 +68,9 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
   sampler. Without it the light pass has no pipeline and the picture is black.
 - WebKit's WebGPU makes each bind group's layout from a list of arguments (`newArgumentEncoderWithArguments:`), not from
   a function. Metal's own `_MTLDevice` answers nil there, and every pipeline that binds something then fails.
+- WebKit draws WebGPU's render bundles through indirect command buffers, which its shaders write as well. Without
+  `newIndirectCommandBufferWithDescriptor:maxCommandCount:options:` the page loses its device. The bridge gives
+  metal2vulkan's (`src/xnu-m2v-bridge/src/indirect.rs`), for draws, indexed draws and compute dispatches.
 - A program can bind only what the pipeline's reflection lists (Blender does), and draws nothing without one.
   metal2vulkan knows what each function binds; the bridge gives it as JSON whose keys are the names of Metal's
   properties, and `XnuCpuMetalReflection.h` sets them on objects of Metal's classes.

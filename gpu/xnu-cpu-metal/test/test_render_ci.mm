@@ -806,6 +806,117 @@ static int run_argument_sampler_test(id<MTLDevice> dev, NSString *metallibPath, 
     return ok ? 0 : 1;
 }
 
+// Commands of an indirect command buffer: the CPU writes one, a kernel another, a blit resets the first.
+// WebKit draws WebGPU's render bundles so.
+static int run_indirect_commands_test(id<MTLDevice> dev, NSString *metallibPath) {
+    printf("\n=== Indirect command buffers ===\n");
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:metallibPath] error:&err];
+    id<MTLCommandQueue> queue = [dev newCommandQueue];
+    MTLRenderPipelineDescriptor *rpd = [MTLRenderPipelineDescriptor new];
+    rpd.vertexFunction = [lib newFunctionWithName:@"given_vertex"];
+    rpd.fragmentFunction = [lib newFunctionWithName:@"tri_fragment"];
+    rpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    rpd.supportIndirectCommandBuffers = YES;
+    id<MTLRenderPipelineState> draw = [dev newRenderPipelineStateWithDescriptor:rpd error:&err];
+    id<MTLFunction> encode = [lib newFunctionWithName:@"encode_draw"];
+    id<MTLComputePipelineState> encodePso = [dev newComputePipelineStateWithFunction:encode error:&err];
+    MTLComputePipelineDescriptor *cpd = [MTLComputePipelineDescriptor new];
+    cpd.computeFunction = [lib newFunctionWithName:@"indirect_fill"];
+    cpd.supportIndirectCommandBuffers = YES;
+    id<MTLComputePipelineState> fill = [dev newComputePipelineStateWithDescriptor:cpd options:MTLPipelineOptionNone reflection:nil error:&err];
+    if (!draw || !encodePso || !fill) { printf("Indirect commands: no pipeline: %s\n", err.localizedDescription.UTF8String); return 1; }
+
+    // Two triangles, one over the left half of the target and one over the right
+    const float corners[6][4] = {{-3, -1, 0, 1}, {0, -1, 0, 1}, {0, 5, 0, 1}, {3, -1, 0, 1}, {0, -1, 0, 1}, {0, 5, 0, 1}};
+    const uint16_t indices[3] = {0, 1, 2};
+    id<MTLBuffer> vertices = [dev newBufferWithBytes:corners length:sizeof(corners) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> index = [dev newBufferWithBytes:indices length:sizeof(indices) options:MTLResourceStorageModeShared];
+    MTLIndirectCommandBufferDescriptor *d = [MTLIndirectCommandBufferDescriptor new];
+    d.commandTypes = MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed;
+    d.inheritPipelineState = NO;
+    d.inheritBuffers = NO;
+    d.maxVertexBufferBindCount = 1;
+    id<MTLIndirectCommandBuffer> icb = [dev newIndirectCommandBufferWithDescriptor:d maxCommandCount:2 options:MTLResourceStorageModeShared];
+    if (icb.size != 2) { printf("Indirect commands verdict: FAIL (no buffer)\n"); return 1; }
+    id<MTLIndirectRenderCommand> first = [icb indirectRenderCommandAtIndex:0];
+    [first setRenderPipelineState:draw];
+    [first setVertexBuffer:vertices offset:0 atIndex:0];
+    [first drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16 indexBuffer:index
+               indexBufferOffset:0 instanceCount:1 baseVertex:0 baseInstance:0];
+    [[icb indirectRenderCommandAtIndex:1] setRenderPipelineState:draw];
+    id<MTLArgumentEncoder> args = [encode newArgumentEncoderWithBufferIndex:0];
+    id<MTLBuffer> table = [dev newBufferWithLength:args.encodedLength options:MTLResourceStorageModeShared];
+    [args setArgumentBuffer:table offset:0];
+    [args setIndirectCommandBuffer:icb atIndex:0];
+
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:8 height:8 mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget;
+    int seen[2] = {0, 0};
+    for (int pass = 0; pass < 2; pass++) {
+        id<MTLTexture> target = [dev newTextureWithDescriptor:td];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        if (pass == 0) {
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:encodePso];
+            [enc setBuffer:table offset:0 atIndex:0];
+            [enc setBuffer:vertices offset:3 * sizeof(corners[0]) atIndex:1];
+            [enc useResource:icb usage:MTLResourceUsageWrite];
+            [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            [enc endEncoding];
+        } else {
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit resetCommandsInBuffer:icb withRange:NSMakeRange(0, 1)];
+            [blit endEncoding];
+        }
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = target;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        [enc useResource:vertices usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+        [enc useResource:index usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+        [enc executeCommandsInBuffer:icb withRange:NSMakeRange(0, 2)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        uint8_t px[8 * 8 * 4];
+        [target getBytes:px bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+        seen[pass] = (px[4 * 32 + 4 * 1] ? 1 : 0) | (px[4 * 32 + 4 * 6] ? 2 : 0);
+    }
+
+    d = [MTLIndirectCommandBufferDescriptor new];
+    d.commandTypes = MTLIndirectCommandTypeConcurrentDispatchThreads;
+    d.inheritPipelineState = NO;
+    d.inheritBuffers = NO;
+    d.maxKernelBufferBindCount = 2;
+    icb = [dev newIndirectCommandBufferWithDescriptor:d maxCommandCount:2 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> out = [dev newBufferWithLength:512 options:MTLResourceStorageModeShared];
+    const uint32_t start[2] = {100, 200}; // the second at an offset
+    id<MTLBuffer> values = [dev newBufferWithLength:512 options:MTLResourceStorageModeShared];
+    for (int i = 0; i < 2; i++) {
+        memcpy((uint8_t *)values.contents + 256 * i, &start[i], 4);
+        id<MTLIndirectComputeCommand> c = [icb indirectComputeCommandAtIndex:i];
+        [c setComputePipelineState:fill];
+        [c setKernelBuffer:out offset:256 * i atIndex:0];
+        [c setKernelBuffer:values offset:256 * i atIndex:1];
+        [c concurrentDispatchThreads:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
+    }
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc useResource:out usage:MTLResourceUsageWrite];
+    [enc useResource:values usage:MTLResourceUsageRead];
+    [enc executeCommandsInBuffer:icb withRange:NSMakeRange(0, 2)];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    const uint32_t *got = (const uint32_t *)out.contents;
+    bool ok = seen[0] == 3 && seen[1] == 2 && got[0] == 100 && got[3] == 103 && got[64] == 200 && got[67] == 203;
+    printf("Indirect commands verdict: %s (halves drawn %d, then %d; %u %u %u %u)\n", ok ? "PASS" : "FAIL", seen[0], seen[1],
+           got[0], got[3], got[64], got[67]);
+    return ok ? 0 : 1;
+}
+
 // A pipeline says what its functions bind. Blender binds nothing else.
 static int run_reflection_test(id<MTLDevice> dev, NSString *metallibPath) {
     printf("\n=== Reflection ===\n");
@@ -956,8 +1067,9 @@ int main(int argc, const char **argv) {
         int rc7 = run_long_line_test(dev, [NSString stringWithUTF8String:argv[2]]);
         int rc8 = run_argument_sampler_test(dev, [NSString stringWithUTF8String:argv[2]], false);
         int rc9 = run_argument_sampler_test(dev, [NSString stringWithUTF8String:argv[2]], true);
+        int rc10 = run_indirect_commands_test(dev, [NSString stringWithUTF8String:argv[2]]);
         // (the comparison with the Mac's own GPU is not this device's business under the sandbox)
         int rc2 = noWrite ? 0 : run_coreimage_blur_test(dev);
-        return (rc1 == 0 && rc2 == 0 && rc3 == 0 && rc4 == 0 && rc5 == 0 && rc6 == 0 && rc7 == 0 && rc8 == 0 && rc9 == 0) ? 0 : 1;
+        return (rc1 == 0 && rc2 == 0 && rc3 == 0 && rc4 == 0 && rc5 == 0 && rc6 == 0 && rc7 == 0 && rc8 == 0 && rc9 == 0 && rc10 == 0) ? 0 : 1;
     }
 }

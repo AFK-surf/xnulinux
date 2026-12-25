@@ -111,3 +111,14 @@ kernel void argument_samplers(texture2d<float> a [[texture(0)]], texture2d<float
     out[2] = wrapped.texture->sample(*wrapped.samp, float2(1.25, 0.5)).x;
     out[3] = b.sample(s.samplers[0], float2(0.4, 0.5)).x;
 }
+
+// A kernel writes a draw into an indirect command buffer
+struct IndirectCommands { command_buffer commands [[id(0)]]; };
+kernel void encode_draw(constant IndirectCommands &icb [[buffer(0)]], const device float4 *corners [[buffer(1)]]) {
+    render_command draw(icb.commands, 1);
+    draw.set_vertex_buffer(corners, 0);
+    draw.draw_primitives(primitive_type::triangle, 0, 3, 1, 0);
+}
+kernel void indirect_fill(device uint *out [[buffer(0)]], constant uint &value [[buffer(1)]], uint i [[thread_position_in_grid]]) {
+    out[i] = value + i;
+}

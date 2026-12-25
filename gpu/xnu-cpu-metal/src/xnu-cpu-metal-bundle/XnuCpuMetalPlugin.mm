@@ -1237,6 +1237,7 @@ static void xcmExtractConstants(MTLFunctionConstantValues *constantValues,
 @public
     Xm2vComputePipeline *_handle;
     id _device;
+    BOOL _indirect;
 }
 - (instancetype)initWithHandle:(Xm2vComputePipeline *)h device:(id)dev;
 @end
@@ -1251,13 +1252,14 @@ static void xcmExtractConstants(MTLFunctionConstantValues *constantValues,
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return _handle ? (NSUInteger)xm2v_compute_pipeline_max_threads(_handle) : 64; }
 - (NSUInteger)threadExecutionWidth { return _handle ? (NSUInteger)xm2v_compute_pipeline_thread_width(_handle) : 4; }
 - (NSUInteger)staticThreadgroupMemoryLength { return _handle ? (NSUInteger)xm2v_compute_pipeline_static_tg_mem(_handle) : 0; }
-- (BOOL)supportIndirectCommandBuffers { return NO; }
+- (BOOL)supportIndirectCommandBuffers { return _indirect; }
 @end
 
 @interface XcmRenderPipeline : XcmObject {
 @public
     Xm2vRenderPipeline *_handle;
     id _device;
+    BOOL _indirect;
     NSString *_vName;
     NSString *_fName;
     BOOL _blendEnabled;
@@ -1273,7 +1275,7 @@ static void xcmExtractConstants(MTLFunctionConstantValues *constantValues,
 }
 - (void)dealloc { if (_handle) { xm2v_render_pipeline_release(_handle); _handle = nullptr; } }
 - (id<MTLDevice>)device { return _device; }
-- (BOOL)supportIndirectCommandBuffers { return NO; }
+- (BOOL)supportIndirectCommandBuffers { return _indirect; }
 @end
 
 @interface XcmSampler : XcmObject {
@@ -1295,6 +1297,8 @@ static void xcmExtractConstants(MTLFunctionConstantValues *constantValues,
     return rid;
 }
 @end
+
+#include "XnuCpuMetalIndirect.h"
 
 @implementation XcmArgumentEncoder
 - (instancetype)initWithHandle:(Xm2vArgumentEncoder *)h device:(id)dev {
@@ -1373,6 +1377,15 @@ static void xcmExtractConstants(MTLFunctionConstantValues *constantValues,
 - (void)setRenderPipelineStates:(const id<MTLRenderPipelineState> *)pipelines withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; i++)
         [self setRenderPipelineState:pipelines[i] atIndex:range.location + i];
+}
+- (void)setIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)icb atIndex:(NSUInteger)index {
+    if (!_handle) return;
+    Xm2vIndirect *h = [(id)icb isKindOfClass:[XcmIndirectCommandBuffer class]] ? ((XcmIndirectCommandBuffer *)icb)->_handle : nullptr;
+    if (!xm2v_argument_encoder_set_indirect(_handle, h, (uint32_t)index)) xcmIndirectFailed("in an argument buffer");
+}
+- (void)setIndirectCommandBuffers:(const id<MTLIndirectCommandBuffer> *)icbs withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; i++)
+        [self setIndirectCommandBuffer:icbs[i] atIndex:range.location + i];
 }
 - (void *)constantDataAtIndex:(NSUInteger)index {
     return _handle ? xm2v_argument_encoder_constant_data(_handle, (uint32_t)index) : nullptr;
@@ -1681,7 +1694,21 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
         if (usage & (MTLResourceUsageRead | MTLResourceUsageSample)) [xt syncFromIOSurfaceIfNeeded];
         if ((usage & MTLResourceUsageWrite) && xt->_iosurface) [_cmdBuf markDirtyIOSurfaceTexture:xt];
         xm2v_compute_encoder_use_texture(_handle, xt->_handle, (uint64_t)usage);
+    } else if ([resource isKindOfClass:[XcmIndirectCommandBuffer class]]) {
+        xm2v_compute_encoder_use_indirect(_handle, ((XcmIndirectCommandBuffer *)resource)->_handle, (uint64_t)usage);
     }
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb withRange:(NSRange)range {
+    if (!_handle || ![(id)icb isKindOfClass:[XcmIndirectCommandBuffer class]]) return;
+    [_cmdBuf retainResource:icb];
+    if (!xm2v_compute_encoder_execute(_handle, ((XcmIndirectCommandBuffer *)icb)->_handle, range.location, range.length))
+        xcmIndirectFailed("executeCommandsInBuffer");
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb indirectBuffer:(id<MTLBuffer>)ranges indirectBufferOffset:(NSUInteger)offset {
+    if (!_handle || ![(id)icb isKindOfClass:[XcmIndirectCommandBuffer class]]) return;
+    [_cmdBuf retainResource:icb]; [_cmdBuf retainResource:ranges];
+    if (!xm2v_compute_encoder_execute_indirect(_handle, ((XcmIndirectCommandBuffer *)icb)->_handle, xcmBufferHandle(ranges), offset))
+        xcmIndirectFailed("executeCommandsInBuffer(indirect)");
 }
 - (void)useResources:(const id<MTLResource> *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage {
     for (NSUInteger i = 0; i < count; i++)
@@ -2020,7 +2047,21 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
         if (u & (MTLResourceUsageRead | MTLResourceUsageSample)) [xt syncFromIOSurfaceIfNeeded];
         if ((u & MTLResourceUsageWrite) && xt->_iosurface) [_cmdBuf markDirtyIOSurfaceTexture:xt];
         xm2v_render_encoder_use_texture(_handle, xt->_handle, (uint64_t)u, (uint64_t)st);
+    } else if ([r isKindOfClass:[XcmIndirectCommandBuffer class]]) {
+        xm2v_render_encoder_use_indirect(_handle, ((XcmIndirectCommandBuffer *)r)->_handle, (uint64_t)u, (uint64_t)st);
     }
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb withRange:(NSRange)range {
+    if (!_handle || ![(id)icb isKindOfClass:[XcmIndirectCommandBuffer class]]) return;
+    [_cmdBuf retainResource:icb];
+    if (!xm2v_render_encoder_execute(_handle, ((XcmIndirectCommandBuffer *)icb)->_handle, range.location, range.length))
+        xcmIndirectFailed("executeCommandsInBuffer");
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb indirectBuffer:(id<MTLBuffer>)ranges indirectBufferOffset:(NSUInteger)offset {
+    if (!_handle || ![(id)icb isKindOfClass:[XcmIndirectCommandBuffer class]]) return;
+    [_cmdBuf retainResource:icb]; [_cmdBuf retainResource:ranges];
+    if (!xm2v_render_encoder_execute_indirect(_handle, ((XcmIndirectCommandBuffer *)icb)->_handle, xcmBufferHandle(ranges), offset))
+        xcmIndirectFailed("executeCommandsInBuffer(indirect)");
 }
 - (void)useResource:(id<MTLResource>)r usage:(MTLResourceUsage)u {
     [self useResource:r usage:u stages:(MTLRenderStageVertex | MTLRenderStageFragment)];
@@ -2225,6 +2266,22 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
         sliceCount, levelCount);
 }
 // Hints about who reads a texture next: the contents stay what they are
+- (void)resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)icb withRange:(NSRange)range {
+    if (!_handle || ![(id)icb isKindOfClass:[XcmIndirectCommandBuffer class]]) return;
+    [_cmdBuf retainResource:icb];
+    if (!xm2v_blit_encoder_reset_indirect(_handle, ((XcmIndirectCommandBuffer *)icb)->_handle, range.location, range.length))
+        xcmIndirectFailed("resetCommandsInBuffer");
+}
+- (void)copyIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)source sourceRange:(NSRange)range
+                      destination:(id<MTLIndirectCommandBuffer>)destination destinationIndex:(NSUInteger)index {
+    if (!_handle || ![(id)source isKindOfClass:[XcmIndirectCommandBuffer class]] ||
+        ![(id)destination isKindOfClass:[XcmIndirectCommandBuffer class]]) return;
+    [_cmdBuf retainResource:source]; [_cmdBuf retainResource:destination];
+    if (!xm2v_blit_encoder_copy_indirect(_handle, ((XcmIndirectCommandBuffer *)source)->_handle, range.location, range.length,
+                                         ((XcmIndirectCommandBuffer *)destination)->_handle, index))
+        xcmIndirectFailed("copyIndirectCommandBuffer");
+}
+- (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)icb withRange:(NSRange)range { (void)icb; (void)range; }
 - (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture {
     if (!_handle || !texture || ![(id)texture isKindOfClass:[XcmTexture class]]) return;
     [_cmdBuf retainResource:texture];
@@ -2832,6 +2889,7 @@ static id xcmDev_newSharedEventOpts(id self, SEL, NSUInteger) NS_RETURNS_RETAINE
 static id xcmDev_newSharedEventWithHandle(id self, SEL, MTLSharedEventHandle *) NS_RETURNS_RETAINED;
 static id xcmDev_newArgumentEncoder(id self, SEL, NSArray<MTLArgumentDescriptor *> *) NS_RETURNS_RETAINED;
 static id xcmDev_newFence(id self, SEL) NS_RETURNS_RETAINED;
+static id xcmDev_newIndirectCommandBuffer(id self, SEL, MTLIndirectCommandBufferDescriptor *, NSUInteger, MTLResourceOptions) NS_RETURNS_RETAINED;
 static id xcmDev_newHeap(id self, SEL, MTLHeapDescriptor *) NS_RETURNS_RETAINED;
 
 static id xcmDev_newCommandQueue(id self, SEL) {
@@ -3538,12 +3596,13 @@ static id xcmDev_newComputePSODesc(id self, SEL, MTLComputePipelineDescriptor *d
     }
     std::vector<Xm2vFunction *> pubLinked, privLinked;
     xcmCollectLinkedFunctions(desc.linkedFunctions, pubLinked, privLinked);
-    Xm2vComputePipeline *pso = (pubLinked.empty() && privLinked.empty())
+    Xm2vComputePipeline *pso = (pubLinked.empty() && privLinked.empty() && !desc.supportIndirectCommandBuffers)
         ? xm2v_compute_pipeline_new(gXm2vDevice, ((XcmFunction *)desc.computeFunction)->_handle)
         : xm2v_compute_pipeline_new_with_linked(
               gXm2vDevice, ((XcmFunction *)desc.computeFunction)->_handle,
               pubLinked.empty() ? nullptr : pubLinked.data(), (uint32_t)pubLinked.size(),
-              privLinked.empty() ? nullptr : privLinked.data(), (uint32_t)privLinked.size());
+              privLinked.empty() ? nullptr : privLinked.data(), (uint32_t)privLinked.size(),
+              desc.supportIndirectCommandBuffers);
     if (!pso) {
         static int sCpsoDescFailLogs = 0;
         if (sCpsoDescFailLogs < 20) {
@@ -3561,7 +3620,8 @@ static id xcmDev_newComputePSODesc(id self, SEL, MTLComputePipelineDescriptor *d
         if (error) *error = xcmError(MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure, "Compute PSO failed");
         return nil;
     }
-    id made = [[XcmComputePipeline alloc] initWithHandle:pso device:self];
+    XcmComputePipeline *made = [[XcmComputePipeline alloc] initWithHandle:pso device:self];
+    made->_indirect = desc.supportIndirectCommandBuffers;
     xcmComputeReflection(made, opts, refl);
     return made;
 }
@@ -3612,6 +3672,7 @@ static id xcmDev_newRenderPSO(id self, SEL, MTLRenderPipelineDescriptor *desc, N
     rd.alpha_to_one = desc.isAlphaToOneEnabled;
     rd.rasterization_enabled = desc.isRasterizationEnabled;
     rd.input_primitive_topology = (uint64_t)desc.inputPrimitiveTopology;
+    rd.support_indirect_command_buffers = desc.supportIndirectCommandBuffers;
     std::vector<Xm2vVertexAttribute> vattrs;
     std::vector<Xm2vVertexLayout> vlayouts;
     if (MTLVertexDescriptor *vd = desc.vertexDescriptor) {
@@ -3775,6 +3836,7 @@ static id xcmDev_newRenderPSO(id self, SEL, MTLRenderPipelineDescriptor *desc, N
     }
     XcmRenderPipeline *rp = [[XcmRenderPipeline alloc] initWithHandle:pso device:self];
     if (rp) {
+        rp->_indirect = desc.supportIndirectCommandBuffers;
         rp->_vName = [desc.vertexFunction.name copy];
         rp->_fName = [desc.fragmentFunction.name copy];
         rp->_blendEnabled = rd.color_attachments[0].blending_enabled ? YES : NO;
@@ -3872,6 +3934,35 @@ static id xcmDev_newHeap(id self, SEL, MTLHeapDescriptor *desc) {
     if (!desc) return nil;
     return [[XcmHeap alloc] initWithDevice:self descriptor:desc];
 }
+static id xcmDev_newIndirectCommandBuffer(id self, SEL, MTLIndirectCommandBufferDescriptor *d, NSUInteger count,
+                                          MTLResourceOptions options) {
+    if (!gXm2vDevice || !d) return nil;
+    const MTLIndirectCommandType known = MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed |
+                                         MTLIndirectCommandTypeConcurrentDispatch | MTLIndirectCommandTypeConcurrentDispatchThreads;
+    if (d.commandTypes & ~known) {
+        os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: an indirect command buffer of patches or meshes (types 0x%lx) is not supported",
+                     (unsigned long)d.commandTypes);
+        return nil;
+    }
+    Xm2vIndirectDesc desc = {
+        .command_types = d.commandTypes,
+        .max_vertex_buffers = (uint32_t)d.maxVertexBufferBindCount,
+        .max_fragment_buffers = (uint32_t)d.maxFragmentBufferBindCount,
+        .max_kernel_buffers = (uint32_t)d.maxKernelBufferBindCount,
+        .max_kernel_threadgroup_memory = (uint32_t)d.maxKernelThreadgroupMemoryBindCount,
+        .inherit_pipeline_state = (bool)d.inheritPipelineState,
+        .inherit_buffers = (bool)d.inheritBuffers,
+        .dynamic_stride = (bool)d.supportDynamicAttributeStride,
+    };
+    Xm2vIndirect *h = xm2v_indirect_new(gXm2vDevice, &desc, count, options);
+    if (!h) { xcmIndirectFailed("creation"); return nil; }
+    XcmIndirectCommandBuffer *icb = [XcmIndirectCommandBuffer new];
+    icb->_handle = h;
+    icb->_device = self;
+    icb->_options = options;
+    icb->_purgeable = MTLPurgeableStateNonVolatile;
+    return icb;
+}
 static MTLSizeAndAlign xcmDev_heapTexSizeAndAlign(id, SEL, MTLTextureDescriptor *desc) {
     NSUInteger w = desc ? MAX(1ul, desc.width) : 1;
     NSUInteger h = desc ? MAX(1ul, desc.height) : 1;
@@ -3923,7 +4014,6 @@ static id xcmDev_nil1(id, SEL, id) { return nil; }
 static id xcmDev_nilPtr1(id, SEL, void *) { return nil; }
 static id xcmDev_nil2(id, SEL, id, BOOL) { return nil; }
 static id xcmDev_nilResGrp(id, SEL, const id *, NSUInteger) { return nil; }
-static id xcmDev_nilICB(id, SEL, id, NSUInteger, MTLResourceOptions) { return nil; }
 static id xcmDev_nilTexNoCopy(id, SEL, void *, NSUInteger, id, id) { return nil; }
 static BOOL xcmDev_noMapSample(id, SEL, void *, NSUInteger, NSUInteger) { return NO; }
 static id xcmDev_newTilePSO(id, SEL, id, NSError **error) {
@@ -4029,7 +4119,7 @@ static Class createBackendDeviceClass(void) {
             {"unmapShaderSampleBuffer", (IMP)xcmDev_noop, "v16@0:8"},
             {"newBufferWithDescriptor:", (IMP)xcmDev_newBufferWithDescriptor, "@24@0:8@16"},
             {"newBufferWithIOSurface:", (IMP)xcmDev_nilPtr1, "@24@0:8^{__IOSurface=}16"},
-            {"newIndirectCommandBufferWithDescriptor:maxCount:options:", (IMP)xcmDev_nilICB, "@40@0:8@16Q24Q32"},
+            {"newIndirectCommandBufferWithDescriptor:maxCommandCount:options:", (IMP)xcmDev_newIndirectCommandBuffer, "@40@0:8@16Q24Q32"},
             {"newIndirectComputeCommandEncoderWithBuffer:", (IMP)xcmDev_nil1, "@24@0:8@16"},
             {"newIndirectRenderCommandEncoderWithBuffer:", (IMP)xcmDev_nil1, "@24@0:8@16"},
             {"newRenderPipelineStateWithTileDescriptor:error:", (IMP)xcmDev_newTilePSO, "@32@0:8@16^@24"},

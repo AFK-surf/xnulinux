@@ -29,6 +29,9 @@ typedef struct Xm2vSharedEvent Xm2vSharedEvent;
 typedef struct Xm2vSharedEventHandle Xm2vSharedEventHandle;
 typedef struct Xm2vFence Xm2vFence;
 typedef struct Xm2vArgumentEncoder Xm2vArgumentEncoder;
+typedef struct Xm2vIndirect Xm2vIndirect;
+typedef struct Xm2vIndirectRenderCommand Xm2vIndirectRenderCommand;
+typedef struct Xm2vIndirectComputeCommand Xm2vIndirectComputeCommand;
 
 typedef void (*Xm2vDeallocatorFn)(void *ptr, uint64_t length, void *ctx);
 typedef void (*Xm2vSharedEventNotifyFn)(void *ctx, uint64_t value);
@@ -87,6 +90,7 @@ typedef struct Xm2vRenderPipelineDesc {
     bool alpha_to_coverage;
     bool alpha_to_one;
     bool rasterization_enabled;
+    bool support_indirect_command_buffers;
     uint64_t input_primitive_topology;
     Xm2vFunction *const *vertex_linked_functions;
     uint32_t vertex_linked_function_count;
@@ -294,11 +298,66 @@ bool xm2v_argument_encoder_set_render_pipeline(const Xm2vArgumentEncoder *enc, X
 void *xm2v_argument_encoder_constant_data(const Xm2vArgumentEncoder *enc, uint32_t index);
 Xm2vArgumentEncoder *xm2v_argument_encoder_new_nested(const Xm2vArgumentEncoder *enc, uint32_t index);
 
+/* Indirect command buffers */
+typedef struct Xm2vSize { uint64_t width, height, depth; } Xm2vSize;
+typedef struct Xm2vIndirectDesc {
+    uint64_t command_types;
+    uint32_t max_vertex_buffers;
+    uint32_t max_fragment_buffers;
+    uint32_t max_kernel_buffers;
+    uint32_t max_kernel_threadgroup_memory;
+    bool inherit_pipeline_state;
+    bool inherit_buffers;
+    bool dynamic_stride;
+} Xm2vIndirectDesc;
+
+Xm2vIndirect *xm2v_indirect_new(const Xm2vDevice *dev, const Xm2vIndirectDesc *desc, uint64_t count, uint64_t options);
+void xm2v_indirect_release(Xm2vIndirect *icb);
+uint64_t xm2v_indirect_size(const Xm2vIndirect *icb);
+uint64_t xm2v_indirect_allocated_size(const Xm2vIndirect *icb);
+uint64_t xm2v_indirect_gpu_resource_id(const Xm2vIndirect *icb);
+bool xm2v_indirect_reset(const Xm2vIndirect *icb, uint64_t location, uint64_t length);
+Xm2vIndirectRenderCommand *xm2v_indirect_render_command(const Xm2vIndirect *icb, uint64_t index);
+void xm2v_indirect_render_command_release(Xm2vIndirectRenderCommand *c);
+bool xm2v_indirect_render_set_pipeline(const Xm2vIndirectRenderCommand *c, const Xm2vRenderPipeline *pso);
+bool xm2v_indirect_render_set_vertex_buffer(const Xm2vIndirectRenderCommand *c, const Xm2vBuffer *buf, uint64_t offset, uint32_t index);
+bool xm2v_indirect_render_set_vertex_buffer_stride(const Xm2vIndirectRenderCommand *c, const Xm2vBuffer *buf,
+                                                   uint64_t offset, uint64_t stride, uint32_t index);
+bool xm2v_indirect_render_set_fragment_buffer(const Xm2vIndirectRenderCommand *c, const Xm2vBuffer *buf, uint64_t offset, uint32_t index);
+bool xm2v_indirect_render_draw(const Xm2vIndirectRenderCommand *c, uint64_t prim, uint64_t vertex_start,
+                               uint64_t vertex_count, uint64_t instance_count, uint64_t base_instance);
+bool xm2v_indirect_render_draw_indexed(const Xm2vIndirectRenderCommand *c, uint64_t prim, uint64_t index_count,
+                                       uint64_t index_type, const Xm2vBuffer *index_buf, uint64_t index_offset, uint64_t instance_count, int64_t base_vertex, uint64_t base_instance);
+bool xm2v_indirect_render_set_barrier(const Xm2vIndirectRenderCommand *c, bool on);
+bool xm2v_indirect_render_reset(const Xm2vIndirectRenderCommand *c);
+Xm2vIndirectComputeCommand *xm2v_indirect_compute_command(const Xm2vIndirect *icb, uint64_t index);
+void xm2v_indirect_compute_command_release(Xm2vIndirectComputeCommand *c);
+bool xm2v_indirect_compute_set_pipeline(const Xm2vIndirectComputeCommand *c, const Xm2vComputePipeline *pso);
+bool xm2v_indirect_compute_set_buffer(const Xm2vIndirectComputeCommand *c, const Xm2vBuffer *buf, uint64_t offset, uint32_t index);
+bool xm2v_indirect_compute_set_buffer_stride(const Xm2vIndirectComputeCommand *c, const Xm2vBuffer *buf,
+                                             uint64_t offset, uint64_t stride, uint32_t index);
+bool xm2v_indirect_compute_set_threadgroup_memory(const Xm2vIndirectComputeCommand *c, uint32_t length, uint32_t index);
+bool xm2v_indirect_compute_set_stage_in_region(const Xm2vIndirectComputeCommand *c, uint64_t x, uint64_t y, uint64_t z, Xm2vSize size);
+bool xm2v_indirect_compute_dispatch(const Xm2vIndirectComputeCommand *c, bool threads, Xm2vSize grid, Xm2vSize group);
+bool xm2v_indirect_compute_set_barrier(const Xm2vIndirectComputeCommand *c, bool on);
+bool xm2v_indirect_compute_reset(const Xm2vIndirectComputeCommand *c);
+bool xm2v_render_encoder_execute(Xm2vRenderEncoder *enc, const Xm2vIndirect *icb, uint64_t location, uint64_t length);
+bool xm2v_render_encoder_execute_indirect(Xm2vRenderEncoder *enc, const Xm2vIndirect *icb, const Xm2vBuffer *ranges, uint64_t offset);
+bool xm2v_render_encoder_use_indirect(Xm2vRenderEncoder *enc, const Xm2vIndirect *icb, uint64_t usage, uint64_t stages);
+bool xm2v_compute_encoder_execute(Xm2vComputeEncoder *enc, const Xm2vIndirect *icb, uint64_t location, uint64_t length);
+bool xm2v_compute_encoder_execute_indirect(Xm2vComputeEncoder *enc, const Xm2vIndirect *icb, const Xm2vBuffer *ranges, uint64_t offset);
+bool xm2v_compute_encoder_use_indirect(Xm2vComputeEncoder *enc, const Xm2vIndirect *icb, uint64_t usage);
+bool xm2v_blit_encoder_reset_indirect(Xm2vBlitEncoder *enc, const Xm2vIndirect *icb, uint64_t location, uint64_t length);
+bool xm2v_blit_encoder_copy_indirect(Xm2vBlitEncoder *enc, const Xm2vIndirect *source, uint64_t location,
+                                     uint64_t length, const Xm2vIndirect *destination, uint64_t index);
+bool xm2v_argument_encoder_set_indirect(const Xm2vArgumentEncoder *enc, const Xm2vIndirect *icb, uint32_t index);
+
 /* Pipelines & States */
 Xm2vComputePipeline *xm2v_compute_pipeline_new(Xm2vDevice *dev, Xm2vFunction *fn);
 Xm2vComputePipeline *xm2v_compute_pipeline_new_with_linked(Xm2vDevice *dev, Xm2vFunction *fn,
                                                            Xm2vFunction *const *linked_fns, uint32_t linked_count,
-                                                           Xm2vFunction *const *private_fns, uint32_t private_count);
+                                                           Xm2vFunction *const *private_fns, uint32_t private_count,
+                                                           bool support_indirect_command_buffers);
 void xm2v_compute_pipeline_release(Xm2vComputePipeline *pso);
 /* What the functions bind, as JSON whose keys are Metal's property names (src/reflection.rs); NULL where it is not known.
  * The caller gives it back to xm2v_string_release. */
