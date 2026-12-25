@@ -6,8 +6,12 @@
  * Instructions every Apple Silicon Mac has, so that macOS is compiled with them and never asks, which an Armv8.2 host
  * (Cortex-A78) leaves undefined: FEAT_SHA3, FEAT_SHA512, FEAT_FCMA, FEAT_FHM, FEAT_JSCVT, FEAT_FRINTTS and FEAT_FlagM.
  */
+#ifdef __KERNEL__	/* xnu.ko: linux64_isa_emulate_int only, without floating point */
+#include <linux/types.h>
+#else
 #include <stdbool.h>
 #include <stdint.h>
+#endif
 
 struct linux64_isa_state {
 	uint64_t (*v)[2];		/* V0-V31 */
@@ -107,6 +111,7 @@ linux64_isa_emulate_int(struct linux64_isa_state *s, uint32_t insn)
 	return true;
 }
 
+#ifndef __KERNEL__
 /* FCADD, FCMLA: complex numbers in pairs of lanes. The operands are put in order here and the host adds or multiplies. */
 static inline bool
 linux64_isa_emulate_complex(struct linux64_isa_state *s, uint32_t insn)
@@ -265,4 +270,5 @@ linux64_isa_emulate(struct linux64_isa_state *s, uint32_t insn)
 	return linux64_isa_emulate_int(s, insn) || linux64_isa_emulate_complex(s, insn) ||
 	    linux64_isa_emulate_widen(s, insn) || linux64_isa_emulate_round(s, insn);
 }
+#endif /* !__KERNEL__ */
 #endif

@@ -11,6 +11,8 @@ there after about two minutes; the first login takes about twenty, most of it fo
 
 ![Blender 5.3 on the same host, drawn by the CPU](images/software-pac-blender.jpg)
 
+![Music on the same host, with Apple's FairPlay driver](images/software-pac-music.jpg)
+
 macOS itself still reports `hw.optional.arm.FEAT_PAuth: 1`.
 
 Pointers stay unsigned everywhere, so **this mode has none of arm64e's protection** against forged pointers. Do not run
@@ -39,6 +41,8 @@ The hints (`PACIBSP`, `AUTIBSP`, ...) execute as NOPs on such a CPU. Every other
 macOS is built for the M1, an ARMv8.5 CPU.
 
 - **Instructions.** SHA3, SHA512, FCMA, FHM, FJCVTZS, FRINTTS and FLAGM are emulated in the user's code (patch 0032).
+  In the kernel `xnu.ko` emulates SHA3 and SHA512 with the same code: Apple's `FairPlayIOKit` kext uses `EOR3` without
+  asking the CPU, 131,072 times when it starts. Without that kext `fairplayd` exits, and Music waits for it forever.
 - **16-byte loads in one piece (`FEAT_LSE2`).** `objc_msgSend` reads a cache entry, the method's name and its address, with
   one `LDP`. On a CPU without `FEAT_LSE2` the name can come with an address that is still 0, and the program jumps to 0.
   Patch 0031 rewrites the four lookup functions to look again (`tests/hosted/objc-cache-race.m`). A CPU with PAC and without

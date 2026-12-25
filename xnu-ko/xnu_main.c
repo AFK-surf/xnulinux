@@ -15,6 +15,7 @@
 #include "adt.h"
 #include "world.h"
 #include "../xnu-patches/include/linux64_abi.h"
+#include "../xnu-patches/include/linux64_isa_emulate.h"
 
 static char *image = "xnu/kernel.macho";
 module_param(image, charp, 0444);
@@ -481,6 +482,34 @@ unsigned long xnu_fault_deferred(unsigned long *frame)
 	return (unsigned long)xnu_world_fault_abort;
 }
 
+/*
+ * Apple's kexts are compiled for the M1 as its user space is: FairPlayIOKit's EOR3 (FEAT_SHA3) is undefined on an Armv8.2
+ * host CPU. The vector registers still hold XNU's values here, as Linux's exception entry does not use them.
+ */
+static unsigned long isa_emulated;
+static int xnu_fault_isa(unsigned long pc, void *regs)
+{
+	unsigned int insn = *(const unsigned int *)pc;
+	uint64_t v[32][2];
+	struct linux64_isa_state s = { .v = v };
+
+	if ((insn >> 24) != 0xce)	/* SHA3 and SHA512: vector registers only */
+		return 0;
+#define V4(op, a, b, c, d, off) op " q" #a ", q" #b ", [%0, #" #off "]\n" op " q" #c ", q" #d ", [%0, #" #off " + 32]\n"
+#define V32(op) ".arch_extension simd\n" V4(op, 0, 1, 2, 3, 0) V4(op, 4, 5, 6, 7, 64) V4(op, 8, 9, 10, 11, 128) \
+	V4(op, 12, 13, 14, 15, 192) V4(op, 16, 17, 18, 19, 256) V4(op, 20, 21, 22, 23, 320) \
+	V4(op, 24, 25, 26, 27, 384) V4(op, 28, 29, 30, 31, 448)
+	__asm__ volatile(V32("stp") : : "r"(v) : "memory");
+	if (!linux64_isa_emulate_int(&s, insn))
+		return 0;
+	__asm__ volatile(V32("ldp") : : "r"(v) : "memory");
+#undef V32
+#undef V4
+	fki_regs_set_pc(regs, pc + 4);
+	isa_emulated++;
+	return 1;
+}
+
 static int xnu_fault(unsigned long far, unsigned long esr, void *regs)
 {
 	int c = this_cpu();
@@ -517,6 +546,8 @@ static int xnu_fault(unsigned long far, unsigned long esr, void *regs)
 		fki_regs_set_pc(regs, pc + 4);
 		return 0;
 	}
+	if ((esr >> 26) == 0 && xnu_fault_isa(pc, regs))
+		return 0;
 	if (xnu_kfault_recover) {
 		unsigned long rpc = xnu_kfault_recover(pc, far, esr);
 		if (rpc) {
@@ -1924,10 +1955,11 @@ static int monitor_fn(void *arg)
 			acct_report();
 		if (!xnu_dbg || (lines >= 90 && (++ticks % 10) != 0))
 			continue;
-		char buf[420]; char *p = buf;
+		char buf[480]; char *p = buf;
 		put_str(&p, "xnu: monitor");
 		for (unsigned i = 0; i < sizeof(dec) / sizeof(dec[0]); i++) { put_str(&p, dec[i].name); p = put_dec(p, xnu_dbg[dec[i].i]); }
 		put_str(&p, " kfaults="); p = put_dec(p, kfaults);
+		put_str(&p, " isa="); p = put_dec(p, isa_emulated);
 		put_str(&p, " moved="); p = put_dec(p, kfault_moved);
 		for (unsigned i = 0; i < sizeof(hex) / sizeof(hex[0]); i++) { put_str(&p, hex[i].name); put_hex(&p, xnu_dbg[hex[i].i]); }
 		*p = 0;
