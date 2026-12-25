@@ -63,3 +63,11 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
   `vk_icd*` alone, and a Metal source is compiled in Metal's service (`_MTLDevice`'s own `newLibraryWithSource:`).
 - A shader argument can be a reference to an array of structs (`const constant T (&t)[]`, which Blender's shaders bind
   their storage buffers as): its declared size is one element's. `patches/metal2vulkan/0009` takes it.
+- A program can bind only what the pipeline's reflection lists (Blender does), and draws nothing without one.
+  metal2vulkan knows what each function binds; the bridge gives it as JSON whose keys are the names of Metal's
+  properties, and `XnuCpuMetalReflection.h` sets them on objects of Metal's classes.
+- A vertex descriptor without attributes is none, whatever layouts it has (`-[MTLVertexDescriptor
+  newSerializedDescriptor]` answers nil): Blender sets one for a shader that reads its vertices from a buffer.
+- llvmpipe does not clip lines to the viewport. One from behind the camera ends up to a million pixels away, where its
+  32-bit edge steps overflow and fill blocks beside the line (Blender's floor grid). `patches/mesa/0005` clips lines at
+  four times the viewport.

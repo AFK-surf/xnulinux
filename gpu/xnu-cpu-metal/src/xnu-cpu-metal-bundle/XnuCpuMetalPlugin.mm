@@ -1608,6 +1608,9 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
 - (void)dealloc {
     if (_handle) { xm2v_compute_encoder_end(_handle); _handle = nullptr; }
 }
+// Every compute encoder here is a serial one, whose dispatches see the writes of those before them
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope { (void)scope; }
+- (void)memoryBarrierWithResources:(const id<MTLResource> *)resources count:(NSUInteger)count { (void)resources; (void)count; }
 - (id<MTLDevice>)device { return _device; }
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
     if (!_handle || !state || ![(id)state isKindOfClass:[XcmComputePipeline class]]) return;

@@ -86,3 +86,8 @@ kernel void array_reference(const constant Item (&items [[buffer(0)]])[], const 
                             device float *out [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     out[i] = items[i].color.y + float(four[i].flags);
 }
+
+// Clip-space corners from a buffer
+vertex VOut given_vertex(uint vid [[vertex_id]], const device float4 *corners [[buffer(0)]]) {
+    return { corners[vid], float4(1.0) };
+}

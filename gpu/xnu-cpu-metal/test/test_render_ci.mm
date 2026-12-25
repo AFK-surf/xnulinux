@@ -795,6 +795,60 @@ static int run_reflection_test(id<MTLDevice> dev, NSString *metallibPath) {
     return ok ? 0 : 1;
 }
 
+// A line that comes from behind the camera: an end of it is a million pixels away
+static int run_long_line_test(id<MTLDevice> dev, NSString *metallibPath) {
+    printf("\n=== Lines from behind the camera ===\n");
+    const NSUInteger W = 1024, H = 512;
+    const float lines[3][8] = {{265.96f, 408.0f, -107.236f, -107.125f, -227.027f, -69.458f, 653.123f, 653.158f},
+                               {76.399f, 280.623f, -705.667f, -705.496f, -216.415f, 28.509f, 561.95f, 561.994f},
+                               {-181.152f, 356.477f, -328.753f, -328.62f, 2.927f, -353.738f, 430.376f, 430.433f}};
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:metallibPath] error:&err];
+    MTLRenderPipelineDescriptor *rpd = [MTLRenderPipelineDescriptor new];
+    rpd.vertexFunction = [lib newFunctionWithName:@"given_vertex"];
+    rpd.fragmentFunction = [lib newFunctionWithName:@"tri_fragment"];
+    rpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:rpd error:&err];
+    if (!pso) { printf("Lines: no pipeline: %s\n", err.localizedDescription.UTF8String); return 1; }
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:W height:H mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> target = [dev newTextureWithDescriptor:td];
+    id<MTLBuffer> out = [dev newBufferWithLength:W * H * 4 options:MTLResourceStorageModeShared];
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    bool ok = true;
+    for (const float *v : lines) {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = target;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> renc = [cb renderCommandEncoderWithDescriptor:pass];
+        [renc setRenderPipelineState:pso];
+        [renc setVertexBytes:v length:8 * sizeof(float) atIndex:0];
+        [renc drawPrimitives:MTLPrimitiveTypeLine vertexStart:0 vertexCount:2];
+        [renc endEncoding];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit copyFromTexture:target sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, H, 1)
+                     toBuffer:out destinationOffset:0 destinationBytesPerRow:W * 4 destinationBytesPerImage:W * H * 4];
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        // both ends' projections lie on the line through the visible part, also the one behind the camera
+        double x0 = (v[0] / v[3] + 1) * W / 2, y0 = (1 - v[1] / v[3]) * H / 2, x1 = (v[4] / v[7] + 1) * W / 2, y1 = (1 - v[5] / v[7]) * H / 2;
+        long painted = 0, off = 0;
+        for (NSUInteger y = 0; y < H; y++)
+            for (NSUInteger x = 0; x < W; x++) {
+                if (!((const uint8_t *)out.contents)[(y * W + x) * 4]) continue;
+                painted++;
+                off += fabs((x + 0.5 - x0) * (y1 - y0) - (y + 0.5 - y0) * (x1 - x0)) > 1.5 * hypot(x1 - x0, y1 - y0);
+            }
+        printf("  %ld pixels, %ld of them off the line\n", painted, off);
+        ok = ok && cb.status == MTLCommandBufferStatusCompleted && painted > 100 && !off;
+    }
+    printf("Lines verdict: %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
         if (argc < 3) {
@@ -838,8 +892,9 @@ int main(int argc, const char **argv) {
         int rc4 = run_barycentric_test(dev, [NSString stringWithUTF8String:argv[2]]);
         int rc5 = run_array_reference_test(dev, [NSString stringWithUTF8String:argv[2]]);
         int rc6 = run_reflection_test(dev, [NSString stringWithUTF8String:argv[2]]);
+        int rc7 = run_long_line_test(dev, [NSString stringWithUTF8String:argv[2]]);
         // (the comparison with the Mac's own GPU is not this device's business under the sandbox)
         int rc2 = noWrite ? 0 : run_coreimage_blur_test(dev);
-        return (rc1 == 0 && rc2 == 0 && rc3 == 0 && rc4 == 0 && rc5 == 0 && rc6 == 0) ? 0 : 1;
+        return (rc1 == 0 && rc2 == 0 && rc3 == 0 && rc4 == 0 && rc5 == 0 && rc6 == 0 && rc7 == 0) ? 0 : 1;
     }
 }
