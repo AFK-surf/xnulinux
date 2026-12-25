@@ -9,6 +9,9 @@ until the boot's self-test, which hashes it, has passed.
 
 The same CPUs do not read a pair of registers as one access (FEAT_LSE2), which objc_msgSend()'s look into a method
 cache counts on: linux64_objc_cache_hit() makes a hit without an implementation a miss.
+
+When a process dies of a signal XNU compares its code with the signature (revalidate_text_page()). Rewritten pages differ,
+so every crash report spoke of memory corruption: the comparison is left out while code is rewritten.
 ---
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
@@ -33,7 +36,7 @@ cache counts on: linux64_objc_cache_hit() makes a hit without an implementation 
  /*
   * Copyright (c) 2012-2023 Apple Inc. All rights reserved.
   *
-@@ -3913,6 +3915,104 @@
+@@ -3913,6 +3915,112 @@
  _Static_assert(__builtin_offsetof(struct linux64_el0_frame, neon) == 288, "linux64_el0_frame layout");
  _Static_assert(sizeof(struct linux64_el0_frame) == 36 * 8 + 528, "linux64_el0_frame size");
  
@@ -82,6 +85,14 @@ cache counts on: linux64_objc_cache_hit() makes a hit without an implementation 
 +	if (status == 0 && strncmp(name, "cc_fips_test", sizeof("cc_fips_test")) == 0) {
 +		os_atomic_store(&linux64_pac_keep_over, true, relaxed);
 +	}
++}
++
++/* Does user code change in memory? Its pages then differ from their signatures. */
++bool linux64_pac_text_rewritten(void);
++bool
++linux64_pac_text_rewritten(void)
++{
++	return linux64_pac_keep_count != 0;
 +}
 +
 +static bool
@@ -138,7 +149,7 @@ cache counts on: linux64_objc_cache_hit() makes a hit without an implementation 
  static void __attribute__((noreturn))
  linux64_el0_dispatch(const uint64_t x[31], uint64_t sp, uint64_t pc, uint64_t cpsr_raw, uint64_t esr, uint64_t far)
  {
-@@ -3944,7 +4044,11 @@
+@@ -3944,7 +4052,11 @@
  			if (ESR_EC(esr) == ESR_EC_UNCATEGORIZED) {
  				uint32_t opcode;
  				memcpy(&opcode, (const void *)phystokv(pa), sizeof(opcode));
@@ -151,7 +162,7 @@ cache counts on: linux64_objc_cache_hit() makes a hit without an implementation 
  			} else {
  				linux64_call(LINUX64_CALL_USER_PAC_INSN, &pac);
  			}
-@@ -3974,6 +4078,9 @@
+@@ -3974,6 +4086,9 @@
  				}
  			}
  			if (pac.err == 0) {
@@ -161,3 +172,19 @@ cache counts on: linux64_objc_cache_hit() makes a hit without an implementation 
  				x = pac.x;
  				pc = pac.pc;
  				pac_emulated = true;
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -9587,6 +9587,13 @@
+ 		return KERN_SUCCESS;
+ 	}
+ 
++	{	/* LINUX64: text without its PAC instructions is no corruption (osfmk/arm64/sleh.c) */
++		extern bool linux64_pac_text_rewritten(void);
++		if (linux64_pac_text_rewritten()) {
++			return KERN_SUCCESS;
++		}
++	}
++
+ 	kr = vmtc_revalidate_lookup(map, ctx, code_addr, &object, &offset, &page, &prot);
+ 	if (kr != KERN_SUCCESS) {
+ 		goto err;

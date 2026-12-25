@@ -51,5 +51,5 @@ macOS is built for the M1, an ARMv8.5 CPU.
 
 - The rewriting changes pages of the page cache, not the disk. A program that reads such a file (a copy, `codesign -v`)
   after its code has run can get the rewritten bytes. The shared cache and libraries outside of it are concerned.
-- A crash report of such a process says "Text page corruption detected" or "A memory corruption was found in executable
-  text": the text no longer matches its signature. It is not the cause of the crash.
+- When a process crashes, XNU does not compare its code with the signature (patch 0031): rewritten code differs, and every
+  crash report blamed corrupted memory. A real corruption of code is not reported either.
