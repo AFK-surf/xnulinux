@@ -86,3 +86,6 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
 - llvmpipe does not clip lines to the viewport. One from behind the camera ends up to a million pixels away, where its
   32-bit edge steps overflow and fill blocks beside the line (Blender's floor grid). `patches/mesa/0005` clips lines at
   four times the viewport.
+- CoreAnimation's color conversion shaders become functions of up to 100000 LLVM instructions. With LLVM's defaults the
+  window server needs up to 25 s for each on a Cortex-A78, and the screen stands still. `patches/mesa/0006` sets three
+  LLVM options that make it a third without slower shaders.
