@@ -2206,6 +2206,7 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
 @end
 
 #include "XnuCpuMetalPatches.h"
+#include "XnuCpuMetalStageIn.h"
 #include "XnuCpuMetalParallel.h"
 
 @interface XcmBlitEncoder : XcmObject {
@@ -3638,13 +3639,17 @@ static id xcmDev_newComputePSODesc(id self, SEL, MTLComputePipelineDescriptor *d
     }
     std::vector<Xm2vFunction *> pubLinked, privLinked;
     xcmCollectLinkedFunctions(desc.linkedFunctions, pubLinked, privLinked);
-    Xm2vComputePipeline *pso = (pubLinked.empty() && privLinked.empty() && !desc.supportIndirectCommandBuffers)
+    MTLStageInputOutputDescriptor *input = desc.stageInputDescriptor;
+    XcmAttributes in = xcmAttributes(input);
+    Xm2vStageInput stageIn = {in.attributes.data(), (uint32_t)in.attributes.size(), in.layouts.data(), (uint32_t)in.layouts.size(),
+                              (uint64_t)input.indexType, (uint32_t)input.indexBufferIndex};
+    Xm2vComputePipeline *pso = (pubLinked.empty() && privLinked.empty() && !desc.supportIndirectCommandBuffers && !stageIn.attribute_count)
         ? xm2v_compute_pipeline_new(gXm2vDevice, ((XcmFunction *)desc.computeFunction)->_handle)
         : xm2v_compute_pipeline_new_with_linked(
               gXm2vDevice, ((XcmFunction *)desc.computeFunction)->_handle,
               pubLinked.empty() ? nullptr : pubLinked.data(), (uint32_t)pubLinked.size(),
               privLinked.empty() ? nullptr : privLinked.data(), (uint32_t)privLinked.size(),
-              desc.supportIndirectCommandBuffers);
+              desc.supportIndirectCommandBuffers, stageIn.attribute_count ? &stageIn : nullptr);
     if (!pso) {
         static int sCpsoDescFailLogs = 0;
         if (sCpsoDescFailLogs < 20) {
@@ -3727,37 +3732,10 @@ static id xcmDev_newRenderPSO(id self, SEL, MTLRenderPipelineDescriptor *desc, N
     rd.support_indirect_command_buffers = desc.supportIndirectCommandBuffers;
     Xm2vTessellation tessellation = {};
     if (xcmTessellation(desc, &tessellation)) rd.tessellation = &tessellation;
-    std::vector<Xm2vVertexAttribute> vattrs;
-    std::vector<Xm2vVertexLayout> vlayouts;
-    if (MTLVertexDescriptor *vd = desc.vertexDescriptor) {
-        for (NSUInteger i = 0; i < 31; i++) {
-            MTLVertexAttributeDescriptor *a = vd.attributes[i];
-            if (a && a.format != MTLVertexFormatInvalid) {
-                Xm2vVertexAttribute xa = {};
-                xa.index = (uint32_t)i;
-                xa.format = (uint64_t)a.format;
-                xa.offset = (uint32_t)a.offset;
-                xa.buffer_index = (uint32_t)a.bufferIndex;
-                vattrs.push_back(xa);
-            }
-            MTLVertexBufferLayoutDescriptor *l = vd.layouts[i];
-            if (l && (l.stride != 0 || l.stride == MTLBufferLayoutStrideDynamic)) {
-                Xm2vVertexLayout xl = {};
-                xl.index = (uint32_t)i;
-                xl.dynamic_stride = (l.stride == MTLBufferLayoutStrideDynamic);
-                xl.stride = xl.dynamic_stride ? 0 : (uint64_t)l.stride;
-                xl.step_function = (uint64_t)l.stepFunction;
-                xl.step_rate = (uint32_t)l.stepRate;
-                vlayouts.push_back(xl);
-            }
-        }
-    }
-    // Metal makes nothing of a descriptor without attributes ([MTLVertexDescriptor newSerializedDescriptor] is nil), and
-    // metal2vulkan refuses a layout that no attribute names. Blender sets one for a shader that reads its vertices itself.
-    if (vattrs.empty()) vlayouts.clear();
-    rd.vertex_attributes = vattrs.empty() ? nullptr : vattrs.data();
+    auto [vattrs, vlayouts] = xcmAttributes(desc.vertexDescriptor);
+    rd.vertex_attributes = vattrs.data();
     rd.vertex_attribute_count = (uint32_t)vattrs.size();
-    rd.vertex_layouts = vlayouts.empty() ? nullptr : vlayouts.data();
+    rd.vertex_layouts = vlayouts.data();
     rd.vertex_layout_count = (uint32_t)vlayouts.size();
     Xm2vRenderPipeline *pso = xm2v_render_pipeline_new(gXm2vDevice, &rd);
     if (!pso) {

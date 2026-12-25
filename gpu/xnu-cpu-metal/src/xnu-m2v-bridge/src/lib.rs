@@ -38,6 +38,7 @@ use std::time::Duration;
 mod indirect;
 mod patches;
 mod reflection;
+mod stage_in;
 
 thread_local! {
     static LAST_ERR: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -1495,6 +1496,7 @@ pub extern "C" fn xm2v_compute_pipeline_new_with_linked(
     private_fns: *const *mut Function,
     private_count: u32,
     support_indirect_command_buffers: bool,
+    stage_input: *const stage_in::Xm2vStageInput,
 ) -> *mut ComputePipelineState {
     guard(std::ptr::null_mut(), || {
         let dev = get(dev)?;
@@ -1507,6 +1509,9 @@ pub extern "C" fn xm2v_compute_pipeline_new_with_linked(
         };
         let mut cpd = ComputePipelineDescriptor::new(StageSource::Function(fd));
         cpd.support_indirect_command_buffers = support_indirect_command_buffers;
+        if !stage_input.is_null() {
+            cpd.stage_input = Some(stage_in::descriptor(get(stage_input)?)?);
+        }
         let pso = dev
             .new_compute_pipeline_state(&cpd, &PipelineOptions::default())
             .map_err(|e| format!("compute pipeline: {e:?}"))?;

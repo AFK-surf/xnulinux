@@ -30,7 +30,7 @@ pub(super) fn descriptor(t: &Xm2vTessellation) -> Result<TessellationDescriptor,
     Ok(d)
 }
 
-fn optional<'a>(buffer: *const Buffer) -> Result<Option<&'a Buffer>, String> {
+pub(super) fn optional<'a>(buffer: *const Buffer) -> Result<Option<&'a Buffer>, String> {
     Ok(if buffer.is_null() { None } else { Some(get(buffer)?) })
 }
 

@@ -79,6 +79,16 @@ typedef struct Xm2vVertexLayout {
     bool dynamic_stride;
 } Xm2vVertexLayout;
 
+// MTLStageInputOutputDescriptor: format and step_function are MTLAttributeFormat and MTLStepFunction here.
+typedef struct Xm2vStageInput {
+    const Xm2vVertexAttribute *attributes;
+    uint32_t attribute_count;
+    const Xm2vVertexLayout *layouts;
+    uint32_t layout_count;
+    uint64_t index_type;
+    uint32_t index_buffer_index;
+} Xm2vStageInput;
+
 typedef struct Xm2vTessellation {
     uint64_t max_factor;
     uint64_t partition_mode;
@@ -368,7 +378,8 @@ Xm2vComputePipeline *xm2v_compute_pipeline_new(Xm2vDevice *dev, Xm2vFunction *fn
 Xm2vComputePipeline *xm2v_compute_pipeline_new_with_linked(Xm2vDevice *dev, Xm2vFunction *fn,
                                                            Xm2vFunction *const *linked_fns, uint32_t linked_count,
                                                            Xm2vFunction *const *private_fns, uint32_t private_count,
-                                                           bool support_indirect_command_buffers);
+                                                           bool support_indirect_command_buffers,
+                                                           const Xm2vStageInput *stage_input);
 void xm2v_compute_pipeline_release(Xm2vComputePipeline *pso);
 /* What the functions bind or a function takes, as JSON whose keys are Metal's property names (src/reflection.rs); NULL where it is not known.
  * The caller gives it back to xm2v_string_release. */
@@ -426,6 +437,12 @@ bool xm2v_compute_encoder_dispatch_threadgroups_indirect(Xm2vComputeEncoder *enc
 bool xm2v_compute_encoder_dispatch_threads(Xm2vComputeEncoder *enc,
                                            uint64_t gx, uint64_t gy, uint64_t gz,
                                            uint64_t tx, uint64_t ty, uint64_t tz);
+bool xm2v_compute_encoder_set_stage_in_region(Xm2vComputeEncoder *enc, uint64_t x, uint64_t y, uint64_t z, Xm2vSize size);
+bool xm2v_compute_encoder_set_stage_in_region_indirect(Xm2vComputeEncoder *enc, const Xm2vBuffer *buffer, uint64_t offset);
+bool xm2v_compute_encoder_set_buffer_stride(Xm2vComputeEncoder *enc, const Xm2vBuffer *buffer, uint64_t offset,
+                                            uint64_t stride, uint32_t index);
+bool xm2v_compute_encoder_set_bytes_stride(Xm2vComputeEncoder *enc, const void *bytes, size_t len, uint64_t stride,
+                                           uint32_t index);
 bool xm2v_compute_encoder_update_fence(Xm2vComputeEncoder *enc, Xm2vFence *fence);
 bool xm2v_compute_encoder_wait_fence(Xm2vComputeEncoder *enc, Xm2vFence *fence);
 bool xm2v_compute_encoder_end(Xm2vComputeEncoder *enc);

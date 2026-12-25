@@ -1021,6 +1021,60 @@ static int run_function_test(id<MTLDevice> dev, NSString *metallibPath) {
     return ok ? 0 : 1;
 }
 
+// A kernel that has its data fetched for it, as SceneKit's animation does: a point for each thread and a tag for all, from
+// element 2 on, with the stride in the pipeline or given by the encoder
+static int run_stage_in_test(id<MTLDevice> dev, NSString *metallibPath) {
+    printf("\n=== Attributes of a kernel ===\n");
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:metallibPath] error:&err];
+    struct { uint16_t skipped[2]; float x, y; uint32_t rest; } points[6];
+    for (int i = 0; i < 6; i++) points[i] = {{0xffff, 0xffff}, 10.0f + i, 20.0f + i, 0xffffffff};
+    const uint32_t tag = 7;
+    bool ok = true;
+    for (int dynamic = 0; dynamic < 2; dynamic++) {
+        MTLComputePipelineDescriptor *cpd = [MTLComputePipelineDescriptor new];
+        cpd.computeFunction = [lib newFunctionWithName:@"fetch"];
+        MTLStageInputOutputDescriptor *in = [MTLStageInputOutputDescriptor stageInputOutputDescriptor];
+        in.attributes[0].format = MTLAttributeFormatFloat2;
+        in.attributes[0].offset = 4;
+        in.attributes[0].bufferIndex = 2;
+        in.attributes[1].format = MTLAttributeFormatUInt;
+        in.attributes[1].bufferIndex = 3;
+        in.layouts[2].stride = dynamic ? MTLBufferLayoutStrideDynamic : sizeof points[0];
+        in.layouts[2].stepFunction = MTLStepFunctionThreadPositionInGridX;
+        in.layouts[2].stepRate = 1;
+        in.layouts[3].stepFunction = MTLStepFunctionConstant; // its stride stays 0
+        in.layouts[3].stepRate = 0;
+        cpd.stageInputDescriptor = in;
+        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithDescriptor:cpd options:MTLPipelineOptionNone reflection:nil error:&err];
+        id<MTLBuffer> out = [dev newBufferWithLength:4 * 16 options:MTLResourceStorageModeShared];
+        if (pso) {
+            id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso];
+            id<MTLBuffer> from = [dev newBufferWithBytes:points length:sizeof points options:MTLResourceStorageModeShared];
+            if (dynamic) [enc setBuffer:from offset:0 attributeStride:sizeof points[0] atIndex:2];
+            else [enc setBuffer:from offset:0 atIndex:2];
+            [enc setBytes:&tag length:sizeof tag atIndex:3];
+            [enc setBuffer:out offset:0 atIndex:5];
+            [enc setStageInRegion:MTLRegionMake1D(2, 4)];
+            [enc dispatchThreads:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+        }
+        const float *v = (const float *)out.contents;
+        printf("%s stride:", dynamic ? "encoder's" : "pipeline's");
+        for (int i = 0; i < 4; i++) {
+            printf(" %g %g %g %g,", v[4 * i], v[4 * i + 1], v[4 * i + 2], v[4 * i + 3]);
+            ok = ok && v[4 * i] == 12 + i && v[4 * i + 1] == 22 + i && v[4 * i + 2] == 7 && v[4 * i + 3] == i;
+        }
+        printf(" %s\n", pso ? "" : err.localizedDescription.UTF8String);
+    }
+    printf("Kernel attributes verdict: %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 // A line that comes from behind the camera: an end of it is a million pixels away
 static int run_long_line_test(id<MTLDevice> dev, NSString *metallibPath) {
     printf("\n=== Lines from behind the camera ===\n");
@@ -1259,9 +1313,10 @@ int main(int argc, const char **argv) {
         int rc12 = run_patches_test(dev, [NSString stringWithUTF8String:argv[2]]);
         int rc13 = run_pipeline_calls_test(dev, [NSString stringWithUTF8String:argv[2]]);
         int rc14 = run_function_test(dev, [NSString stringWithUTF8String:argv[2]]);
+        int rc15 = run_stage_in_test(dev, [NSString stringWithUTF8String:argv[2]]);
         // (the comparison with the Mac's own GPU is not this device's business under the sandbox)
         int rc2 = noWrite ? 0 : run_coreimage_blur_test(dev);
         return (rc1 == 0 && rc2 == 0 && rc3 == 0 && rc4 == 0 && rc5 == 0 && rc6 == 0 && rc7 == 0 && rc8 == 0 && rc9 == 0 && rc10 == 0 && rc11 == 0 &&
-                rc12 == 0 && rc13 == 0 && rc14 == 0) ? 0 : 1;
+                rc12 == 0 && rc13 == 0 && rc14 == 0 && rc15 == 0) ? 0 : 1;
     }
 }

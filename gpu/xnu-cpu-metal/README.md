@@ -76,6 +76,8 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
 - CoreAnimation makes its compute pipelines with `newComputePipelineStateWithDescriptor:error:`, which is not in Metal's
   headers. `_MTLDevice`'s own answers nil, and CoreAnimation then aborts the window server: the first notification or
   panel that adapts to the brightness behind it (`compute_average_luma`) ended the session.
+- SceneKit's skinning, morphing and deformers are kernels with `[[stage_in]]`, whose attributes the pipeline fetches
+  (`MTLComputePipelineDescriptor.stageInputDescriptor`, `XnuCpuMetalStageIn.h`).
 - A method the plugin does not have answers 0 and is logged to stderr ("stubbed CLASS METHOD"). Without that the program
   ends with an unrecognized selector. Not there: mesh and tile shaders, ray tracing, sparse textures, residency sets.
 - A program can bind only what the pipeline's reflection lists (Blender does), and draws nothing without one.

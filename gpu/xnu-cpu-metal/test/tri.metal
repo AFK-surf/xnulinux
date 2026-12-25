@@ -140,3 +140,8 @@ constant bool backwards [[function_constant(5)]];
 kernel void constant_fill(device uint *out [[buffer(0)]], uint i [[thread_position_in_grid]]) {
     out[i] = is_function_constant_defined(backwards) && backwards ? first_value - i : first_value + i;
 }
+
+struct Fetched { float2 at [[attribute(0)]]; uint tag [[attribute(1)]]; };
+kernel void fetch(Fetched in [[stage_in]], device float4 *out [[buffer(5)]], uint i [[thread_position_in_grid]]) {
+    out[i] = float4(in.at, float(in.tag), float(i));
+}
