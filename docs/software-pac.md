@@ -33,7 +33,7 @@ The hints (`PACIBSP`, `AUTIBSP`, ...) execute as NOPs on such a CPU. Every other
 | kernel collection | `xnu.ko` writes their plain equivalents (`BLRAA` to `BLR`, ...) before XNU starts. `PACGA` becomes `CRC32CX`: XNU's thread state hash needs a value that depends on its input, but this one can be forged. |
 | the kernel's corecrypto | stays as Apple signed it, because its self-test hashes it. `fki.ko` emulates each instruction where it traps. |
 | main executables | rewritten when a page is read from disk (patch 0028) |
-| all other user code | the first trap in 4 KB of code rewrites that code (patch 0031). `PACGA` gives 0. |
+| all other user code | the first trap in 4 KB of code rewrites that code (patch 0031): in the shared cache in place, in any other library in a copy that all its processes share, so that its file reads as before (`tests/hosted/library-file-unchanged.sh`). `PACGA` gives 0. |
 | the user's libcorecrypto | traps until `cc_fips_test` has passed at boot, then as other user code. `linux64_pac_keep=` names its unslid addresses in the shared cache; without this boot-arg the code of the row above is never rewritten and traps every time. |
 
 ## What else macOS expects of its CPU
@@ -53,7 +53,7 @@ macOS is built for the M1, an ARMv8.5 CPU.
 
 ## Limitations
 
-- The rewriting changes pages of the page cache, not the disk. A program that reads such a file (a copy, `codesign -v`)
-  after its code has run can get the rewritten bytes. The shared cache and libraries outside of it are concerned.
+- The rewriting changes the shared cache's pages in the page cache, not on the disk. A program that reads the cache's file
+  after its code has run can get the rewritten bytes.
 - When a process crashes, XNU does not compare its code with the signature (patch 0031): rewritten code differs, and every
   crash report blamed corrupted memory. A real corruption of code is not reported either.
