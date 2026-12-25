@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: APSL-2.0
 diff --git a/bsd/dev/arm64/sysctl.c b/bsd/dev/arm64/sysctl.c
-index f380ae5..7db22a8 100644
+index f380ae5..921daa9 100644
 --- a/bsd/dev/arm64/sysctl.c
 +++ b/bsd/dev/arm64/sysctl.c
 @@ -303,7 +303,7 @@ static int
@@ -12,6 +12,16 @@ index f380ae5..7db22a8 100644
  	return SYSCTL_OUT(req, &return_value, sizeof(return_value));
  }
  
+@@ -351,4 +351,9 @@ #define SYSCTL_PROC_MACHDEP_CPU_SYSREG(name)
+ static int                                                              \
+ sysctl_sysreg_##name SYSCTL_HANDLER_ARGS                                \
+ {                                                                       \
++	extern unsigned int linux64_el0;                                    \
++	/* LINUX64: EL0 has no guest EL1 register bank to report. */        \
++	if (linux64_el0) {                                                  \
++		return ENOTSUP;                                                 \
++	}                                                                   \
+ _Pragma("unused(arg1, arg2, oidp)")                                     \
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index 2bf34ab..e49caec 100644
 --- a/bsd/kern/kern_exec.c
