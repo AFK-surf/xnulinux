@@ -96,3 +96,4 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
   AMD, NVIDIA or Intel and hands it shaders in a form only their compilers read. What is left is Apple's software
   renderer, which does not count as accelerated, so an app that asks for that (VLC, for its video) got no context.
   `scripts/mk-macvm-disk.sh` sets the renderer's preference to count (`com.apple.opengl`, `acceleratedSWRast`).
+  Firefox would then draw its window with it, too slowly to start in time; a policy keeps it on its own software renderer.

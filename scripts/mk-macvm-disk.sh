@@ -245,6 +245,14 @@ p = D + "/Library/Preferences/com.apple.opengl.plist"
 with open(p, "wb") as f:
     plistlib.dump({"acceleratedSWRast": True}, f)
 os.chown(p, 0, 0); os.chmod(p, 0o644)
+# Firefox draws its window with such an OpenGL as well, whose compiler takes 10 to 15 s for Firefox's shaders: its GPU
+# process does not answer in time, is killed again and again, and WebGPU is gone. Its own software renderer is the default
+# instead (a policy: Firefox says that it is managed by an organization).
+p = D + "/Library/Preferences/org.mozilla.firefox.plist"
+with open(p, "wb") as f:
+    plistlib.dump({"EnterprisePoliciesEnabled": True,
+                   "Preferences": {"gfx.webrender.software": {"Value": True, "Status": "default"}}}, f)
+os.chown(p, 0, 0); os.chmod(p, 0o644)
 # Per-process memory limits (jetsam high-water marks) off: the CPU Metal device does a GPU's work in the process that asks
 # for it (WebKit's GPU process, WindowServer), over the limits set for a real GPU's clients. launchd applies sysctl.conf.
 p = D + "/private/etc/sysctl.conf"

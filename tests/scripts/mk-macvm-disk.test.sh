@@ -238,6 +238,8 @@ assert dis.get('com.apple.watchdogd') is True and dis.get('com.apple.bluetoothd'
 assert 'com.apple.WindowServer' not in dis and 'com.apple.loginwindow' not in dis, dis
 assert load('Library/Preferences/com.apple.keyboardtype.plist') == {'keyboardtype': {'22529-4617-0': 40}}
 assert load('Library/Preferences/com.apple.opengl.plist') == {'acceleratedSWRast': True}
+assert load('Library/Preferences/org.mozilla.firefox.plist') == {
+    'EnterprisePoliciesEnabled': True, 'Preferences': {'gfx.webrender.software': {'Value': True, 'Status': 'default'}}}
 assert open(f'{D}/private/etc/sysctl.conf').read() == 'kern.memorystatus_highwater_enabled=0\n'
 EOF
 
