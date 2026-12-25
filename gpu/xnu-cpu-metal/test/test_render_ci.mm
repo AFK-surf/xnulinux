@@ -1021,6 +1021,115 @@ static int run_long_line_test(id<MTLDevice> dev, NSString *metallibPath) {
     return ok ? 0 : 1;
 }
 
+// One pipeline of the test library, for an 8-bit color target
+static id<MTLRenderPipelineState> color_pipeline(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *vertex, NSString *fragment,
+                                                 MTLVertexDescriptor *vertices) {
+    NSError *err = nil;
+    MTLRenderPipelineDescriptor *rpd = [MTLRenderPipelineDescriptor new];
+    rpd.vertexFunction = [lib newFunctionWithName:vertex];
+    rpd.fragmentFunction = [lib newFunctionWithName:fragment];
+    rpd.vertexDescriptor = vertices;
+    rpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:rpd error:&err];
+    if (!pso) printf("no pipeline of %s: %s\n", vertex.UTF8String, err.localizedDescription.UTF8String);
+    return pso;
+}
+
+static MTLRenderPassDescriptor *cleared(id<MTLTexture> target) {
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = target;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    return rp;
+}
+
+static id<MTLTexture> small_target(id<MTLDevice> dev) {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget;
+    return [dev newTextureWithDescriptor:td];
+}
+
+static uint32_t pixel(id<MTLTexture> target, NSUInteger x, NSUInteger y) {
+    uint32_t value = 0;
+    [target getBytes:&value bytesPerRow:64 fromRegion:MTLRegionMake2D(x, y, 1, 1) mipmapLevel:0];
+    return value;
+}
+
+static int run_parallel_encoder_test(id<MTLDevice> dev, NSString *metallibPath) {
+    printf("\n=== Parallel render encoder ===\n");
+    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:metallibPath] error:nil];
+    id<MTLRenderPipelineState> green = color_pipeline(dev, lib, @"full_vertex", @"tri_fragment_green", nil);
+    id<MTLRenderPipelineState> white = color_pipeline(dev, lib, @"given_vertex", @"tri_fragment", nil);
+    if (!green || !white) { printf("Parallel encoder verdict: FAIL\n"); return 1; }
+    id<MTLTexture> target = small_target(dev);
+    id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+    id<MTLParallelRenderCommandEncoder> parallel = [cb parallelRenderCommandEncoderWithDescriptor:cleared(target)];
+    id<MTLRenderCommandEncoder> first = [parallel renderCommandEncoder], second = [parallel renderCommandEncoder];
+    // The second one, encoded before the first and on another thread: white over the upper half
+    dispatch_sync(dispatch_queue_create("second", NULL), ^{
+        float corners[3][4] = {{-5, 0, 0, 1}, {5, 0, 0, 1}, {0, 10, 0, 1}};
+        [second setRenderPipelineState:white];
+        [second setVertexBytes:corners length:sizeof(corners) atIndex:0];
+        memset(corners, 0, sizeof(corners));
+        [second drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [second endEncoding];
+    });
+    // The first one: green over the left half, by a scissor that ends with it
+    [first setRenderPipelineState:green];
+    [first setScissorRect:(MTLScissorRect){0, 0, 8, 16}];
+    [first drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [first endEncoding];
+    [parallel endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    uint32_t got[4] = {pixel(target, 3, 3), pixel(target, 12, 3), pixel(target, 3, 12), pixel(target, 12, 12)};
+    BOOL ok = got[0] == 0xffffffff && got[1] == 0xffffffff && got[2] == 0xff00ff00 && (got[3] & 0xffffff) == 0;
+    printf("Parallel encoder verdict: %s (%08x %08x %08x %08x)\n", ok ? "PASS" : "FAIL", got[0], got[1], got[2], got[3]);
+    return !ok;
+}
+
+static int run_patches_test(id<MTLDevice> dev, NSString *metallibPath) {
+    printf("\n=== Tessellation, and a stride set by the encoder ===\n");
+    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:metallibPath] error:nil];
+    MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+    vd.attributes[0].format = MTLVertexFormatFloat2;
+    vd.layouts[0].stride = 8;
+    vd.layouts[0].stepFunction = MTLVertexStepFunctionPerPatchControlPoint;
+    id<MTLRenderPipelineState> patch = color_pipeline(dev, lib, @"patch_vertex", @"tri_fragment", vd);
+    vd = [MTLVertexDescriptor vertexDescriptor];
+    vd.attributes[0].format = MTLVertexFormatFloat2;
+    vd.layouts[0].stride = MTLBufferLayoutStrideDynamic;
+    id<MTLRenderPipelineState> strided = color_pipeline(dev, lib, @"attribute_vertex", @"tri_fragment", vd);
+    if (!patch || !strided) { printf("Patches verdict: FAIL\n"); return 1; }
+    const __fp16 factors[6] = {4, 4, 4, 4, 4, 4};
+    id<MTLBuffer> factorBuffer = [dev newBufferWithBytes:factors length:sizeof(factors) options:MTLResourceStorageModeShared];
+    const float corners[4][2] = {{-1, 0}, {1, 0}, {1, 1}, {-1, 1}};
+    // The left half, with a stride of 16, between vertices that would cover the right one
+    const float spaced[6][2] = {{-3, -1}, {3, -1}, {0, -1}, {0, 5}, {0, 5}, {0, -1}};
+    id<MTLTexture> bent = small_target(dev), left = small_target(dev);
+    id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:cleared(bent)];
+    [enc setRenderPipelineState:patch];
+    [enc setVertexBytes:corners length:sizeof(corners) atIndex:0];
+    [enc setTessellationFactorBuffer:factorBuffer offset:0 instanceStride:0];
+    [enc drawPatches:4 patchStart:0 patchCount:1 patchIndexBuffer:nil patchIndexBufferOffset:0 instanceCount:1 baseInstance:0];
+    [enc endEncoding];
+    enc = [cb renderCommandEncoderWithDescriptor:cleared(left)];
+    [enc setRenderPipelineState:strided];
+    [enc setVertexBytes:spaced length:sizeof(spaced) attributeStride:16 atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    // Above the edge, in its bend, beside the bend, below it
+    BOOL drawn[4] = {pixel(bent, 8, 4) == ~0u, pixel(bent, 8, 10) == ~0u, pixel(bent, 0, 10) == ~0u, pixel(bent, 8, 14) == ~0u};
+    BOOL halves[2] = {pixel(left, 4, 8) == ~0u, pixel(left, 12, 8) == ~0u};
+    BOOL ok = drawn[0] && drawn[1] && !drawn[2] && !drawn[3] && halves[0] && !halves[1];
+    printf("Patches verdict: %s (patch %d %d %d %d, stride %d %d)\n", ok ? "PASS" : "FAIL", drawn[0], drawn[1], drawn[2],
+           drawn[3], halves[0], halves[1]);
+    return !ok;
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
         if (argc < 3) {
@@ -1068,8 +1177,11 @@ int main(int argc, const char **argv) {
         int rc8 = run_argument_sampler_test(dev, [NSString stringWithUTF8String:argv[2]], false);
         int rc9 = run_argument_sampler_test(dev, [NSString stringWithUTF8String:argv[2]], true);
         int rc10 = run_indirect_commands_test(dev, [NSString stringWithUTF8String:argv[2]]);
+        int rc11 = run_parallel_encoder_test(dev, [NSString stringWithUTF8String:argv[2]]);
+        int rc12 = run_patches_test(dev, [NSString stringWithUTF8String:argv[2]]);
         // (the comparison with the Mac's own GPU is not this device's business under the sandbox)
         int rc2 = noWrite ? 0 : run_coreimage_blur_test(dev);
-        return (rc1 == 0 && rc2 == 0 && rc3 == 0 && rc4 == 0 && rc5 == 0 && rc6 == 0 && rc7 == 0 && rc8 == 0 && rc9 == 0 && rc10 == 0) ? 0 : 1;
+        return (rc1 == 0 && rc2 == 0 && rc3 == 0 && rc4 == 0 && rc5 == 0 && rc6 == 0 && rc7 == 0 && rc8 == 0 && rc9 == 0 && rc10 == 0 && rc11 == 0 &&
+                rc12 == 0) ? 0 : 1;
     }
 }

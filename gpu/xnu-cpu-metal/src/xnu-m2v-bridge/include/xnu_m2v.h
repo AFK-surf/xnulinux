@@ -79,6 +79,16 @@ typedef struct Xm2vVertexLayout {
     bool dynamic_stride;
 } Xm2vVertexLayout;
 
+typedef struct Xm2vTessellation {
+    uint64_t max_factor;
+    uint64_t partition_mode;
+    uint64_t factor_format;
+    uint64_t factor_step_function;
+    uint64_t output_winding_order;
+    uint64_t control_point_index_type;
+    bool factor_scale_enabled;
+} Xm2vTessellation;
+
 typedef struct Xm2vRenderPipelineDesc {
     Xm2vFunction *vertex_function;
     Xm2vFunction *fragment_function;
@@ -104,6 +114,7 @@ typedef struct Xm2vRenderPipelineDesc {
     uint32_t vertex_attribute_count;
     const Xm2vVertexLayout *vertex_layouts;
     uint32_t vertex_layout_count;
+    const Xm2vTessellation *tessellation;   // null for a pipeline whose vertex function is not a post-tessellation one
 } Xm2vRenderPipelineDesc;
 
 /* One attachment of a render pass: its texture, what it resolves into, and its actions */
@@ -402,6 +413,7 @@ bool xm2v_compute_encoder_set_buffer(Xm2vComputeEncoder *enc, Xm2vBuffer *buf, u
 bool xm2v_compute_encoder_set_bytes(Xm2vComputeEncoder *enc, const void *bytes, size_t len, uint32_t index);
 bool xm2v_compute_encoder_set_texture(Xm2vComputeEncoder *enc, Xm2vTexture *tex, uint32_t index);
 bool xm2v_compute_encoder_set_sampler(Xm2vComputeEncoder *enc, Xm2vSampler *samp, uint32_t index);
+bool xm2v_compute_encoder_set_sampler_lod(Xm2vComputeEncoder *enc, Xm2vSampler *samp, float lod_min, float lod_max, uint32_t index);
 bool xm2v_compute_encoder_set_threadgroup_memory_length(Xm2vComputeEncoder *enc, uint32_t length, uint32_t index);
 bool xm2v_compute_encoder_use_buffer(Xm2vComputeEncoder *enc, Xm2vBuffer *buf, uint64_t usage);
 bool xm2v_compute_encoder_use_texture(Xm2vComputeEncoder *enc, Xm2vTexture *tex, uint64_t usage);
@@ -429,6 +441,28 @@ bool xm2v_render_encoder_set_stencil_reference_values(Xm2vRenderEncoder *enc, ui
 bool xm2v_render_encoder_set_blend_color(Xm2vRenderEncoder *enc, float r, float g, float b, float a);
 bool xm2v_render_encoder_set_vertex_buffer(Xm2vRenderEncoder *enc, Xm2vBuffer *buf, uint64_t offset, uint32_t index);
 bool xm2v_render_encoder_set_vertex_bytes(Xm2vRenderEncoder *enc, const void *bytes, size_t len, uint32_t index);
+bool xm2v_render_encoder_set_vertex_buffer_stride(Xm2vRenderEncoder *enc, const Xm2vBuffer *buffer, uint64_t offset,
+                                                  uint64_t stride, uint32_t index);
+bool xm2v_render_encoder_set_vertex_bytes_stride(Xm2vRenderEncoder *enc, const void *bytes, size_t len, uint64_t stride,
+                                                 uint32_t index);
+
+// Tessellation. xm2v_function_patch_control_point_count() is -1 for a function without one.
+uint64_t xm2v_function_patch_type(const Xm2vFunction *function);
+int64_t xm2v_function_patch_control_point_count(const Xm2vFunction *function);
+bool xm2v_render_encoder_set_tessellation_factor_buffer(Xm2vRenderEncoder *enc, const Xm2vBuffer *buffer, uint64_t offset,
+                                                        uint64_t instance_stride);
+bool xm2v_render_encoder_set_tessellation_factor_scale(Xm2vRenderEncoder *enc, float scale);
+// With control_point_indices they are drawIndexedPatches:, without drawPatches:.
+bool xm2v_render_encoder_draw_patches(Xm2vRenderEncoder *enc, uint64_t control_points, uint64_t start, uint64_t count,
+                                      const Xm2vBuffer *patch_indices, uint64_t patch_indices_offset,
+                                      const Xm2vBuffer *control_point_indices, uint64_t control_point_indices_offset,
+                                      uint64_t instances, uint64_t base_instance);
+bool xm2v_render_encoder_draw_patches_indirect(Xm2vRenderEncoder *enc, uint64_t control_points,
+                                               const Xm2vBuffer *patch_indices, uint64_t patch_indices_offset,
+                                               const Xm2vBuffer *control_point_indices,
+                                               uint64_t control_point_indices_offset, const Xm2vBuffer *indirect,
+                                               uint64_t indirect_offset);
+
 bool xm2v_render_encoder_set_vertex_texture(Xm2vRenderEncoder *enc, Xm2vTexture *tex, uint32_t index);
 bool xm2v_render_encoder_set_vertex_sampler(Xm2vRenderEncoder *enc, Xm2vSampler *samp, uint32_t index);
 bool xm2v_render_encoder_set_vertex_sampler_lod(Xm2vRenderEncoder *enc, Xm2vSampler *samp, float lod_min, float lod_max, uint32_t index);

@@ -1677,6 +1677,20 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
     }
     xm2v_compute_encoder_set_sampler(_handle, sh, (uint32_t)index);
 }
+- (void)setSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMin lodMaxClamp:(float)lodMax atIndex:(NSUInteger)index {
+    if (!_handle) return;
+    Xm2vSampler *sh = nullptr;
+    if (sampler && [(id)sampler isKindOfClass:[XcmSampler class]]) {
+        [_cmdBuf retainResource:sampler];
+        sh = ((XcmSampler *)sampler)->_handle;
+    }
+    xm2v_compute_encoder_set_sampler_lod(_handle, sh, lodMin, lodMax, (uint32_t)index);
+}
+- (void)setSamplerStates:(const id<MTLSamplerState> *)samplers lodMinClamps:(const float *)mins
+            lodMaxClamps:(const float *)maxs withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; i++)
+        [self setSamplerState:samplers[i] lodMinClamp:mins[i] lodMaxClamp:maxs[i] atIndex:range.location + i];
+}
 - (void)setSamplerStates:(const id<MTLSamplerState> *)samplers withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; i++)
         [self setSamplerState:samplers[i] atIndex:range.location + i];
@@ -1906,6 +1920,11 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
     if (xcmTraceOn() && index < 32) { if (sh) _tFsampMask |= (1u << index); else _tFsampMask &= ~(1u << index); }
     xm2v_render_encoder_set_fragment_sampler(_handle, sh, (uint32_t)index);
 }
+- (void)setFragmentSamplerStates:(const id<MTLSamplerState> *)samplers lodMinClamps:(const float *)mins
+                 lodMaxClamps:(const float *)maxs withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; i++)
+        [self setFragmentSamplerState:samplers[i] lodMinClamp:mins[i] lodMaxClamp:maxs[i] atIndex:range.location + i];
+}
 - (void)setFragmentSamplerStates:(const id<MTLSamplerState> *)samplers withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; i++)
         [self setFragmentSamplerState:samplers[i] atIndex:range.location + i];
@@ -1965,6 +1984,11 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
 }
 - (void)setVertexTextures:(const id<MTLTexture> *)textures withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; i++) [self setVertexTexture:textures[i] atIndex:range.location + i];
+}
+- (void)setVertexSamplerStates:(const id<MTLSamplerState> *)samplers lodMinClamps:(const float *)mins
+                 lodMaxClamps:(const float *)maxs withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; i++)
+        [self setVertexSamplerState:samplers[i] lodMinClamp:mins[i] lodMaxClamp:maxs[i] atIndex:range.location + i];
 }
 - (void)setVertexSamplerStates:(const id<MTLSamplerState> *)samplers withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; i++) [self setVertexSamplerState:samplers[i] atIndex:range.location + i];
@@ -2169,6 +2193,9 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
 - (void)popDebugGroup {}
 - (void)insertDebugSignpost:(NSString *)string { (void)string; }
 @end
+
+#include "XnuCpuMetalPatches.h"
+#include "XnuCpuMetalParallel.h"
 
 @interface XcmBlitEncoder : XcmObject {
 @public
@@ -2667,6 +2694,10 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
                 ca0 ? ca0.clearColor.blue : 0.0, ca0 ? ca0.clearColor.alpha : 0.0, (__bridge void *)desc.depthAttachment.texture, (__bridge void *)desc.stencilAttachment.texture);
     }
     return eh ? (id<MTLRenderCommandEncoder>)[[XcmRenderEncoder alloc] initWithHandle:eh device:_device commandBuffer:self] : nil;
+}
+- (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc {
+    if (!_handle || !desc) return nil;
+    return (id<MTLParallelRenderCommandEncoder>)[[XcmParallelRenderEncoder alloc] initWithDescriptor:desc device:_device commandBuffer:self];
 }
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
     if (!_handle) return nil;
@@ -3673,6 +3704,8 @@ static id xcmDev_newRenderPSO(id self, SEL, MTLRenderPipelineDescriptor *desc, N
     rd.rasterization_enabled = desc.isRasterizationEnabled;
     rd.input_primitive_topology = (uint64_t)desc.inputPrimitiveTopology;
     rd.support_indirect_command_buffers = desc.supportIndirectCommandBuffers;
+    Xm2vTessellation tessellation = {};
+    if (xcmTessellation(desc, &tessellation)) rd.tessellation = &tessellation;
     std::vector<Xm2vVertexAttribute> vattrs;
     std::vector<Xm2vVertexLayout> vlayouts;
     if (MTLVertexDescriptor *vd = desc.vertexDescriptor) {

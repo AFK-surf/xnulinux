@@ -36,6 +36,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 mod indirect;
+mod patches;
 mod reflection;
 
 thread_local! {
@@ -237,6 +238,8 @@ pub struct Xm2vRenderPipelineDesc {
     pub vertex_attribute_count: u32,
     pub vertex_layouts: *const Xm2vVertexLayout,
     pub vertex_layout_count: u32,
+    /// Null for a pipeline whose vertex function is not a post-tessellation one
+    pub tessellation: *const patches::Xm2vTessellation,
 }
 
 /// One attachment of a render pass: its texture, what it resolves into, and its actions.
@@ -1600,6 +1603,9 @@ pub extern "C" fn xm2v_render_pipeline_new(
         rpd.alpha_to_one = d.alpha_to_one;
         rpd.rasterization_enabled = d.rasterization_enabled;
         rpd.support_indirect_command_buffers = d.support_indirect_command_buffers;
+        if !d.tessellation.is_null() {
+            rpd.tessellation = Some(patches::descriptor(get(d.tessellation)?)?);
+        }
         rpd.input_primitive_topology =
             raw_enum::<PrimitiveTopologyClass>(d.input_primitive_topology, "PrimitiveTopologyClass")?;
         if (d.vertex_attribute_count > 0 && !d.vertex_attributes.is_null())
@@ -2002,6 +2008,23 @@ pub extern "C" fn xm2v_compute_encoder_set_sampler(
         get_mut(enc)?
             .set_sampler_state(s, index)
             .map_err(|e| format!("set_sampler_state: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_compute_encoder_set_sampler_lod(
+    enc: *mut ComputeCommandEncoder,
+    samp: *mut SamplerState,
+    lod_min: f32,
+    lod_max: f32,
+    index: u32,
+) -> bool {
+    guard(false, || {
+        let s = if samp.is_null() { None } else { Some(get(samp)?) };
+        get_mut(enc)?
+            .set_sampler_state_with_lod_clamps(s, lod_min, lod_max, index)
+            .map_err(|e| format!("set_sampler_state_with_lod_clamps: {e:?}"))?;
         Ok(true)
     })
 }

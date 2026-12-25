@@ -71,6 +71,10 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
 - WebKit draws WebGPU's render bundles through indirect command buffers, which its shaders write as well. Without
   `newIndirectCommandBufferWithDescriptor:maxCommandCount:options:` the page loses its device. The bridge gives
   metal2vulkan's (`src/xnu-m2v-bridge/src/indirect.rs`), for draws, indexed draws and compute dispatches.
+- A pass of metal2vulkan has one encoder. The encoders of a parallel one (`parallelRenderCommandEncoderWithDescriptor:`)
+  keep their calls, and `endEncoding` makes them in the order Metal documents: the one in which the encoders were made.
+- A method the plugin does not have answers 0 and is logged to stderr ("stubbed CLASS METHOD"). Without that the program
+  ends with an unrecognized selector. Not there: mesh and tile shaders, ray tracing, sparse textures, residency sets.
 - A program can bind only what the pipeline's reflection lists (Blender does), and draws nothing without one.
   metal2vulkan knows what each function binds; the bridge gives it as JSON whose keys are the names of Metal's
   properties, and `XnuCpuMetalReflection.h` sets them on objects of Metal's classes.

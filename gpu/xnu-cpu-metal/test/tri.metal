@@ -122,3 +122,15 @@ kernel void encode_draw(constant IndirectCommands &icb [[buffer(0)]], const devi
 kernel void indirect_fill(device uint *out [[buffer(0)]], constant uint &value [[buffer(1)]], uint i [[thread_position_in_grid]]) {
     out[i] = value + i;
 }
+
+// A quad patch whose lower edge bends down between its corners, which only a tessellated one can show
+struct ControlPoint { float2 p [[attribute(0)]]; };
+struct QuadPatch { patch_control_point<ControlPoint> corners; };
+[[patch(quad, 4)]] vertex VOut patch_vertex(QuadPatch in [[stage_in]], float2 at [[position_in_patch]]) {
+    float2 p = mix(mix(in.corners[0].p, in.corners[1].p, at.x), mix(in.corners[3].p, in.corners[2].p, at.x), at.y);
+    p.y -= 2.0 * at.x * (1.0 - at.x) * (1.0 - at.y);
+    return { float4(p, 0.0, 1.0), float4(1.0) };
+}
+vertex VOut attribute_vertex(ControlPoint in [[stage_in]]) {
+    return { float4(in.p, 0.0, 1.0), float4(1.0) };
+}
