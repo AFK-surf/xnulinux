@@ -269,6 +269,12 @@ int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa)
 	return win_l1_err;
 }
 void fki_window_set(unsigned long long *slot, fki_u64 desc) { *slot = desc; win_set_calls++; }
+static int pm_registrations;		/* fki_pm_register() calls with both hooks */
+static int (*pm_suspend)(void);		/* what is registered now */
+void fki_pm_register(int (*on_suspend)(void), void (*on_resume)(void)) { pm_registrations += on_suspend && on_resume; pm_suspend = on_suspend; }
+void fki_pm_unregister(void) { pm_suspend = 0; }
+void fki_pm_park_cpu(void) {}
+int fki_pm_parked_count(void) { return 0; }
 int fki_kmem_alloc(unsigned long size, unsigned long high_va, fki_u64 pa_base, struct fki_region *r) { asked = size; return -12; }
 int fki_kmem_alias(struct fki_region *r, unsigned long va, unsigned long size) { return -95; }
 void fki_kmem_free(struct fki_region *r) {}
@@ -1174,6 +1180,17 @@ static int no_input(void)
 }
 static int c_input_none(void) { small(); return insmod(0, no_input); }
 
+/* host suspend: xnu.ko's hooks are registered for the run (arm_init) and gone when it ends */
+static int pm_hooks(void)
+{
+	int bad = 0;
+
+	CK(pm_registrations == 1 && !pm_suspend, "suspend hooks registered %d times, %s after the run", pm_registrations,
+	   pm_suspend ? "still there" : "gone");
+	return bad;
+}
+static int c_pm_hooks(void) { small(); pm_registrations = 0; return insmod(0, pm_hooks); }
+
 /*
  * The console's input is what a host process wrote to channel 0 (the module's own end of it, open from the load to the
  * unload): as much as is asked for, then the rest, then 0. One process after another writes there, each one's close the
@@ -1904,6 +1921,7 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "no disk=: a flush is -ENXIO, no fsync", c_disk_sync_none },
 	{ "input_in: whole records appended since the load, 0 while none wait, a read error as it is and then the same records", c_input },
 	{ "no input_in: -ENODEV, so XnuInput stops polling", c_input_none },
+	{ "host suspend: xnu.ko's hooks for the run, registered once and gone after it", c_pm_hooks },
 	{ "the console's input is what the host wrote to channel 0, which is not XNU's to open", c_console },
 	{ "XNU's channel: bytes each way, a ring that takes part of a write or none, the device closing and opening again", c_chan },
 	{ "XNU's shared memory: published as the host answers, withdrawn with the module", c_shm },
