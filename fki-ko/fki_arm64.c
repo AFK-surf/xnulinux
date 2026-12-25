@@ -670,9 +670,14 @@ void fki_arch_linux_runs(void (*fn)(void *), void *arg)
 {
 	unsigned long daif = read_sysreg(daif);
 	unsigned long sp = current_stack_pointer;
-	int cpu = smp_processor_id();
+	int cpu = raw_smp_processor_id();
 
-	if (on_task_stack(current, sp, 1))
+	/*
+	 * The alternate stack is this CPU's only one: in an interrupt (a stack of Linux's already) or on it, starting
+	 * from its top again would write over the frames of the call that is using it.
+	 */
+	if (in_interrupt() || on_task_stack(current, sp, 1) ||
+	    sp - (unsigned long)fki_alt_stack[cpu] < THREAD_SIZE)
 		fn(arg);
 	else
 		fki_run_on_stack(fn, arg, (char *)fki_alt_stack[cpu] + THREAD_SIZE);
