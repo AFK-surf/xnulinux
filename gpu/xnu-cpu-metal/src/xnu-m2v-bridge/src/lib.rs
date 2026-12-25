@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! C ABI bridge over `metal2vulkan` and `metal2vulkan-runtime` for xnulinux CPU Metal.
 
-use metal2vulkan::bind::SamplerDescriptor;
+use metal2vulkan::bind::{ArgumentDescriptor, SamplerDescriptor};
 use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues};
 use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
 use metal2vulkan::metal::{
@@ -1275,6 +1275,46 @@ pub extern "C" fn xm2v_function_new_argument_encoder(
 }
 
 /* ---- Argument Encoder ---- */
+
+#[repr(C)]
+pub struct Xm2vArgument {
+    pub data_type: u64,
+    pub access: u64,
+    pub texture_type: u64,
+    pub index: u32,
+    pub array_length: u32,
+    pub constant_block_alignment: u32,
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_device_new_argument_encoder(
+    dev: *const Device,
+    args: *const Xm2vArgument,
+    count: usize,
+) -> *mut ArgumentEncoder {
+    guard(std::ptr::null_mut(), || {
+        let args = if count == 0 || args.is_null() {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(args, count) }
+        };
+        let args = args
+            .iter()
+            .map(|a| {
+                let mut d = ArgumentDescriptor::new(raw_enum(a.data_type, "data type")?, a.index);
+                d.array_length = a.array_length;
+                d.access = raw_enum(a.access, "access")?;
+                d.texture_type = raw_enum(a.texture_type, "texture type")?;
+                d.constant_block_alignment = a.constant_block_alignment;
+                Ok(d)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let enc = get(dev)?
+            .new_argument_encoder_with_arguments(&args)
+            .map_err(|e| format!("new_argument_encoder_with_arguments: {e:?}"))?;
+        Ok(boxed(enc))
+    })
+}
 
 #[no_mangle]
 pub extern "C" fn xm2v_argument_encoder_release(enc: *mut ArgumentEncoder) {

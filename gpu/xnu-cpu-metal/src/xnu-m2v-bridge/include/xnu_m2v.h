@@ -271,6 +271,16 @@ uint32_t xm2v_function_type(const Xm2vFunction *fn);
 Xm2vArgumentEncoder *xm2v_function_new_argument_encoder(Xm2vFunction *fn, uint32_t buffer_index);
 
 /* Argument Encoder */
+typedef struct Xm2vArgument { /* MTLArgumentDescriptor */
+    uint64_t data_type;
+    uint64_t access;
+    uint64_t texture_type;
+    uint32_t index;
+    uint32_t array_length;
+    uint32_t constant_block_alignment;
+} Xm2vArgument;
+
+Xm2vArgumentEncoder *xm2v_device_new_argument_encoder(const Xm2vDevice *dev, const Xm2vArgument *args, size_t count);
 void xm2v_argument_encoder_release(Xm2vArgumentEncoder *enc);
 uint64_t xm2v_argument_encoder_encoded_length(const Xm2vArgumentEncoder *enc);
 uint64_t xm2v_argument_encoder_alignment(const Xm2vArgumentEncoder *enc);

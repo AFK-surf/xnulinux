@@ -745,9 +745,10 @@ static int run_array_reference_test(id<MTLDevice> dev, NSString *metallibPath) {
     return ok ? 0 : 1;
 }
 
-// Textures bound to the function, their samplers in an argument buffer, as Blender's EEVEE has them
-static int run_argument_sampler_test(id<MTLDevice> dev, NSString *metallibPath) {
-    printf("\n=== Bound textures through an argument buffer's samplers ===\n");
+// Textures bound to the function, their samplers in an argument buffer, as Blender's EEVEE has them.
+// The buffer's layout comes from the function, or from a list of arguments as WebKit's WebGPU makes it.
+static int run_argument_sampler_test(id<MTLDevice> dev, NSString *metallibPath, bool listed) {
+    printf("\n=== Bound textures through an argument buffer's samplers (%s layout) ===\n", listed ? "listed" : "the function's");
     NSError *err = nil;
     id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:metallibPath] error:&err];
     id<MTLFunction> fn = [lib newFunctionWithName:@"argument_samplers"];
@@ -761,6 +762,21 @@ static int run_argument_sampler_test(id<MTLDevice> dev, NSString *metallibPath) 
         [textures[i] replaceRegion:MTLRegionMake2D(0, 0, 2, 1) mipmapLevel:0 withBytes:texels bytesPerRow:sizeof(texels)];
     }
     id<MTLArgumentEncoder> args = [fn newArgumentEncoderWithBufferIndex:0];
+    if (listed) {
+        NSMutableArray *list = [NSMutableArray array];
+        for (NSUInteger i = 0; i < 3; i++) {
+            MTLArgumentDescriptor *a = [MTLArgumentDescriptor argumentDescriptor];
+            a.dataType = MTLDataTypeSampler;
+            a.index = i;
+            [list addObject:a];
+        }
+        id<MTLArgumentEncoder> encoder = [dev newArgumentEncoderWithArguments:list];
+        if (!encoder || encoder.encodedLength != args.encodedLength) {
+            printf("Argument samplers verdict: FAIL (%lu bytes, wanted %lu)\n", (unsigned long)encoder.encodedLength, (unsigned long)args.encodedLength);
+            return 1;
+        }
+        args = encoder;
+    }
     id<MTLBuffer> table = [dev newBufferWithLength:args.encodedLength options:MTLResourceStorageModeShared];
     [args setArgumentBuffer:table offset:0];
     NSMutableArray *samplers = [NSMutableArray array];
@@ -938,9 +954,10 @@ int main(int argc, const char **argv) {
         int rc5 = run_array_reference_test(dev, [NSString stringWithUTF8String:argv[2]]);
         int rc6 = run_reflection_test(dev, [NSString stringWithUTF8String:argv[2]]);
         int rc7 = run_long_line_test(dev, [NSString stringWithUTF8String:argv[2]]);
-        int rc8 = run_argument_sampler_test(dev, [NSString stringWithUTF8String:argv[2]]);
+        int rc8 = run_argument_sampler_test(dev, [NSString stringWithUTF8String:argv[2]], false);
+        int rc9 = run_argument_sampler_test(dev, [NSString stringWithUTF8String:argv[2]], true);
         // (the comparison with the Mac's own GPU is not this device's business under the sandbox)
         int rc2 = noWrite ? 0 : run_coreimage_blur_test(dev);
-        return (rc1 == 0 && rc2 == 0 && rc3 == 0 && rc4 == 0 && rc5 == 0 && rc6 == 0 && rc7 == 0 && rc8 == 0) ? 0 : 1;
+        return (rc1 == 0 && rc2 == 0 && rc3 == 0 && rc4 == 0 && rc5 == 0 && rc6 == 0 && rc7 == 0 && rc8 == 0 && rc9 == 0) ? 0 : 1;
     }
 }

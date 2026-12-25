@@ -2830,6 +2830,7 @@ static id xcmDev_newEvent(id self, SEL) NS_RETURNS_RETAINED;
 static id xcmDev_newSharedEvent(id self, SEL) NS_RETURNS_RETAINED;
 static id xcmDev_newSharedEventOpts(id self, SEL, NSUInteger) NS_RETURNS_RETAINED;
 static id xcmDev_newSharedEventWithHandle(id self, SEL, MTLSharedEventHandle *) NS_RETURNS_RETAINED;
+static id xcmDev_newArgumentEncoder(id self, SEL, NSArray<MTLArgumentDescriptor *> *) NS_RETURNS_RETAINED;
 static id xcmDev_newFence(id self, SEL) NS_RETURNS_RETAINED;
 static id xcmDev_newHeap(id self, SEL, MTLHeapDescriptor *) NS_RETURNS_RETAINED;
 
@@ -3845,6 +3846,22 @@ static id xcmDev_newSharedEventWithHandle(id self, SEL, MTLSharedEventHandle *ha
     Xm2vSharedEvent *ev = xm2v_shared_event_new_with_handle(gXm2vDevice, ((XcmSharedEventHandle *)handle)->_handle);
     return ev ? [[XcmSharedEvent alloc] initWithHandle:ev] : nil;
 }
+static id xcmDev_newArgumentEncoder(id self, SEL, NSArray<MTLArgumentDescriptor *> *arguments) {
+    if (!gXm2vDevice) return nil;
+    std::vector<Xm2vArgument> args;
+    args.reserve(arguments.count);
+    for (MTLArgumentDescriptor *a in arguments)
+        args.push_back({.data_type = a.dataType, .access = a.access, .texture_type = a.textureType,
+                        .index = (uint32_t)a.index, .array_length = (uint32_t)a.arrayLength,
+                        .constant_block_alignment = (uint32_t)a.constantBlockAlignment});
+    Xm2vArgumentEncoder *enc = xm2v_device_new_argument_encoder(gXm2vDevice, args.data(), args.size());
+    if (!enc) {
+        os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: argument encoder of %lu arguments failed: %{public}s",
+                     (unsigned long)args.size(), xm2v_last_error() ?: "?");
+        return nil;
+    }
+    return [[XcmArgumentEncoder alloc] initWithHandle:enc device:self];
+}
 static id xcmDev_newFence(id self, SEL) {
     if (!gXm2vDevice) return nil;
     Xm2vFence *f = xm2v_fence_new(gXm2vDevice);
@@ -4054,6 +4071,7 @@ static Class createBackendDeviceClass(void) {
             {"newSharedEvent", (IMP)xcmDev_newSharedEvent, "@16@0:8"},
             {"newSharedEventWithOptions:", (IMP)xcmDev_newSharedEventOpts, "@24@0:8Q16"},
             {"newSharedEventWithHandle:", (IMP)xcmDev_newSharedEventWithHandle, "@24@0:8@16"},
+            {"newArgumentEncoderWithArguments:", (IMP)xcmDev_newArgumentEncoder, "@24@0:8@16"},
             {"newFence", (IMP)xcmDev_newFence, "@16@0:8"},
             {"newHeapWithDescriptor:", (IMP)xcmDev_newHeap, "@24@0:8@16"},
             {"heapTextureSizeAndAlignWithDescriptor:", (IMP)xcmDev_heapTexSizeAndAlign, "{?=QQ}24@0:8@16"},
