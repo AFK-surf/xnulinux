@@ -46,8 +46,8 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);   // machine_routines.
 
 // macOS 27.3's offsets (26C62). The addresses in these comments are those of the 26.5 collection where each was first found; k27/TODO.md
 // names the same instruction of the same function in 27's. 27.3's IOMobileFramebuffer is 0x5c0 bytes larger than 27.2's (after
-// kHardwareStarted), which moves every field of IOMobileFramebufferLegacy by that, and IOMFBSwapIORequest has 160 bytes more before
-// kSwapInfoA, 392 before kSwapMainSurface and 656 before kSwapNext.
+// kHardwareStarted), which moves every field of IOMobileFramebufferLegacy by that (kSwapInfoHeld by 8 more), and IOMFBSwapIORequest
+// has 160 bytes more before kSwapRequestedTime, 392 before kSwapMainSurface and 656 before kSwapNext.
 // IOMobileFramebufferLegacy (instance 0x23a0)
 static constexpr size_t kCurrentSwap = 8192;       // the swap being programmed (swap_begin_gated 0x...dba5c, clean_queue_gated)
 static constexpr size_t kSwapQueueFirst = 8200;    // TAILQ head of the pending swaps
@@ -59,8 +59,7 @@ static constexpr size_t kAPIPowerState = 8656;     // u32: setAPIPowerState's st
 static constexpr size_t kHardwarePowered = 8660;   // u32: the display is powered ("PowerStates-Cntr" in swap_wait_gated's report); with
                                                    // kHardwareStarted set, swap_wait fails kIOReturnOffline while it is 0 (0x...2d1e4)
 static constexpr size_t kSwapWaitID = 8636;      // u32: the swap swap_wait is on (swap_wait_gated)
-static constexpr size_t kSwapInfoHeld = 9106;      // u16: swap info notifications are held (notify_swap_done_gated 0x...d9430)
-static constexpr size_t kSwapInfoTime = 264;       // the swap info's time (notify_swap_done_gated 0x...d93f0)
+static constexpr size_t kSwapInfoHeld = 9114;      // u16: swap info notifications are held (notify_swap_done_gated 0x...d9430)
 // IOMobileFramebuffer (instance 144): set before power management in AppleParavirtDisplay's start_hardware block (0x...d8e90)
 static constexpr size_t kHardwareStarted = 140;
 // IOMFBSwapIORequest
@@ -68,8 +67,8 @@ static constexpr size_t kSwapLayers = 1144;         // bit i: layer i changes, t
 static constexpr size_t kSwapSourceRects = 16;     // layer i's {x, y, width, height} in its surface at + 16 * i, 24.8 fixed point
 static constexpr size_t kSwapTargetRects = 80;     // and on the display
 static constexpr size_t kSwapDropReasons = 1164;    // programmed when nothing but bit 3 is set, else dropped (swap_begin_gated 0x...dbac0)
-static constexpr size_t kSwapInfoA = 1072;         // swap info words 3 and 4 (notify_swap_done_gated 0x...d93f4)
-static constexpr size_t kSwapInfoB = 1136;
+static constexpr size_t kSwapRequestedTime = 1072; // u64: swap info word 2 (notify_swap_done_gated 0x...d93f4)
+static constexpr size_t kSwapFlags = 1136;         // u32: swap info word 3
 static constexpr size_t kSwapMainSurface = 3336;   // layer i's surface at + 8 * i
 static constexpr unsigned kSwapLayerCount = 4;
 static constexpr size_t kSwapSerial = 1140;     // u32: the swap's ID (swap_queue)
@@ -206,6 +205,7 @@ public:
     IOReturn swap_set_color_matrix(IOMFBColorFixedMatrix *, IOMFBColorMatrixFunction, unsigned int) override;
     IOReturn set_notify_tag_mask_gated(IOMFB_NotificationType, IOMFBNotifyRequest *, unsigned int) override;
     IOReturn supported_frame_info(unsigned int, unsigned int *, char (*)[64], unsigned int *) override;
+    bool finfo_support_io_shared_queue() override {return false;}   // do_swap_info_notify_gated sends messages
     IOReturn factory_portal(void *, task *) override;
     IOReturn executeFactoryConfigurations_gated() override;
     IOReturn set_frame_info_notification_state_gated(IOMFBNotifyRequest *, bool) override;
@@ -2040,7 +2040,20 @@ IOReturn XnuDisplay::set_notify_tag_mask_gated(IOMFB_NotificationType type, IOMF
     at<uint32_t>(request, kNotifyMask) = mask;
     return kIOReturnSuccess;
 }
-IOReturn XnuDisplay::supported_frame_info(unsigned int, unsigned int *, char (*)[64], unsigned int *) {return kIOReturnUnsupported;}
+// The names of the swap info words, from AppleParavirtDisplay's table. It never lists them, so CoreAnimation there knows a refresh only
+// from a swap's completion; after a frame that outlasts its interest in refreshes, WindowServer waits for one in the past, busy, and
+// draws nothing until there is input. With the presentation times it extrapolates the refreshes.
+IOReturn XnuDisplay::supported_frame_info(unsigned int index, unsigned int *count, char (*name)[64], unsigned int *transport)
+{
+    static const char *const names[] = {"Presentation_time", "Presentation_delta", "Requested_presentation", "Flags", "CA_mode"};
+    static_assert(sizeof(names) / sizeof(*names) == sizeof(SwapInfo::words) / sizeof(uint64_t), "a name per swap info word");
+    *count = sizeof(names) / sizeof(*names);
+    *transport = 0;   // as finfo_support_io_shared_queue
+    if (index >= *count)
+        return kIOReturnBadArgument;
+    strlcpy(*name, names[index], sizeof(*name));
+    return kIOReturnSuccess;
+}
 IOReturn XnuDisplay::factory_portal(void *, task *) {return kIOReturnUnsupported;}
 IOReturn XnuDisplay::executeFactoryConfigurations_gated() {return kIOReturnUnsupported;}
 IOReturn XnuDisplay::set_frame_info_notification_state_gated(IOMFBNotifyRequest *, bool) {return kIOReturnSuccess;}
@@ -2053,7 +2066,7 @@ IOReturn XnuDisplay::notify_swap_done_gated(unsigned int swapID, ::SwapInfoBlob 
     if (at<uint32_t>(swap, kSwapDropReasons))
         return kIOReturnUnsupported;
     SwapInfo *info = &fSwapInfo[fSwapInfoWrite];
-    *info = {swapID, {at<uint64_t>(this, kSwapInfoTime), 0, at<uint64_t>(swap, kSwapInfoA), at<uint32_t>(swap, kSwapInfoB), 0}};
+    *info = {swapID, {mach_absolute_time(), 0, at<uint64_t>(swap, kSwapRequestedTime), at<uint32_t>(swap, kSwapFlags), 0}};
     if (at<uint16_t>(this, kSwapInfoHeld)) {
         fSwapInfoWrite = (fSwapInfoWrite + 1) % kSwapInfoRing;
         return kIOReturnSuccess;

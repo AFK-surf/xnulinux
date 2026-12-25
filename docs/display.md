@@ -19,6 +19,10 @@ To WindowServer a new mode is a new display: XnuDisplay unplugs the display, pub
 second later. Windows keep their place in points. The display has no scaler, so
 System Settings offers the current mode only.
 
+XnuDisplay tells WindowServer when each frame was shown (`supported_frame_info`). CoreAnimation counts the refreshes from
+that time. Without it, WindowServer waits for a refresh in the past after a frame that takes long: it is busy, and the
+picture stands still until there is input. `tests/hosted/display-frame-info.c` checks that the times arrive.
+
 ## The frames on the host
 
 - **The dump.** With `fb_dump=FILE` and `fb_dump_ms=N`, XnuDisplay copies each frame into the framebuffer and a thread
