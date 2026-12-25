@@ -18,6 +18,11 @@
 - (id)initWithAcceleratorPort:(unsigned)port;
 @end
 
+@protocol LinearTextureSPI <MTLBuffer>
+- (id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)offset
+                                     bytesPerRow:(NSUInteger)bytesPerRow bytesPerImage:(NSUInteger)bytesPerImage;
+@end
+
 static int run_render_pass_test(id<MTLDevice> dev, NSString *triMetallibPath) {
     printf("\n=== [Test A] Render Pass (clear blue + orange triangle -> 64x64 RGBA8) ===\n");
     NSError *err = nil;
@@ -572,8 +577,52 @@ static int run_browser_pass_test(id<MTLDevice> dev, NSString *triMetallibPath) {
         // (64,0,0,255) and (0,128,0,255), each through its own sampler: their sum
         px = drawn(pairs, solid(64, 0, 0, 255, nullptr), solid(0, 128, 0, 255, nullptr));
         CHECK(is(px, 64, 128, 0, 255), "a texture and sampler from an array at a computed index: the sum is (%u,%u,%u,%u)", SHOWN(px));
+
+        // A video's surface ('420v' under BT.709, '420f' under BT.601) as the one texture Core Animation makes of its
+        // two planes: grey but for its middle, whose colour is read; then another picture in the same surface
+        auto video = [&](OSType type, CFStringRef matrix, MTLTextureUsage usage, const uint8_t (*pictures)[3], const uint8_t (*want)[3]) {
+            const size_t w = 200, h = 120, row = 256;
+            auto plane = [&](size_t pw, size_t ph, size_t element, size_t offset) {
+                return @{ (id)kIOSurfacePlaneWidth: @(pw), (id)kIOSurfacePlaneHeight: @(ph), (id)kIOSurfacePlaneBytesPerElement: @(element),
+                          (id)kIOSurfacePlaneBytesPerRow: @(row), (id)kIOSurfacePlaneOffset: @(offset), (id)kIOSurfacePlaneSize: @(row * ph) };
+            };
+            IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)@{ (id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h),
+                (id)kIOSurfacePixelFormat: @((uint32_t)type), (id)kIOSurfaceAllocSize: @(row * h * 3 / 2),
+                (id)kIOSurfacePlaneInfo: @[ plane(w, h, 1, 0), plane(w / 2, h / 2, 2, row * h) ] });
+            CHECK(surf != nullptr, "video: no surface of type %#x", (unsigned)type);
+            if (!surf) return;
+            IOSurfaceSetValue(surf, CFSTR("IOSurfaceYCbCrMatrix"), matrix);
+            MTLTextureDescriptor *vd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)500 /* YCBCR8_420_2P */
+                                                                                          width:w height:h mipmapped:NO];
+            vd.usage = usage;
+            id<MTLTexture> t = nil;
+            for (int k = 0; k < 2; k++) {
+                IOSurfaceLock(surf, 0, nullptr);
+                uint8_t *y = (uint8_t *)IOSurfaceGetBaseAddressOfPlane(surf, 0), *c = (uint8_t *)IOSurfaceGetBaseAddressOfPlane(surf, 1);
+                memset(y, 128, row * h); memset(c, 128, row * h / 2);
+                for (size_t j = h / 2 - 4; j < h / 2 + 4; j++) memset(y + j * row + w / 2 - 4, pictures[k][0], 8);
+                for (size_t j = h / 4 - 2; j < h / 4 + 2; j++)
+                    for (size_t i = w / 4 - 2; i < w / 4 + 2; i++) { c[j * row + i * 2] = pictures[k][1]; c[j * row + i * 2 + 1] = pictures[k][2]; }
+                IOSurfaceUnlock(surf, 0, nullptr);
+                if (!t) t = [dev newTextureWithDescriptor:vd iosurface:surf plane:0];
+                CHECK(t != nil, "video: no texture over a surface of type %#x with usage %#lx", (unsigned)type, (unsigned long)usage);
+                if (!t) break;
+                const uint8_t *got = drawn(sample, t, nil);
+                CHECK(abs(got[0] - want[k][0]) <= 2 && abs(got[1] - want[k][1]) <= 2 && abs(got[2] - want[k][2]) <= 2 && got[3] == 255,
+                      "video: picture %d of type %#x with usage %#lx reads (%u,%u,%u,%u), not (%u,%u,%u)", k, (unsigned)type,
+                      (unsigned long)usage, SHOWN(got), want[k][0], want[k][1], want[k][2]);
+            }
+            CFRelease(surf);
+        };
+        const uint8_t v709[2][3] = { { 63, 102, 240 }, { 90, 178, 151 } }, f601[2][3] = { { 29, 255, 107 }, { 97, 181, 150 } };
+        const uint8_t v709Read[2][3] = { { 255, 0, 0 }, { 128, 63, 192 } }, f601Read[2][3] = { { 0, 0, 254 }, { 128, 63, 191 } };
+        const MTLTextureUsage usages[] = { MTLTextureUsageShaderRead, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget };
+        for (MTLTextureUsage usage : usages) {
+            video('420v', CFSTR("ITU_R_709_2"), usage, v709, v709Read);
+            video('420f', CFSTR("ITU_R_601_4"), usage, f601, f601Read);
+        }
         #undef SHOWN
-        printf("  swizzles and texture pairs at a computed index: read\n");
+        printf("  swizzles, texture pairs at a computed index and video surfaces: read\n");
     }
     // 12. A surface read while its writer holds the lock, and again once it has been locked after the write
     {
@@ -659,6 +708,48 @@ static int run_browser_pass_test(id<MTLDevice> dev, NSString *triMetallibPath) {
         [color getBytes:px bytesPerRow:8 * 16 fromRegion:MTLRegionMake2D(7, 3, 1, 1) mipmapLevel:0];
         CHECK(px[0] == 0x44332211 && px[1] == px[0] && px[2] == px[0] && px[3] == px[0] && px[4] == 0xeeeeeeee,
               "a texel of a 4-sample RGBA8Unorm texture reads %08x %08x %08x %08x, then %08x", px[0], px[1], px[2], px[3], px[4]);
+    }
+
+    // 14. A 2D array over a buffer: each slice starts its rows' bytes, rounded up to 128, after the one before, whatever the
+    // bytes per image say. A pass that clears one slice leaves every other byte of the buffer.
+    {
+        const NSUInteger w = 4, h = 3, slices = 3, bpr = 20, stride = 128, offset = 16, length = 512;
+        id<MTLBuffer> b = [dev newBufferWithLength:length options:MTLResourceStorageModeShared];
+        uint8_t *bytes = (uint8_t *)b.contents, want[length];
+        for (NSUInteger i = 0; i < length; i++) want[i] = bytes[i] = (uint8_t)(i * 7 + 3);
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:NO];
+        td.textureType = MTLTextureType2DArray;
+        td.arrayLength = slices;
+        td.storageMode = MTLStorageModeShared;
+        td.usage = kTarget;
+        id<MTLTexture> t = [(id<LinearTextureSPI>)b newLinearTextureWithDescriptor:td offset:offset bytesPerRow:bpr bytesPerImage:bpr * h];
+        CHECK(t, "no 2D array over a buffer");
+        if (t) {
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = t;
+            rp.colorAttachments[0].slice = 1;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            rp.colorAttachments[0].clearColor = MTLClearColorMake(0x11 / 255.0, 0x22 / 255.0, 0x33 / 255.0, 0x44 / 255.0);
+            id<MTLBuffer> last = [dev newBufferWithLength:w * h * 4 options:MTLResourceStorageModeShared];
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            [[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit copyFromTexture:t sourceSlice:2 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+                         toBuffer:last destinationOffset:0 destinationBytesPerRow:w * 4 destinationBytesPerImage:w * h * 4];
+            [blit endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            const uint8_t cleared[4] = { 0x11, 0x22, 0x33, 0x44 };
+            for (NSUInteger y = 0; y < h; y++) {
+                CHECK(!memcmp((const uint8_t *)last.contents + y * w * 4, want + offset + 2 * stride + y * bpr, w * 4),
+                      "row %lu of an array's last slice is not the buffer's bytes", (unsigned long)y);
+                for (NSUInteger x = 0; x < w; x++) memcpy(want + offset + stride + y * bpr + x * 4, cleared, 4);
+            }
+            NSUInteger wrong = 0;
+            while (wrong < length && bytes[wrong] == want[wrong]) wrong++;
+            CHECK(wrong == length, "after a clear of slice 1 of an array over a buffer, byte %lu is %02x", (unsigned long)wrong, bytes[wrong]);
+        }
     }
     #undef CHECK
     printf("Browser passes verdict: %s\n", failed ? "FAIL" : "PASS");

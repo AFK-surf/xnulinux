@@ -1,0 +1,140 @@
+Upstream: Mesa 26.3.1 (https://archive.mesa3d.org/mesa-26.3.1.tar.xz)
+Upstream-License: MIT
+Patch-License: MIT (provided under the same license as upstream)
+Subject: venus: VK_EXT_external_memory_host where the renderer imports dma-bufs only
+
+Honeykrisp imports no host pointers, so the renderer lists no VK_EXT_external_memory_host and 0011 left the extension
+off: every no-copy buffer of an application became a copy of its pages, and WindowServer copied each IOSurface it drew
+into a texture. xnudrmd on Honeykrisp hands libxnudrm's resource of the pages to the renderer as a dma-buf, which it
+imports. Where the renderer imports dma-bufs and no host pointers, the extension is there too, and the renderer's
+buffers, images and external memory queries name its dma-buf type for HOST_ALLOCATION memory, as for any other type
+it does not import itself; the import goes as before, by the resource.
+
+diff --git a/src/virtio/vulkan/vn_buffer.c b/src/virtio/vulkan/vn_buffer.c
+index e16ada0..5c13930 100644
+--- a/src/virtio/vulkan/vn_buffer.c
++++ b/src/virtio/vulkan/vn_buffer.c
+@@ -413,7 +413,7 @@ vn_CreateBuffer(VkDevice device,
+    if (external_info && external_info->handleTypes &&
+        external_info->handleTypes != renderer_handle_type &&
+        external_info->handleTypes !=
+-          dev->physical_device->external_memory.host_pointer_handle_type) {
++          dev->physical_device->external_memory.host_pointer_renderer_type) {
+       pCreateInfo = vn_buffer_fix_create_info(
+          pCreateInfo, renderer_handle_type, &local_info);
+    }
+diff --git a/src/virtio/vulkan/vn_image.c b/src/virtio/vulkan/vn_image.c
+index 274ff5e..77d8ee0 100644
+--- a/src/virtio/vulkan/vn_image.c
++++ b/src/virtio/vulkan/vn_image.c
+@@ -604,7 +604,7 @@ vn_CreateImage(VkDevice device,
+       if (external_info &&
+           external_info->handleTypes != renderer_handle_type &&
+           external_info->handleTypes !=
+-             dev->physical_device->external_memory.host_pointer_handle_type) {
++             dev->physical_device->external_memory.host_pointer_renderer_type) {
+          pCreateInfo = vn_image_fix_create_info(
+             pCreateInfo, renderer_handle_type, &local_info);
+       }
+diff --git a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/vn_physical_device.c
+index 5838985..4ccfc7b 100644
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -1090,6 +1090,20 @@ vn_physical_device_init_memory_properties(
+    }
+ }
+ 
++#ifdef VN_XNUDRM
++/* the renderer's driver imports no host pointers but dma-bufs: libxnudrm's resource of the pages reaches it as a dma-buf
++ * (xnudrmd on Honeykrisp), and the memory is imported as one
++ */
++static bool
++vn_physical_device_host_pointer_as_dma_buf(
++   const struct vn_physical_device *physical_dev)
++{
++   return !physical_dev->renderer_extensions.EXT_external_memory_host &&
++          physical_dev->renderer_extensions.EXT_external_memory_dma_buf &&
++          physical_dev->instance->renderer->info.has_dma_buf_import;
++}
++#endif
++
+ static void
+ vn_physical_device_init_external_memory(
+    struct vn_physical_device *physical_dev)
+@@ -1134,6 +1148,13 @@ vn_physical_device_init_external_memory(
+    if (physical_dev->renderer_extensions.EXT_external_memory_host) {
+       physical_dev->external_memory.host_pointer_handle_type =
+          VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
++      physical_dev->external_memory.host_pointer_renderer_type =
++         VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
++   } else if (vn_physical_device_host_pointer_as_dma_buf(physical_dev)) {
++      physical_dev->external_memory.host_pointer_handle_type =
++         VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
++      physical_dev->external_memory.host_pointer_renderer_type =
++         VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+    }
+ #endif
+ }
+@@ -1262,7 +1283,8 @@ vn_physical_device_get_native_extensions(
+ #endif
+ #ifdef VN_XNUDRM
+    /* the pages reach the renderer as a resource (libxnudrm), where it imports such resources */
+-   exts->EXT_external_memory_host = renderer_exts->EXT_external_memory_host;
++   exts->EXT_external_memory_host = renderer_exts->EXT_external_memory_host ||
++                                    vn_physical_device_host_pointer_as_dma_buf(physical_dev);
+ #endif
+    /* use common implementation */
+    exts->EXT_tooling_info = true;
+@@ -2875,6 +2897,21 @@ vn_GetPhysicalDeviceImageFormatProperties2(
+    }
+ 
+    struct vn_physical_device_image_format_info local_info;
++#ifdef VN_XNUDRM
++   /* the renderer's answer for its type of such memory, with the tiling asked */
++   if (host_pointer &&
++       physical_dev->external_memory.host_pointer_renderer_type !=
++          external_info->handleType) {
++      pImageFormatInfo = vn_physical_device_fix_image_format_info(
++         pImageFormatInfo,
++         physical_dev->external_memory.host_pointer_renderer_type,
++         &local_info);
++      if (!pImageFormatInfo) {
++         return vn_error(physical_dev->instance,
++                         VK_ERROR_FORMAT_NOT_SUPPORTED);
++      }
++   }
++#endif
+    if (external_info && !host_pointer) {
+       assert(
+          external_info->handleType !=
+@@ -2988,10 +3025,12 @@ vn_GetPhysicalDeviceExternalBufferProperties(
+       &pExternalBufferProperties->externalMemoryProperties;
+    if (pExternalBufferInfo->handleType &
+        physical_dev->external_memory.host_pointer_handle_type) {
+-      /* the renderer's answer for the same type: there is only import */
++      /* the renderer's answer for its type of such memory: there is only import */
++      VkPhysicalDeviceExternalBufferInfo renderer_info = *pExternalBufferInfo;
++      renderer_info.handleType =
++         physical_dev->external_memory.host_pointer_renderer_type;
+       vn_call_vkGetPhysicalDeviceExternalBufferProperties(
+-         ring, physicalDevice, pExternalBufferInfo,
+-         pExternalBufferProperties);
++         ring, physicalDevice, &renderer_info, pExternalBufferProperties);
+       props->externalMemoryFeatures &=
+          ~VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
+       props->compatibleHandleTypes = pExternalBufferInfo->handleType;
+diff --git a/src/virtio/vulkan/vn_physical_device.h b/src/virtio/vulkan/vn_physical_device.h
+index 8a7583c..5ac1d02 100644
+--- a/src/virtio/vulkan/vn_physical_device.h
++++ b/src/virtio/vulkan/vn_physical_device.h
+@@ -122,6 +122,10 @@ struct vn_physical_device {
+        * renderer_handle_type; 0 without VK_EXT_external_memory_host
+        */
+       VkExternalMemoryHandleTypeFlagBits host_pointer_handle_type;
++      /* what the renderer's buffers, images and queries name for such memory: host_pointer_handle_type where its driver
++       * imports host pointers, else its dma-buf type, where libxnudrm's resources of the pages reach it as dma-bufs
++       * (xnudrmd on Honeykrisp) */
++      VkExternalMemoryHandleTypeFlagBits host_pointer_renderer_type;
+    } external_memory;
+ 
+    VkExternalFenceHandleTypeFlags external_fence_handles;

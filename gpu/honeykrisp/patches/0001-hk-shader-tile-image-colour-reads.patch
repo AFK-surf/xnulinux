@@ -1,0 +1,339 @@
+Upstream: Mesa 26.3.1 (https://archive.mesa3d.org/mesa-26.3.1.tar.xz)
+Upstream-License: MIT
+Patch-License: MIT (provided under the same license as upstream)
+Subject: hk: VK_EXT_shader_tile_image, colour reads
+
+A draw that reads its own colour attachment (Metal's framebuffer fetch) goes through the attachment feedback loop without
+this: a read of the image in memory, after a barrier that ends the render, so the attachment is stored and loaded again for
+each such draw. macOS's WindowServer blends so: 92 such draws a frame of 3024x1964 while a window is dragged on an M2 Pro,
+in 59 passes, 10 ms of the GPU's time where a frame at 120 Hz has 8.3 (5.7 with this).
+
+The hardware reads the tile in rasterization order (wait_pix before ld_tile, as the GL driver's coherent fbfetch does), with
+no barrier and the render going on. metal2vulkan takes a tile image for [[color(n)]] where the device has the extension
+with coherent reads. The read is lowered to load_output with fb_fetch_output, then by agx_nir_lower_tilebuffer after the
+outputs went to the epilog, against the layout hk_CmdBeginRendering builds from the same formats. The tile holds only the
+format's channels: the others read as an image read reads them.
+
+Colour alone, at any sample count, where the state that lays the tile out is known with the fragment shader: the colour
+formats, the samples, no spilled attachment, and attachment locations that are the identity. A tile image has no read of
+memory to fall back to: a pipeline without that state (the fragment shader of a graphics pipeline library, a shader object)
+is refused with VK_ERROR_FEATURE_NOT_PRESENT and says why.
+
+hk_hash_graphics_state hashed only the vertex key of a part holding both the vertex and the fragment stage, so a cached
+fragment shader of another fragment key could be taken for it: it now hashes both.
+
+diff --git a/src/asahi/vulkan/hk_physical_device.c b/src/asahi/vulkan/hk_physical_device.c
+index bbfda00..3e5b1ce 100644
+--- a/src/asahi/vulkan/hk_physical_device.c
++++ b/src/asahi/vulkan/hk_physical_device.c
+@@ -213,6 +213,7 @@ hk_get_device_extensions(const struct hk_instance *instance,
+       .EXT_shader_subgroup_ballot = true,
+       .EXT_shader_subgroup_vote = true,
+       .EXT_shader_uniform_buffer_unsized_array = true,
++      .EXT_shader_tile_image = true,
+       .EXT_shader_viewport_index_layer = true,
+       .EXT_subgroup_size_control = true,
+ #ifdef HK_USE_WSI_PLATFORM
+@@ -615,6 +616,11 @@ hk_get_device_features(
+       .provokingVertexLast = true,
+       .transformFeedbackPreservesProvokingVertex = true,
+ 
++      /* VK_EXT_shader_tile_image: colour alone (hk_shader.c) */
++      .shaderTileImageColorReadAccess = true,
++      .shaderTileImageDepthReadAccess = false,
++      .shaderTileImageStencilReadAccess = false,
++
+       /* VK_KHR_robustness2 */
+       .robustBufferAccess2 = true,
+       .robustImageAccess2 = true,
+@@ -1018,6 +1024,11 @@ hk_get_device_properties(const struct agx_device *dev,
+ 
+       /* VK_EXT_physical_device_drm gets populated later */
+ 
++      /* VK_EXT_shader_tile_image */
++      .shaderTileImageCoherentReadAccelerated = true,
++      .shaderTileImageReadSampleFromPixelRateInvocation = false,
++      .shaderTileImageReadFromHelperInvocation = false,
++
+       /* VK_EXT_provoking_vertex */
+       .provokingVertexModePerPipeline = true,
+       .transformFeedbackPreservesTriangleFanProvokingVertex = true,
+diff --git a/src/asahi/vulkan/hk_shader.c b/src/asahi/vulkan/hk_shader.c
+index da99bff..1960f34 100644
+--- a/src/asahi/vulkan/hk_shader.c
++++ b/src/asahi/vulkan/hk_shader.c
+@@ -23,6 +23,7 @@
+ #include "hk_cmd_buffer.h"
+ #include "hk_descriptor_set_layout.h"
+ #include "hk_device.h"
++#include "hk_image.h"
+ #include "hk_physical_device.h"
+ #include "hk_sampler.h"
+ #include "hk_shader.h"
+@@ -69,9 +70,16 @@ struct hk_fs_key {
+     */
+    bool force_sample_shading;
+ 
+-   uint8_t pad[2];
++   /** Nonzero where the state fixes the tilebuffer, so the shader may read tile
++    * images (VK_EXT_shader_tile_image): the render's sample count, with the
++    * colour formats the tilebuffer is laid out from. The render's tilebuffer is
++    * built from the same formats and samples.
++    */
++   uint8_t tib_samples;
++   uint8_t tib_rt_count;
++   uint16_t tib_formats[HK_MAX_RTS]; /* enum pipe_format */
+ };
+-static_assert(sizeof(struct hk_fs_key) == 4, "packed");
++static_assert(sizeof(struct hk_fs_key) == 4 + 2 * HK_MAX_RTS, "packed");
+ 
+ struct hk_vs_key {
+    struct agx_velem_key attribs[32];
+@@ -223,6 +231,141 @@ hk_populate_vs_key(struct hk_vs_key *key,
+    }
+ }
+ 
++/* The tilebuffer a fragment shader that reads tile images was compiled for, as
++ * hk_CmdBeginRendering lays it out for the same formats.
++ */
++static struct agx_tilebuffer_layout
++hk_fs_key_tib(const struct hk_fs_key *key)
++{
++   enum pipe_format formats[HK_MAX_RTS] = {0};
++   for (unsigned i = 0; i < key->tib_rt_count; ++i)
++      formats[i] = key->tib_formats[i];
++
++   return agx_build_tilebuffer_layout(formats, key->tib_rt_count,
++                                      key->tib_samples, true);
++}
++
++/* A tile image is read from the tile alone, so what lays the tile out has to be
++ * known with the fragment shader: the colour formats, the samples, no spilled
++ * render target, and that fragment output location i is colour attachment i,
++ * so a tile image's Location names the attachment.
++ */
++static void
++hk_populate_fs_tib_key(struct hk_fs_key *key,
++                       const struct vk_graphics_pipeline_state *state)
++{
++   if (state->rp == NULL || state->ms == NULL ||
++       state->rp->attachments == MESA_VK_RP_ATTACHMENT_INFO_INVALID ||
++       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES) ||
++       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_COLOR_ATTACHMENT_MAP))
++      return;
++
++   struct hk_fs_key k = {.tib_samples = state->ms->rasterization_samples};
++   k.tib_rt_count = state->rp->color_attachment_count;
++   for (unsigned i = 0; i < k.tib_rt_count; ++i) {
++      if (state->cal && state->cal->color_map[i] != i)
++         return;
++
++      k.tib_formats[i] =
++         hk_format_to_pipe_format(state->rp->color_attachment_formats[i]);
++   }
++
++   struct agx_tilebuffer_layout tib = hk_fs_key_tib(&k);
++   if (agx_tilebuffer_spills(&tib))
++      return;
++
++   key->tib_samples = k.tib_samples;
++   key->tib_rt_count = k.tib_rt_count;
++   memcpy(key->tib_formats, k.tib_formats, sizeof(k.tib_formats));
++}
++
++/* A tile image's read (VK_EXT_shader_tile_image) as a framebuffer fetch, which
++ * agx_nir_lower_tilebuffer lowers once the outputs went to the epilog: the
++ * hardware orders it after every earlier fragment's write of the pixel. In a
++ * multisampled render its sample is the invocation's own
++ * (shaderTileImageReadSampleFromPixelRateInvocation is false), which the sample
++ * loop gives the read.
++ */
++static bool
++lower_tile_image(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   const struct hk_fs_key *key = data;
++
++   if (intr->intrinsic != nir_intrinsic_load_tile_image ||
++       !nir_src_is_const(intr->src[0]))
++      return false;
++
++   unsigned rt = nir_intrinsic_io_semantics(intr).location - FRAG_RESULT_DATA0 +
++                 nir_src_as_uint(intr->src[0]);
++   if (rt >= key->tib_rt_count)
++      return false;
++
++   enum pipe_format format = key->tib_formats[rt];
++   unsigned comps = util_format_get_nr_components(format);
++   unsigned bit_size = intr->def.bit_size;
++   nir_alu_type dest_type = nir_intrinsic_dest_type(intr);
++
++   b->cursor = nir_before_instr(&intr->instr);
++   nir_io_semantics sem = {
++      .location = FRAG_RESULT_DATA0 + rt,
++      .num_slots = 1,
++      .fb_fetch_output = true,
++      .fb_fetch_output_coherent = true,
++   };
++   nir_def *tile =
++      nir_load_output(b, MIN2(comps, intr->def.num_components), bit_size,
++                      nir_imm_int(b, 0), .dest_type = dest_type,
++                      .io_semantics = sem);
++
++   /* The tile holds only the format's channels (agx_nir_lower_tilebuffer pads
++    * with undefined ones): the rest read as an image read reads them, 0 and 1
++    * in alpha, and 1 in the alpha of a format without one (X8 and the like).
++    */
++   nir_def *one = nir_alu_type_get_base_type(dest_type) == nir_type_float
++                     ? nir_imm_floatN_t(b, 1.0, bit_size)
++                     : nir_imm_intN_t(b, 1, bit_size);
++   nir_def *chans[4];
++   for (unsigned i = 0; i < intr->def.num_components; ++i) {
++      if (i == 3 && !util_format_has_alpha(format))
++         chans[i] = one;
++      else if (i < comps)
++         chans[i] = nir_channel(b, tile, i);
++      else
++         chans[i] = i == 3 ? one : nir_imm_intN_t(b, 0, bit_size);
++   }
++   nir_def_replace(&intr->def, nir_vec(b, chans, intr->def.num_components));
++
++   b->shader->info.fs.uses_fbfetch_output = true;
++   if (key->tib_samples > 1)
++      b->shader->info.fs.uses_sample_shading = true;
++
++   return true;
++}
++
++static bool
++is_tile_image(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   *(bool *)data |= intr->intrinsic == nir_intrinsic_load_tile_image;
++   return false;
++}
++
++/* Tile image reads left in a shader hk_lower_nir lowered: nothing else can read
++ * the tile, so its pipeline is not made
++ */
++static VkResult
++hk_check_tile_images(struct hk_device *dev, nir_shader *nir)
++{
++   bool left = false;
++   nir_shader_intrinsics_pass(nir, is_tile_image, nir_metadata_all, &left);
++   if (!left)
++      return VK_SUCCESS;
++
++   return vk_errorf(dev, VK_ERROR_FEATURE_NOT_PRESENT,
++                    "a tile image read needs the colour formats, the samples "
++                    "and the attachment locations with the fragment shader, "
++                    "and no spilled colour attachment");
++}
++
+ static void
+ hk_populate_fs_key(struct hk_fs_key *key,
+                    const struct vk_graphics_pipeline_state *state)
+@@ -256,6 +399,8 @@ hk_populate_fs_key(struct hk_fs_key *key,
+    const struct vk_multisample_state *ms = state->ms;
+    if (ms != NULL && ms->sample_shading_enable)
+       key->force_sample_shading = true;
++
++   hk_populate_fs_tib_key(key, state);
+ }
+ 
+ enum hk_feature_key {
+@@ -280,7 +425,12 @@ hk_hash_graphics_state(struct vk_physical_device *device,
+       struct hk_vs_key key;
+       hk_populate_vs_key(&key, state);
+       _mesa_blake3_update(&blake3_ctx, &key, sizeof(key));
+-   } else if (state && (stages & VK_SHADER_STAGE_FRAGMENT_BIT)) {
++   }
++
++   /* Not else: a part with both stages has both keys, and a cached fragment
++    * shader of another key (other tile reads, say) is another shader.
++    */
++   if (state && (stages & VK_SHADER_STAGE_FRAGMENT_BIT)) {
+       struct hk_fs_key key;
+       hk_populate_fs_key(&key, state);
+       _mesa_blake3_update(&blake3_ctx, &key, sizeof(key));
+@@ -788,7 +938,8 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
+              const struct vk_pipeline_robustness_state *rs, bool is_multiview,
+              uint32_t set_layout_count,
+              struct vk_descriptor_set_layout *const *set_layouts,
+-             enum hk_feature_key features)
++             enum hk_feature_key features,
++             const struct vk_graphics_pipeline_state *state)
+ {
+    if (HK_PERF(dev, NOROBUST)) {
+       rs = &vk_robustness_disabled;
+@@ -800,6 +951,15 @@ hk_lower_nir(struct hk_device *dev, nir_shader *nir,
+    NIR_PASS(_, nir, nir_opt_access, &access_options);
+ 
+    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
++      struct hk_fs_key fs_key;
++      hk_populate_fs_key(&fs_key, state);
++
++      bool tile_images = false;
++      NIR_PASS(tile_images, nir, nir_shader_intrinsics_pass, lower_tile_image,
++               nir_metadata_control_flow, &fs_key);
++      if (tile_images)
++         NIR_PASS(_, nir, nir_remove_dead_derefs);
++
+       NIR_PASS(_, nir, nir_lower_input_attachments,
+                &(nir_input_attachment_options){
+                   .use_view_id_for_layer = is_multiview,
+@@ -1074,6 +1234,7 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
+                nir_xfb_info *xfb_info, unsigned set_count)
+ {
+    unsigned nr_vbos = 0;
++   bool reads_tib = false;
+    bool kill_psiz = false;
+ 
+    /* For now, only shader objects are supported */
+@@ -1091,6 +1252,14 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
+       NIR_PASS(_, nir, agx_nir_lower_discard_zs_emit);
+       NIR_PASS(_, nir, agx_nir_lower_fs_output_to_epilog,
+                &shader->info.fs.epilog_key);
++
++      /* Tile images (lower_tile_image) */
++      if (nir->info.fs.uses_fbfetch_output) {
++         struct agx_tilebuffer_layout tib = hk_fs_key_tib(&key->fs);
++         NIR_PASS(_, nir, agx_nir_lower_tilebuffer, &tib, NULL, NULL, NULL, NULL);
++         reads_tib = true;
++      }
++
+       NIR_PASS(_, nir, agx_nir_lower_sample_mask);
+ 
+       if (nir->info.fs.uses_sample_shading) {
+@@ -1195,6 +1364,7 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
+ 
+    assert(nir->info.io_lowered);
+    agx_compile_shader_nir(nir, &backend_key, &shader->b);
++   shader->b.info.reads_tib |= reads_tib;
+ 
+    if (lock)
+       simple_mtx_unlock(lock);
+@@ -1318,7 +1488,14 @@ hk_compile_shader(struct hk_device *dev, struct vk_shader_compile_info *info,
+ 
+    if (!nir->info.io_lowered) {
+       hk_lower_nir(dev, nir, info->robustness, false, info->set_layout_count,
+-                   info->set_layouts, features);
++                   info->set_layouts, features, state);
++   }
++
++   result = hk_check_tile_images(dev, nir);
++   if (result != VK_SUCCESS) {
++      ralloc_free(nir);
++      hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
++      return result;
+    }
+ 
+    mesa_shader_stage sw_stage = nir->info.stage;
+@@ -1606,7 +1783,8 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
+       nir_shader *nir = info->nir;
+ 
+       hk_lower_nir(dev, nir, info->robustness, is_multiview,
+-                   info->set_layout_count, info->set_layouts, hk_features);
++                   info->set_layout_count, info->set_layouts, hk_features,
++                   state);
+ 
+       if (nir->xfb_info) {
+          /* Fold constant offset srcs for IO. */

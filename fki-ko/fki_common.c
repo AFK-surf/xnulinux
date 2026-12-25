@@ -434,8 +434,10 @@ void *fki_file_open(const char *path, int writable, fki_u64 *size)
 {
 	struct file *f = filp_open(path, (writable ? O_RDWR : O_RDONLY) | O_LARGEFILE, 0);
 
-	if (IS_ERR(f))
+	if (IS_ERR(f)) {	/* the caller learns only that it failed: why is said here */
+		pr_err("fki: cannot open %s %s: error %ld\n", path, writable ? "to read and write" : "to read", PTR_ERR(f));
 		return NULL;
+	}
 	if (size)	/* the mapping's host: a block device's own size (a device node's inode says 0) */
 		*size = i_size_read(f->f_mapping->host);
 	return f;

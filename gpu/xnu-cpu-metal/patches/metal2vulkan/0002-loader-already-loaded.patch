@@ -1,0 +1,74 @@
+From: xnulinux
+Subject: [PATCH] a loader the process loaded already taken as it is, on macOS
+
+dyld lets one thread load images at a time, and a thread inside an image's initializer under dlopen is
+that thread until the initializer returns: dlopen on another thread waits for it, also for an image
+that is loaded. A consumer that makes an instance on one thread while another may be inside an
+initializer that waits for that thread deadlocks in the instance's dlopen of the loader. Such a
+consumer loads the loader first, on the other thread, and the instance finds it with RTLD_NOLOAD and
+dlsym, which do not wait.
+
+---
+diff --git a/crates/metal2vulkan-runtime/src/instance.rs b/crates/metal2vulkan-runtime/src/instance.rs
+index 68a1d3b5..75efa2a4 100644
+--- a/crates/metal2vulkan-runtime/src/instance.rs
++++ b/crates/metal2vulkan-runtime/src/instance.rs
+@@ -215,7 +215,8 @@ const LOADER_NAMES: &[&str] = if cfg!(windows) {
+ };
+ 
+ /// The Vulkan loader: the library at `path` where one is given, else the first of
+-/// [`LOADER_NAMES`] the system's library search finds. Err: the given path's failure, or the
++/// [`LOADER_NAMES`] the system's library search finds; on macOS, the one the process has loaded
++/// under that name already, where it has ([`loaded`]). Err: the given path's failure, or the
+ /// first name's where none loads.
+ ///
+ /// # Safety
+@@ -224,7 +225,13 @@ const LOADER_NAMES: &[&str] = if cfg!(windows) {
+ unsafe fn load(path: Option<&Path>) -> Result<ash::Entry, ash::LoadingError> {
+     // SAFETY: the library is the caller's loader, or the system's under a loader's standard name;
+     // loading a loader runs its initialisation and nothing else.
+-    let from = |name: &std::ffi::OsStr| unsafe { ash::Entry::load_from(name) };
++    let from = |name: &std::ffi::OsStr| {
++        #[cfg(target_vendor = "apple")]
++        if let Some(entry) = loaded(name) {
++            return Ok(entry);
++        }
++        unsafe { ash::Entry::load_from(name) }
++    };
+     match path {
+         Some(path) => from(path.as_os_str()),
+         None => from(LOADER_NAMES[0].as_ref()).or_else(|first| {
+@@ -235,6 +242,33 @@ unsafe fn load(path: Option<&Path>) -> Result<ash::Entry, ash::LoadingError> {
+     }
+ }
+ 
++/// The loader `name` where the process has it loaded already, without loading it again.
++///
++/// dyld lets one thread load images at a time, and a thread inside an image's initializer under
++/// `dlopen` is that thread until the initializer returns: `dlopen` on another thread waits for
++/// it, also for an image that is loaded. A consumer that makes an instance on one thread while
++/// another may be inside an initializer loads the loader first, on that other thread, and the
++/// instance's thread finds it here: `RTLD_NOLOAD` and `dlsym` do not wait.
++#[cfg(target_vendor = "apple")]
++fn loaded(name: &std::ffi::OsStr) -> Option<ash::Entry> {
++    use std::os::unix::ffi::OsStrExt;
++    let name = CString::new(name.as_bytes()).ok()?;
++    // SAFETY: `RTLD_NOLOAD` loads nothing and runs nothing: it answers with the handle of an
++    // image that is loaded, which stays loaded (the handle is kept).
++    let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOLOAD | libc::RTLD_NOW) };
++    if handle.is_null() {
++        return None;
++    }
++    // SAFETY: `handle` is the loaded image's, and the loader's `vkGetInstanceProcAddr` is the
++    // function ash takes from a loader it opens itself.
++    let table = unsafe {
++        ash::StaticFn::load_checked(|symbol| libc::dlsym(handle, symbol.as_ptr()).cast_const())
++    }
++    .ok()?;
++    // SAFETY: the table is the loader's own.
++    Some(unsafe { ash::Entry::from_static_fn(table) })
++}
++
+ /// The names of the instance extensions `listed` holds.
+ fn names(listed: Result<Vec<vk::ExtensionProperties>, vk::Result>) -> Result<Vec<CString>, Error> {
+     let listed = listed.map_err(Error::vulkan("vkEnumerateInstanceExtensionProperties"))?;

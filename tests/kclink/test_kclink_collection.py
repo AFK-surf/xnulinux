@@ -22,7 +22,7 @@ import mkmacho                                                                  
 from mkmacho import (KEY_IA, LC_DYLD_CHAINED_FIXUPS, LC_FILESET_ENTRY, LC_FUNCTION_STARTS, LC_SEGMENT_64,  # noqa: E402
                      LC_SYMTAB, LC_UNIXTHREAD, LC_UUID, MH_EXECUTE, MH_FILESET, MH_KEXT_BUNDLE, S_ZEROFILL,
                      adrp_page, branch_target, imm12, movz)
-from mkcollection import (BASE, KPI, LAYOUT, MK_TEMPLATE, NO_ADDRESS, PAGE, REPO, SPEC_ONE, VERSION,  # noqa: E402
+from mkcollection import (BASE, BASE_16K, KPI, LAYOUT, MK_TEMPLATE, NO_ADDRESS, PAGE, REPO, SPEC_ONE, VERSION,  # noqa: E402
                           Workdir, kext_one, region)
 import macho                                                                    # noqa: E402
 
@@ -105,6 +105,17 @@ class Template(unittest.TestCase):
         uuids = [next(raw for cmd, raw in mkmacho.commands(b) if cmd == LC_UUID) for b in (self.buf, other)]
         self.assertNotEqual(uuids[0], uuids[1])
 
+    def test_at_another_link_address(self):
+        """A kernel linked 64 GiB lower (a host with 16 KiB pages): the same collection, every address that much lower."""
+        other = self.w.template('16k.kc', base=BASE_16K)
+        self.assertEqual(mkmacho.fileset_entries(other), {'com.apple.kernel': (BASE_16K + 0x4000, 0x4000)})
+        for s, t in zip(mkmacho.segments(other), mkmacho.segments(self.buf)):
+            self.assertEqual((s['name'], s['vmaddr'] - BASE_16K, s['fileoff'], s['filesize']),
+                             (t['name'], t['vmaddr'] - BASE, t['fileoff'], t['filesize']))
+            for a, b in zip(s['sections'], t['sections']):
+                self.assertEqual(a['addr'] - BASE_16K, b['addr'] - BASE)
+        self.assertEqual(len(other), len(self.buf))
+
     def test_a_pseudo_extension_that_is_missing(self):
         os.remove(self.w.path('xnu', 'config', 'System.kext', 'PlugIns', 'Mach.kext', 'Info.plist'))
         status, out, err = self.w.run(MK_TEMPLATE, 'layout.json', 'xnu', VERSION, 'none.kc')
@@ -130,6 +141,23 @@ class Template(unittest.TestCase):
         self.assertEqual(len(buf), end)
         self.assertEqual([(s['name'], s['fileoff'], s['filesize']) for s in mkmacho.segments(buf)],
                          [(n, int(off, 16), int(size, 16)) for n, off, size, prot, sect in layout['segments']])
+
+
+class Linked16K(unittest.TestCase):
+    """The same link, with the template and the kernel 64 GiB lower: everything kclink.py places is where they are."""
+
+    def test_the_entries_and_segments_at_that_address(self):
+        w = Workdir(self.addCleanup)
+        w.template(base=BASE_16K)
+        ksyms, kpointers = w.kernel(base=BASE_16K)
+        status, log, err = w.link('--native', w.native(SPEC_ONE, kext_one()))
+        self.assertEqual(status, 0, err)
+        kc = w.collection()
+        self.assertEqual(list(kc.entries), ['com.apple.kernel', 'org.example.kext.one'])
+        for name, (va, off) in kc.entries.items():
+            self.assertEqual(va - BASE_16K, off, name)
+        for s in kc.segments.values():
+            self.assertEqual(s['vmaddr'] - BASE_16K, s['fileoff'], s['name'])
 
 
 class Linked(unittest.TestCase):

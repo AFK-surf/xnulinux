@@ -244,6 +244,7 @@ unsigned int fki_chan_state(unsigned int n, unsigned long *in, unsigned long *ou
 	return (c->dev ? FKI_CHAN_OPEN : 0) | (c->hup ? FKI_CHAN_HUP : 0);
 }
 unsigned int fki_events(void) { unsigned int e = host_events; host_events = 0; return e; }
+static unsigned int host_page_shift = 12;	/* the host's translation granule: 4 KiB pages */
 static int contig_ok, contig_frees;
 static unsigned long long *win_l1_ret;
 static int win_l1_err = -95;
@@ -252,12 +253,14 @@ int fki_contig_alloc(unsigned long size, struct fki_region *r)
 {
 	asked = size;
 	if (!contig_ok) return -12;
-	/* Only the 4 KB L2 table page is dereferenced by these tests. */
-	void *p = calloc(1, 4096);
+	/* Only the L2 table page (a page of the host's) is dereferenced by these tests. */
+	unsigned long tbl = 1UL << host_page_shift;
+	void *p = calloc(1, tbl);
 	if (!p) return -12;
 	r->va = p;
-	r->pa = size == 4096 ? 0x40001000ULL : 0x40000000ULL;
-	r->size = size == 4096 ? 4096 : (size + 0x1fffffULL) & ~0x1fffffULL;
+	r->pa = size == tbl ? 0x40000000ULL + tbl : 0x40000000ULL;
+	unsigned long long block = 1ULL << (2 * host_page_shift - 3);	/* fki's: whole blocks, 2 MiB or 32 MiB */
+	r->size = size == tbl ? tbl : (size + block - 1) & ~(block - 1);
 	r->handle = p;
 	return 0;
 }
@@ -269,6 +272,8 @@ int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa)
 	return win_l1_err;
 }
 void fki_window_set(unsigned long long *slot, fki_u64 desc) { *slot = desc; win_set_calls++; }
+unsigned int fki_page_shift(void) { return host_page_shift; }
+unsigned long fki_stack_align(void) { return 0x8000; }
 int fki_kmem_alloc(unsigned long size, unsigned long high_va, fki_u64 pa_base, struct fki_region *r) { asked = size; return -12; }
 int fki_kmem_alias(struct fki_region *r, unsigned long va, unsigned long size) { return -95; }
 void fki_kmem_free(struct fki_region *r) {}
@@ -310,7 +315,9 @@ void xnu_world_fault_abort(void) {}
 void xnu_fault_tramp(void) {}
 
 /* ---- images: file offset = address - KV ---- */
-#define KV 0xfffffff007004000ULL	/* where a kernel is linked */
+static u64_t kv = 0xfffffff007004000ULL;	/* where a kernel is linked (a 16 KB kernel: 0xffffffe007004000) */
+#define KV kv
+static u32_t coll_shift = 12;	/* collection()'s kernel's linux64_page_shift (0: the symbol left out) */
 #define PG 0x4000UL
 static unsigned char file[8 * PG];	/* the image being made */
 static struct mh64 *mh;			/* its Mach-O header being filled, and where that header's next load command goes */
@@ -390,6 +397,7 @@ static void kernel(u64_t ts_addr, u32_t fixup)
 	sym("_linux64_hook", KV + 2 * PG);
 	sym("_linux64_slide", KV + 2 * PG + 8);
 	sym("_linux64_host_abi_version", KV + 2 * PG + 16);
+	sym("_linux64_stack_align", KV + 2 * PG + 20);
 	sym("_linux64_el0", KV + 2 * PG + 24);
 	sym("_linux64_el0_caps", KV + 2 * PG + 28);
 	sym("_linux64_host_events", KV + EVENTS);
@@ -419,6 +427,10 @@ static unsigned long collection(void)
 	header(PG, 2);
 	symtab(4 * PG);
 	sym("_arm_init", KV + 3 * PG);
+	if (coll_shift) {
+		sym("_linux64_page_shift", KV + PG + 0x800);
+		*(u32_t *)(file + PG + 0x800) = coll_shift;
+	}
 	return st->stroff + st->strsize;
 }
 
@@ -430,12 +442,14 @@ static int bad;
 /* what a case asked for, in XNU's terms; as it stands, the module's defaults on the default host */
 static struct {
 	int cpus; unsigned long ecpus;
-	const char *model, *soc, *gpu, *root_uuid, *boot_uuid, *preboot_uuid, *args;
+	const char *model, *soc, *product, *gpu, *root_uuid, *boot_uuid, *preboot_uuid, *args;
 	int fb_w, fb_h, vm16k, md0;	/* md0: the root is a RAM disk or a host disk (rd=md0) */
+	int fb_density;			/* 0: the default, 1 */
 	int fb_max_w, fb_max_h;		/* the largest mode there is room for, when larger than fb_w x fb_h */
 	const char *serial, *dram_type, *dram_vendor, *disk_medium;
 	unsigned long ecid;
-} want = { 1, 0, "VirtualMac2,1", "Apple Virtual", 0, 0, 0, 0, 0, 1280, 800, 1, 0 };
+	unsigned int notched;
+} want = { 1, 0, "VirtualMac2,1", "Apple Virtual", "xnulinux", 0, 0, 0, 0, 0, 1280, 800, 1, 0 };
 
 static const struct xr_node *dt_root;
 static const struct xr_node *at(const char *path)
@@ -697,9 +711,16 @@ static int boot_data(uint64_t image_end)
 	CK(xr_find(dt_root, "name", "product") == n, "the first node named \"product\" is not /product");
 	str(n, "/product", "unique-model", want.model);
 	str(n, "/product", "sub-product-type", want.model);
-	CK(xr_is_str(prop(n, "/product", "product-name", 0)), "/product \"product-name\" is not a string");
+	str(n, "/product", "product-name", want.product);
 	u32(n, "/product", "udid-version", 2);
 	if (want.soc) str(n, "/product", "product-soc-name", want.soc); else none(n, "/product", "product-soc-name");
+	if (want.notched) {
+		u32(n, "/product", "artwork-device-subtype", want.notched);
+		u32(n, "/product", "partially-occluded-display", 1);
+	} else {
+		none(n, "/product", "artwork-device-subtype");
+		none(n, "/product", "partially-occluded-display");
+	}
 	/* /sgx: kexts/XnuCpuMetal matches "xnulinux,gpu" and takes a "model" of up to 64 bytes with its terminator */
 	n = at("/sgx");
 	str(n, "/sgx", "compatible", "xnulinux,gpu");
@@ -728,11 +749,12 @@ static int boot_data(uint64_t image_end)
 		    want.fb_w, want.fb_h);
 		if (fb > ctl_bytes && place("the display's control words and framebuffer", fb - ctl_bytes, ctl_bytes + bytes, lo, top)) {
 			const unsigned char *px = virt + (fb - phys);
-			const uint32_t *ctl = (const uint32_t *)(px - ctl_bytes), is[8] = { 0x4d424658, max_w, max_h, want.fb_w, want.fb_h, 1, want.fb_w, want.fb_h };
+			const uint32_t *ctl = (const uint32_t *)(px - ctl_bytes), density = want.fb_density ? want.fb_density : 1,
+			    is[8] = { 0x4d424658, max_w, max_h, want.fb_w, want.fb_h, density, want.fb_w, want.fb_h };
 			uint64_t k;
 
-			CK(!memcmp(ctl, is, sizeof(is)), "the control words are %#x, %u x %u at most, %u x %u @%u asked, %u x %u: not \"XFBM\", %u x %u, %d x %d @1 twice",
-			    ctl[0], ctl[1], ctl[2], ctl[3], ctl[4], ctl[5], ctl[6], ctl[7], max_w, max_h, want.fb_w, want.fb_h);
+			CK(!memcmp(ctl, is, sizeof(is)), "the control words are %#x, %u x %u at most, %u x %u @%u asked, %u x %u: not \"XFBM\", %u x %u, %d x %d @%u twice",
+			    ctl[0], ctl[1], ctl[2], ctl[3], ctl[4], ctl[5], ctl[6], ctl[7], max_w, max_h, want.fb_w, want.fb_h, density);
 			for (k = 8; k < ctl_bytes / 4 && !ctl[k]; k++) ;
 			CK(k == ctl_bytes / 4, "the control words are not 0 after the mode, at word %llu", X(k));
 			CK(fb_pa == fb - ctl_bytes, "fb_pa is %#lx, not the control words' address %#llx", fb_pa, X(fb - ctl_bytes));
@@ -901,7 +923,7 @@ static int entered_right(void)
 	struct lc *l = (void *)(hdr + sizeof(*h));
 	int r = boot_data(KERNEL_SIZE);
 	const uint64_t *v64 = (const void *)(at + 2 * PG);	/* the kernel's linux64_hook and linux64_slide, */
-	const uint32_t *v32 = (const void *)(at + 2 * PG + 16);	/* its linux64_host_abi_version, linux64_el0 and linux64_el0_caps */
+	const uint32_t *v32 = (const void *)(at + 2 * PG + 16);	/* its linux64_host_abi_version, linux64_stack_align, linux64_el0 and linux64_el0_caps */
 
 	bad = 0;
 	CK(entered.calls == 1 && entered.fn == TARGET + slide, "XNU was entered %d times, at %#lx: _arm_init is at %#llx", entered.calls, entered.fn,
@@ -909,6 +931,7 @@ static int entered_right(void)
 	CK(v64[0] == (uint64_t)(el0 ? xnu_world_upcall_el0 : xnu_world_upcall), "linux64_hook is not the module's upcall for this host");
 	CK(v64[1] == slide, "linux64_slide is %#llx, the image slid by %#llx", X(v64[1]), X(slide));
 	CK(v32[0] == LINUX64_ABI_VERSION, "linux64_host_abi_version is %u", v32[0]);
+	CK(v32[1] == fki_stack_align(), "linux64_stack_align is %#x, the host's stacks need %#lx", v32[1], fki_stack_align());
 	CK(v32[2] == (uint32_t)el0, "linux64_el0 is %u on a host that %s", v32[2], el0 ? "runs XNU at EL0" : "does not");
 	CK(v32[3] == (el0 && host_caps & FKI_CAP_EXEC_ONLY ? LINUX64_EL0_CAP_EXEC_ONLY : 0), "linux64_el0_caps is %#x", v32[3]);
 	memcpy(hdr, file, sizeof(hdr));
@@ -1035,9 +1058,11 @@ static int c_el0_mpidr_non_roundtrip_boot(void)
 static int c_names(void)
 {
 	small(); model = (char *)(want.model = "Mac16,10"); soc_name = (char *)(want.soc = "Cortex-X925"); gpu_model = (char *)(want.gpu = "NVIDIA GB10");
+	product_name = (char *)(want.product = "MacBook Pro (14-inch, M2 Pro, 2023)");
 	return insmod(0, handed);
 }
 static int c_names_empty(void) { small(); soc_name = ""; want.soc = 0; gpu_model = ""; return insmod(0, handed); }
+static int c_notched(void) { small(); notched_panel = want.notched = 1964; return insmod(0, handed); }
 static int c_hardware(void)
 {
 	small(); serial = (char *)(want.serial = "XN0123456789"); dram_type = (char *)(want.dram_type = "LPDDR5");
@@ -1410,6 +1435,14 @@ static int c_panic_stops_all(void)
 	return insmod(0, panic_stops_all_after);
 }
 
+static int c_no_stack_align(void)
+{
+	small();
+	for (char *n = (char *)file + st->stroff; n < (char *)file + st->stroff + st->strsize; n += strlen(n) + 1)
+		if (!strcmp(n, "_linux64_stack_align")) n[1] = 'L';
+	return insmod(-22, 0) || !strstr(last_log, "_linux64_stack_align");
+}
+
 /* what a load is refused for, with nothing left held: no image; a kernel without the hook; one built for another linux64_abi.h */
 static int c_no_image(void) { small(); blobs(4096, 4096); firmware[0].name = "elsewhere"; return insmod(-2, 0); }
 static int c_no_hook(void)
@@ -1425,9 +1458,15 @@ static int c_abi(void)
 	return insmod(-22, 0) || strncmp(last_log, "xnu: LINUX64_ABI_VERSION expected by host", 41) != 0;
 }
 
+/* the host's page size: no kernel for 64 KiB pages, and no 4 KB VM pages over a host's 16 KiB ones */
+static int c_page_64k(void) { small(); host_page_shift = 16; return insmod(-22, 0) || !strstr(last_log, "page size"); }
+static int c_vm4k_16k(void) { small(); host_page_shift = 14; vm16k = 0; return insmod(-22, 0) || !strstr(last_log, "vm16k=0"); }
+
 /* the framebuffer; the VM page size; the counter's rate; the user's boot-args */
 static int c_fb_none(void) { small(); fb_height = want.fb_h = 0; return insmod(0, handed); }
 static int c_fb_odd(void) { small(); fb_width = want.fb_w = 1366; fb_height = want.fb_h = 767; return insmod(0, handed); }
+static int c_fb_density(void) { small(); fb_density = want.fb_density = 2; return insmod(0, handed); }
+static int c_fb_density_3(void) { small(); fb_density = 3; return insmod(-22, 0) || !strstr(last_log, "fb_density"); }
 static int c_fb_neg(void) { small(); fb_width = want.fb_w = -1280; return insmod(0, handed); }
 static int c_fb_room(void)
 {
@@ -1633,6 +1672,52 @@ static int c_mode3_win_busy(void)
 	}
 	return 0;
 }
+/* the kernel's translation granule against the host's (xnu_granule), before any memory is asked for */
+static int c_mode3_granule_mismatch(void)
+{
+	unsigned long n;
+
+	kv = 0xffffffe007004000ULL; coll_shift = 14;	/* a 16 KB kernel, inside a 4 KB host's window */
+	n = collection();
+	firmware[0].name = image; firmware[0].data = file; firmware[0].size = n;
+	mode = 3; ram_mb = 64; fb_width = 0; contig_ok = 1;
+	if (insmod(-95, 0)) return 1;
+	if (asked || !strstr(last_log, "is not the host's")) { printf("test: asked %#llx, said \"%s\"\n", X(asked), last_log); return 1; }
+	return 0;
+}
+static int c_mode3_granule_missing(void)
+{
+	unsigned long n;
+
+	coll_shift = 0;
+	n = collection();
+	firmware[0].name = image; firmware[0].data = file; firmware[0].size = n;
+	mode = 3; ram_mb = 64; fb_width = 0; contig_ok = 1;
+	if (insmod(-22, 0)) return 1;
+	if (asked || !strstr(last_log, "_linux64_page_shift missing")) { printf("test: asked %#llx, said \"%s\"\n", X(asked), last_log); return 1; }
+	return 0;
+}
+/* a 16 KB kernel: a 16 KB table, its window in L1[2046] of 2048 (Linux's here), the slot left as Linux had it */
+static int c_mode3_16k_busy(void)
+{
+	static unsigned long long fake_l1[2048];
+	unsigned long n;
+	unsigned idx;
+
+	kv = 0xffffffe007004000ULL; coll_shift = 14; host_page_shift = 14;
+	idx = ((KV & ~0x1ffffffULL) >> 36) & 2047;
+	n = collection();
+	firmware[0].name = image; firmware[0].data = file; firmware[0].size = n;
+	mode = 3; ram_mb = 64; fb_width = 0;
+	contig_ok = 1; win_l1_ret = fake_l1;
+	fake_l1[idx] = 0xdeadbeef0003ULL;
+	if (insmod(-16, 0)) return 1;
+	if (idx != 2046 || asked != 16384 || fake_l1[idx] != 0xdeadbeef0003ULL || win_set_calls != 0 || contig_frees != 2) {
+		printf("test: mode 3 16k busy: idx=%u asked=%#llx slot=%#llx set=%d frees=%d\n", idx, X(asked), fake_l1[idx], win_set_calls, contig_frees);
+		return 1;
+	}
+	return 0;
+}
 static int c_mode3_win_cleanup(void)
 {
 	static unsigned long long fake_l1[512];
@@ -1640,12 +1725,13 @@ static int c_mode3_win_cleanup(void)
 
 	fake_l1[idx] = 0x40001000ULL | 3;
 	fake_l1[idx + 1] = 0x60000000ULL | 3;	/* Linux entry we do not own */
+	fake_l1[idx + 2] = 0x40002000ULL | 3;	/* another of ours: each is written through fki_window_set */
 	window_l1 = fake_l1;
 	window_slot = &fake_l1[idx];
-	window_owned[idx] = 1;
+	window_owned[idx] = window_owned[idx + 2] = 1;
 	xnu_cleanup();
-	if (fake_l1[idx] != 0 || fake_l1[idx + 1] != (0x60000000ULL | 3) ||
-	    win_set_calls != 1 || window_l1 != 0 || window_slot != 0) {
+	if (fake_l1[idx] != 0 || fake_l1[idx + 1] != (0x60000000ULL | 3) || fake_l1[idx + 2] != 0 ||
+	    win_set_calls != 2 || window_l1 != 0 || window_slot != 0) {
 		printf("test: mode 3 cleanup: owned=%#llx linux=%#llx set=%d\n",
 		       fake_l1[idx], fake_l1[idx + 1], win_set_calls);
 		return 1;
@@ -1884,8 +1970,9 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "a host CPU whose MPIDR Aff2 wraps to an existing slot (Aff2=16): the CPUs below it", c_cpus_aff2_dup },
 	{ "EL0 host: a secondary CPU whose MPIDR does not round-trip through 4+4+4 slot is cut", c_el0_mpidr_non_roundtrip_sec },
 	{ "EL0 host: a boot CPU whose MPIDR does not round-trip through 4+4+4 slot is refused", c_el0_mpidr_non_roundtrip_boot },
-	{ "model, soc_name and gpu_model: in the root, /product and /sgx", c_names },
+	{ "model, soc_name, product_name and gpu_model: in the root, /product and /sgx", c_names },
 	{ "soc_name and gpu_model given empty: no property", c_names_empty },
+	{ "notched_panel: the shape's number and the notch in /product", c_notched },
 	{ "serial, ecid, dram_type, dram_vendor and disk_medium: in the root and /chosen", c_hardware },
 	{ "serial, dram_type, dram_vendor and disk_medium given empty: no property", c_hardware_empty },
 	{ "model=xnulinux: listed once in the root's compatible", c_model_own },
@@ -1910,13 +1997,18 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "the host's events: XNU's channels' only, to XNU's memory at the return of any call on its CPU 0", c_events },
 	{ "a kernel without linux64_host_events is refused, and said", c_no_events },
 	{ "panic sets stop_run, commits stop, kicks other CPUs, and ends subsequent upcalls", c_panic_stops_all },
+	{ "a kernel without linux64_stack_align is refused, and said", c_no_stack_align },
 	{ "fb_height=0: no framebuffer, no Video, no /arm-io/gpu", c_fb_none },
 	{ "fb_width=-1280: none either", c_fb_neg },
 	{ "a 1366 x 767 framebuffer", c_fb_odd },
+	{ "fb_density=2: the display starts at twice the density", c_fb_density },
+	{ "fb_density=3 is refused, and said", c_fb_density_3 },
 	{ "fb_max_width, fb_max_height: room for an 800 x 600 mode behind a 640 x 480 display", c_fb_room },
 	{ "a largest mode smaller than the display's: the display's", c_fb_room_less },
 	{ "fb_dump: the mode's rows and tail, fb_mode asked of XnuDisplay, nothing written while a host program shows the frames", c_fb_dump },
 	{ "vm16k=0: 4 KB VM pages on the command line", c_vm4k },
+	{ "a host with 64 KiB pages is refused, and said", c_page_64k },
+	{ "vm16k=0 on a host with 16 KiB pages is refused, and said", c_vm4k_16k },
 	{ "a 1 GHz counter: timebase-frequency, and the 24 MHz timebase asked of XNU", c_hz },
 	{ "bootargs end the command line, and theirs replace the built-in debug= and serial=", c_args },
 	{ "the longest bootargs that fit fill the command line to its last character", c_args_edge },
@@ -1935,6 +2027,9 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "mode 3: window L1 error fails cleanly and logs errno", c_mode3_win_fail },
 	{ "mode 3: occupied L1 slot fails with -EBUSY and keeps Linux entry", c_mode3_win_busy },
 	{ "mode 3: cleanup clears owned L1 slots and flushes TLB without touching Linux slots", c_mode3_win_cleanup },
+	{ "mode 3: a kernel of another granule than the host's is refused before memory is asked for", c_mode3_granule_mismatch },
+	{ "mode 3: a kernel without linux64_page_shift is refused", c_mode3_granule_missing },
+	{ "mode 3 on a 16 KB host: a 16 KB table, the window in L1[2046], a slot Linux has left as it was", c_mode3_16k_busy },
 	{ "a kernel collection: its kernel entry found, its segments placed, its symbols looked up", c_kc },
 	{ "EL0 host: the collection's traps and ID register reads patched and no other word; corecrypto's digest and integrity check", c_patch },
 };

@@ -3,6 +3,7 @@
 #include "xrt.h"
 #define ENOEXEC 8
 #define ENOMEM 12
+#define ENOENT 2
 #include "macho.h"
 
 static int lc_bounds_ok(const unsigned char *base, unsigned long size,
@@ -257,6 +258,31 @@ u64_t macho_sym(struct xnu_image *img, const char *name)
 		}
 	}
 	return 0;
+}
+
+/* The 32-bit word at a symbol's address as the file has it, before the image is placed anywhere (a constant of the kernel's). */
+int macho_file_u32(struct xnu_image *img, const char *name, u32_t *out)
+{
+	const struct symtab_lc *st = img->symtab;
+	u64_t va = 0;
+
+	if (!st) return -ENOENT;
+	const struct nlist64 *nl = (const void *)(img->file + st->symoff);
+	const char *strs = (const char *)img->file + st->stroff;
+	for (u32_t i = 0; i < st->nsyms && !va; i++)
+		if ((nl[i].n_type & 0x0e) == 0x0e && nl[i].n_strx < st->strsize &&	/* N_SECT */
+		    cstr_bounded_eq(strs + nl[i].n_strx, st->strsize - nl[i].n_strx, name))
+			va = nl[i].n_value;
+	if (!va) return -ENOENT;
+	FOR_EACH_LC(img, l) {
+		if (l->cmd != LC_SEGMENT_64) continue;
+		const struct seg64 *s = (const void *)l;
+		if (va < s->vmaddr || s->filesize < 4 || va - s->vmaddr > s->filesize - 4) continue;
+		if (s->fileoff > img->file_size || s->filesize > img->file_size - s->fileoff) return -ENOENT;
+		x_memcpy(out, img->file + s->fileoff + (va - s->vmaddr), 4);
+		return 0;
+	}
+	return -ENOENT;
 }
 
 /* As iBoot does for a static kernelcache: slide the load commands of the in-memory Mach-O header. */

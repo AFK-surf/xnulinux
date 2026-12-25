@@ -14,12 +14,17 @@
  *
  * The other way round, the service maps pages of the foreign kernel that a request names by physical address
  * (XNU_HOSTCALL_FOREIGN): it gets a file whose mmap() is those pages, in order, as pages a driver can pin (a GPU that
- * imports the mapping). Only pages of the carve-out are taken: they stay where they are, and stay until fki goes.
- * XNU_HOSTCALL_FOREIGN_HELD says whether the host still holds any of such pages; the foreign kernel reuses them after.
+ * imports the mapping). Only pages of the foreign kernel's memory are taken (the carve-out's, or the host's pages it was
+ * given): they stay where they are, and go back to Linux only once no one holds them. XNU_HOSTCALL_FOREIGN_DMABUF gives
+ * the same pages as a dma-buf, for a GPU whose driver imports one but no process's mapping (Honeykrisp, Asahi's Vulkan
+ * driver); the service maps the pages for itself with XNU_HOSTCALL_FOREIGN. XNU_HOSTCALL_FOREIGN_HELD says whether the
+ * host still holds any of such pages; the foreign kernel reuses them after.
  */
 #include "fki.h"
 #include "fki_internal.h"
 #include <linux/anon_inodes.h>
+#include <linux/dma-buf.h>
+#include <linux/dma-mapping.h>
 #include <linux/fs.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
@@ -53,6 +58,13 @@ struct xnu_hostcall_foreign {
 };
 #define XNU_HOSTCALL_FOREIGN _IOW('X', 4, struct xnu_hostcall_foreign)	/* -> a file descriptor */
 #define XNU_HOSTCALL_FOREIGN_HELD _IOW('X', 5, struct xnu_hostcall_foreign)	/* -> 1 while the host holds any of the pages */
+#define XNU_HOSTCALL_FOREIGN_DMABUF _IOW('X', 6, struct xnu_hostcall_foreign)	/* -> a dma-buf's file descriptor */
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
+MODULE_IMPORT_NS("DMA_BUF");
+#else
+MODULE_IMPORT_NS(DMA_BUF);
+#endif
 
 struct hc_pin { struct list_head link; unsigned long va, n; struct page **pages; };
 struct hc_file { struct mutex lock; struct list_head pins; };
@@ -408,32 +420,32 @@ static const struct file_operations hc_foreign_fops = {
 	.llseek = noop_llseek,
 };
 
-static long hc_foreign(struct xnu_hostcall_foreign __user *ua)
+/* The pages a request names, each with a reference; an error pointer for a range that is not the foreign kernel's. */
+static struct hc_foreign *hc_foreign_take(struct xnu_hostcall_foreign __user *ua)
 {
 	struct xnu_hostcall_foreign a;
 	struct xnu_hostcall_range r;
 	struct hc_foreign *m;
 	unsigned long i, k, n = 0;
-	long fd;
 
 	if (copy_from_user(&a, ua, sizeof(a)))
-		return -EFAULT;
+		return ERR_PTR(-EFAULT);
 	if (!a.count || a.count > HC_PIN_MAX)
-		return -EINVAL;
+		return ERR_PTR(-EINVAL);
 	for (i = 0; i < a.count; i++) {
 		if (copy_from_user(&r, (struct xnu_hostcall_range __user *)a.ranges + i, sizeof(r)))
-			return -EFAULT;
+			return ERR_PTR(-EFAULT);
 		if (((r.va | r.len) & (PAGE_SIZE - 1)) || !r.len || (r.len >> PAGE_SHIFT) > HC_PIN_MAX - n)
-			return -EINVAL;
+			return ERR_PTR(-EINVAL);
 		n += r.len >> PAGE_SHIFT;
 	}
 	m = kvzalloc(struct_size(m, pages, n), GFP_KERNEL);
 	if (!m)
-		return -ENOMEM;
+		return ERR_PTR(-ENOMEM);
 	for (i = 0; i < a.count; i++) {
 		if (copy_from_user(&r, (struct xnu_hostcall_range __user *)a.ranges + i, sizeof(r))) {
 			hc_foreign_free(m);
-			return -EFAULT;
+			return ERR_PTR(-EFAULT);
 		}
 		for (k = 0; k < r.len >> PAGE_SHIFT; k++) {
 			struct page *pg = m->n < n ? fki_foreign_page(r.va + (k << PAGE_SHIFT)) : NULL;
@@ -442,18 +454,93 @@ static long hc_foreign(struct xnu_hostcall_foreign __user *ua)
 				pr_warn_ratelimited("fki: a host service asked for the page at %#llx, which is not the foreign kernel's\n",
 						    r.va + (k << PAGE_SHIFT));
 				hc_foreign_free(m);
-				return -EFAULT;
+				return ERR_PTR(-EFAULT);
 			}
 			m->pages[m->n++] = pg;
 		}
 	}
 	if (m->n != n) {
 		hc_foreign_free(m);
-		return -EFAULT;
+		return ERR_PTR(-EFAULT);
 	}
+	return m;
+}
+
+static long hc_foreign(struct xnu_hostcall_foreign __user *ua)
+{
+	struct hc_foreign *m = hc_foreign_take(ua);
+	long fd;
+
+	if (IS_ERR(m))
+		return PTR_ERR(m);
 	fd = anon_inode_getfd("xnu-foreign", &hc_foreign_fops, m, O_RDWR | O_CLOEXEC);
 	if (fd < 0)
 		hc_foreign_free(m);
+	return fd;
+}
+
+/* The dma-buf of XNU_HOSTCALL_FOREIGN_DMABUF: its pages as a scatter list mapped for each importing device. */
+static struct sg_table *hc_dmabuf_map(struct dma_buf_attachment *at, enum dma_data_direction dir)
+{
+	struct hc_foreign *m = at->dmabuf->priv;
+	struct sg_table *sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
+	int err;
+
+	if (!sgt)
+		return ERR_PTR(-ENOMEM);
+	err = sg_alloc_table_from_pages(sgt, m->pages, m->n, 0, m->n << PAGE_SHIFT, GFP_KERNEL);
+	if (err) {
+		kfree(sgt);
+		return ERR_PTR(err);
+	}
+	err = dma_map_sgtable(at->dev, sgt, dir, 0);
+	if (err) {
+		sg_free_table(sgt);
+		kfree(sgt);
+		return ERR_PTR(err);
+	}
+	return sgt;
+}
+
+static void hc_dmabuf_unmap(struct dma_buf_attachment *at, struct sg_table *sgt, enum dma_data_direction dir)
+{
+	dma_unmap_sgtable(at->dev, sgt, dir, 0);
+	sg_free_table(sgt);
+	kfree(sgt);
+}
+
+static void hc_dmabuf_release(struct dma_buf *b)
+{
+	hc_foreign_free(b->priv);
+}
+
+static const struct dma_buf_ops hc_dmabuf_ops = {
+	.map_dma_buf = hc_dmabuf_map,
+	.unmap_dma_buf = hc_dmabuf_unmap,
+	.release = hc_dmabuf_release,
+};
+
+static long hc_foreign_dmabuf(struct xnu_hostcall_foreign __user *ua)
+{
+	DEFINE_DMA_BUF_EXPORT_INFO(info);
+	struct hc_foreign *m = hc_foreign_take(ua);
+	struct dma_buf *b;
+	int fd;
+
+	if (IS_ERR(m))
+		return PTR_ERR(m);
+	info.ops = &hc_dmabuf_ops;
+	info.size = m->n << PAGE_SHIFT;
+	info.flags = O_RDWR | O_CLOEXEC;
+	info.priv = m;
+	b = dma_buf_export(&info);
+	if (IS_ERR(b)) {
+		hc_foreign_free(m);
+		return PTR_ERR(b);
+	}
+	fd = dma_buf_fd(b, O_CLOEXEC);
+	if (fd < 0)
+		dma_buf_put(b);		/* its release frees m */
 	return fd;
 }
 
@@ -489,6 +576,8 @@ static long hc_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		return hc_foreign_held((struct xnu_hostcall_foreign __user *)arg);
 	if (cmd == XNU_HOSTCALL_FOREIGN)
 		return hc_foreign((struct xnu_hostcall_foreign __user *)arg);
+	if (cmd == XNU_HOSTCALL_FOREIGN_DMABUF)
+		return hc_foreign_dmabuf((struct xnu_hostcall_foreign __user *)arg);
 	if (cmd == XNU_HOSTCALL_XLATE)
 		return hc_xlate((struct xnu_hostcall_xlate __user *)arg);
 	if (cmd == XNU_HOSTCALL_PIN || cmd == XNU_HOSTCALL_UNPIN)

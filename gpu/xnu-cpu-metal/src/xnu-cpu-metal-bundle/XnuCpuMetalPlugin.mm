@@ -26,6 +26,8 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <errno.h>
+#include <signal.h>
 #include <unistd.h>
 #include <deque>
 #include <functional>
@@ -351,6 +353,9 @@ static BOOL xcmRangeIsFullyWritable(void *ptr, size_t len) {
 
 /* ======================== Texture (with IOSurface bidirectional sync) ======================== */
 
+@class XcmCommandBuffer;
+static BOOL xcmFirstReadOfSurface(XcmCommandBuffer *commandBuffer, IOSurfaceRef surface);
+
 @interface XcmTexture : XcmObject {
 @public
     Xm2vTexture *_handle;
@@ -368,6 +373,8 @@ static BOOL xcmRangeIsFullyWritable(void *ptr, size_t len) {
     BOOL _iosurfaceSyncedIn;
     BOOL _iosurfaceInPlace;   // the GPU works on the surface's own pages: nothing to copy either way
     BOOL _iosurfaceIsYCbCrBacking;
+    XcmTexture *_surfacePages;   // a framebuffer's (xcmDrawnApart): the texture over its pages, which the GPU copies this one to
+    XcmTexture *_viewed;         // the texture this one is a view of, where that one has _surfacePages
     BOOL _displayFenced;
     uint64_t _displayFenceChecked;
     XcmBuffer *_buffer;
@@ -376,10 +383,13 @@ static BOOL xcmRangeIsFullyWritable(void *ptr, size_t len) {
 }
 - (instancetype)initWithHandle:(Xm2vTexture *)h device:(id)dev descriptor:(MTLTextureDescriptor *)desc;
 - (void)syncFromIOSurfaceIfNeeded;
+- (void)syncFromIOSurfaceIfNeededFor:(XcmCommandBuffer *)commandBuffer;
 - (void)syncToIOSurface;
 - (BOOL)displayFenced;
 - (void)displayWritePending;
 - (void)displayWriteDone;
+- (void)surfaceWritePending;
+- (void)surfaceWriteDone;
 @end
 
 // MTLTextureSwizzleChannels as xnu_m2v.h takes it: a byte each, red lowest
@@ -419,6 +429,58 @@ static std::unordered_map<uint32_t, __weak id> gIOSurfaceLastWrittenTexture;
 static std::unordered_map<uint32_t, std::vector<__weak id>> gIOSurfaceEarlierWriters;
 // One copy between a surface's memory and a texture at a time (-syncToIOSurface, -syncFromIOSurfaceIfNeeded).
 static std::mutex gIOSurfaceCopyLock;
+
+// In-place surfaces written by this process's frames in flight (-surfaceWritePending), by surface id.
+static std::mutex gSurfaceWritingLock;
+static std::unordered_map<uint32_t, int> gSurfaceWriting;
+static CFStringRef xcmSurfaceWritingKey(void) {
+    static CFStringRef key = CFStringCreateWithFormat(nullptr, nullptr, CFSTR("XnuCpuMetalWriting.%d"), (int)getpid());
+    return key;
+}
+
+// The processes other than this one that draw or drew into the surface's pages (their XnuCpuMetalWriting.<pid> values),
+// or only those that have a frame in flight that does.
+static std::vector<int> xcmSurfaceOtherWriters(IOSurfaceRef surf, bool inFlight) {
+    std::vector<int> pids;
+    CFStringRef own = xcmSurfaceWritingKey();
+    CFDictionaryRef values = IOSurfaceCopyAllValues(surf);
+    if (!values) return pids;
+    CFIndex n = CFDictionaryGetCount(values);
+    std::vector<const void *> keys((size_t)n), vals((size_t)n);
+    CFDictionaryGetKeysAndValues(values, keys.data(), vals.data());
+    for (CFIndex i = 0; i < n; i++) {
+        CFStringRef k = (CFStringRef)keys[i];
+        if (CFGetTypeID(k) != CFStringGetTypeID() || (inFlight && vals[i] != kCFBooleanTrue) || CFEqual(k, own) ||
+            !CFStringHasPrefix(k, CFSTR("XnuCpuMetalWriting.")))
+            continue;
+        char name[64];
+        int pid = CFStringGetCString(k, name, sizeof(name), kCFStringEncodingUTF8) ? atoi(name + 19) : 0;
+        if (pid > 0) pids.push_back(pid);
+    }
+    CFRelease(values);
+    return pids;
+}
+
+// Until no other process has a frame in flight that draws into the surface's pages, at most 100 ms: a writer that died with
+// its value true is skipped, and one that holds it longer is said, once.
+static void xcmWaitIOSurfaceOtherWriters(IOSurfaceRef surf) {
+    uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    useconds_t pause = 50;
+    for (;;) {
+        bool writing = false;
+        for (int pid : xcmSurfaceOtherWriters(surf, true)) writing = writing || kill(pid, 0) == 0 || errno == EPERM;
+        if (!writing) return;
+        if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start > 100000000ull) {
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true))
+                os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: surface %u still drawn by another process after 100 ms: read as it is",
+                             IOSurfaceGetID(surf));
+            return;
+        }
+        usleep(pause);
+        if (pause < 1000) pause *= 2;
+    }
+}
 
 static void xcmRecordIOSurfaceWriter(IOSurfaceRef surf, id cmdBuf, id texture) {
     if (!surf || !cmdBuf) return;
@@ -579,8 +641,22 @@ static bool xcmIOSurfacePlaneLayout(IOSurfaceRef surf, NSUInteger plane, NSUInte
     return true;
 }
 
-- (void)syncFromIOSurfaceIfNeeded {
-    if (!_iosurface || !_handle || _iosurfaceInPlace) return;
+- (void)syncFromIOSurfaceIfNeeded { [self syncFromIOSurfaceIfNeededFor:nil]; }
+// For a command buffer, given one: other processes are asked after once for each surface it reads. None starts a frame in it
+// after that: the command buffer has it in use (-[XcmCommandBuffer retainResource:]).
+- (void)syncFromIOSurfaceIfNeededFor:(XcmCommandBuffer *)commandBuffer {
+    if (!_iosurface || !_handle) return;
+    if (_iosurfaceInPlace) {
+        // The GPU reads the surface's own pages: nothing to copy, but its writers must have finished. One of this
+        // process through this texture is ordered by the runtime; one through another texture of the surface (Core
+        // Animation makes a texture of a surface again and again) is not, nor one of another process, whose device is
+        // another context of the host's renderer: read early, the pages were half drawn (black areas in windows).
+        id writer = xcmIOSurfaceWriterThrough(_iosurface, self);
+        if (!(writer && !xcmCommandBufferFlushedIOSurfaces(writer))) xcmFlushIOSurfaceWriter(_iosurface);
+        if (commandBuffer && !xcmFirstReadOfSurface(commandBuffer, _iosurface)) return;
+        xcmWaitIOSurfaceOtherWriters(_iosurface);
+        return;
+    }
     // The surface's last writer drew through this texture and has not written the pixels back yet: the texture is ahead of
     // the surface, there is nothing to take from it and no reason to wait for the GPU.
     id writer = xcmIOSurfaceWriterThrough(_iosurface, self);
@@ -615,6 +691,12 @@ static bool xcmIOSurfacePlaneLayout(IOSurfaceRef surf, NSUInteger plane, NSUInte
     @synchronized(self) {
         if (!_iosurface || !_handle || _iosurfaceInPlace) return;
         if (IOSurfaceLock(_iosurface, 0, nullptr) == kIOReturnSuccess) {
+            if (_surfacePages) {   // the command buffer's last pass copied it; the lock says the surface changed (its seed)
+                IOSurfaceUnlock(_iosurface, 0, nullptr);
+                _iosurfaceSeed = IOSurfaceGetSeed(_iosurface);
+                _iosurfaceSyncedIn = YES;
+                return;
+            }
             void *base = nullptr;
             size_t bpr = 0;
             if (xcmIOSurfacePlaneLayout(_iosurface, _iosurfacePlane, _width, _height, _pixelFormat, &base, &bpr)) {
@@ -691,6 +773,23 @@ static std::unordered_map<uint32_t, int> gDisplayPending;   // by surface id; ab
     if (--it->second > 0) return;
     gDisplayPending.erase(it);
     IOSurfaceSetValue(_iosurface, CFSTR("XnuDisplayPending"), kCFBooleanFalse);
+}
+// A frame that draws into a surface's own pages (_iosurfaceInPlace), from its commit until it completes: the surface's
+// value XnuCpuMetalWriting.<pid> is true, so another process waits before its GPU reads the pages
+// (xcmWaitIOSurfaceOtherWriters). By surface, as gDisplayPending.
+- (void)surfaceWritePending {
+    if (!_iosurface || !_iosurfaceInPlace) return;
+    std::lock_guard<std::mutex> lk(gSurfaceWritingLock);
+    if (gSurfaceWriting[IOSurfaceGetID(_iosurface)]++ == 0) IOSurfaceSetValue(_iosurface, xcmSurfaceWritingKey(), kCFBooleanTrue);
+}
+- (void)surfaceWriteDone {
+    if (!_iosurface || !_iosurfaceInPlace) return;
+    std::lock_guard<std::mutex> lk(gSurfaceWritingLock);
+    auto it = gSurfaceWriting.find(IOSurfaceGetID(_iosurface));
+    if (it == gSurfaceWriting.end()) return;
+    if (--it->second > 0) return;
+    gSurfaceWriting.erase(it);
+    IOSurfaceSetValue(_iosurface, xcmSurfaceWritingKey(), kCFBooleanFalse);
 }
 - (id<MTLDevice>)device { return _device; }
 - (MTLTextureType)textureType { return _textureType; }
@@ -800,6 +899,10 @@ static std::unordered_map<uint32_t, int> gDisplayPending;   // by surface id; ab
         view->_iosurfaceSeed = _iosurfaceSeed;
         view->_iosurfaceSyncedIn = _iosurfaceSyncedIn;
         view->_iosurfaceInPlace = _iosurfaceInPlace;
+        if (_surfacePages) {
+            view->_surfacePages = _surfacePages;
+            view->_viewed = _viewed ?: self;
+        }
     }
     if (view && _buffer && levelRange.location == 0 && sliceRange.location == 0) {
         view->_buffer = _buffer;
@@ -1565,7 +1668,11 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
     NSMutableArray<MTLCommandBufferHandler> *_scheduledHandlers;
     NSMutableArray<MTLCommandBufferHandler> *_completedHandlers;
     NSMutableArray<XcmTexture *> *_dirtyIOSurfaceTextures;
+    NSMutableIndexSet *_readSurfaces;   // by id (-firstReadOfSurface:)
     NSMutableArray *_retainedResources;
+    // Surfaces whose own pages this command buffer's GPU work reads or writes, each counted once in the surface's use count
+    // until the work completes (-_releaseRetainedResourcesOnce).
+    NSMutableSet *_inUseSurfaces;
     dispatch_group_t _handlersGroup;
     pthread_t _handlersThread;
     BOOL _committed;
@@ -1577,10 +1684,13 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
 }
 - (instancetype)initWithHandle:(Xm2vCommandBuffer *)h device:(id)dev queue:(id)q;
 - (void)markDirtyIOSurfaceTexture:(XcmTexture *)tex;
+- (BOOL)firstReadOfSurface:(IOSurfaceRef)surface;
 - (void)retainResource:(id)obj;
 @end
 
 /* ======================== Encoders ======================== */
+
+static BOOL xcmFirstReadOfSurface(XcmCommandBuffer *commandBuffer, IOSurfaceRef surface) { return [commandBuffer firstReadOfSurface:surface]; }
 
 @interface XcmComputeEncoder : XcmObject {
 @public
@@ -1811,7 +1921,7 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
     Xm2vTexture *th = nullptr;
     if (texture && [texture isKindOfClass:[XcmTexture class]]) {
         [_cmdBuf retainResource:texture];
-        [(XcmTexture *)texture syncFromIOSurfaceIfNeeded];
+        [(XcmTexture *)texture syncFromIOSurfaceIfNeededFor:_cmdBuf];
         th = ((XcmTexture *)texture)->_handle;
     }
     xm2v_render_encoder_set_vertex_texture(_handle, th, (uint32_t)index);
@@ -1853,7 +1963,7 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
     Xm2vTexture *th = nullptr;
     if (texture && [texture isKindOfClass:[XcmTexture class]]) {
         [_cmdBuf retainResource:texture];
-        [(XcmTexture *)texture syncFromIOSurfaceIfNeeded];
+        [(XcmTexture *)texture syncFromIOSurfaceIfNeededFor:_cmdBuf];
         th = ((XcmTexture *)texture)->_handle;
     }
     if (xcmTraceOn() && index < 32) { if (th) _tFtexMask |= (1u << index); else _tFtexMask &= ~(1u << index); }
@@ -2284,9 +2394,11 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
 
 /* ======================== CommandBuffer & Queue ======================== */
 
-// The last two frames committed that draw only display framebuffers (-waitUntilScheduled).
+// The last command buffer committed that draws only display framebuffers, the framebuffer's surface, and the last one of
+// the frame before: that drew another surface, where a frame can be several command buffers on one (-waitForFrameBefore).
 static std::mutex gDisplayFrameLock;
 static XcmCommandBuffer *gDisplayFrameLast, *gDisplayFramePrevious;
+static uint32_t gDisplayFrameSurface;
 
 static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
     if (![cmdBuf isKindOfClass:[XcmCommandBuffer class]]) return YES;
@@ -2303,16 +2415,42 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
         _scheduledHandlers = [NSMutableArray array];
         _completedHandlers = [NSMutableArray array];
         _dirtyIOSurfaceTextures = [NSMutableArray array];
+        _readSurfaces = [NSMutableIndexSet indexSet];
         _retainedResources = [NSMutableArray array];
+        _inUseSurfaces = [NSMutableSet set];
         _handlersGroup = dispatch_group_create();
     }
     return self;
 }
-- (void)dealloc { if (_handle) { xm2v_command_buffer_release(_handle); _handle = nullptr; } }
+- (void)dealloc {
+    // One never committed: its surfaces were never in the GPU's hands.
+    for (id surface in _inUseSurfaces) IOSurfaceDecrementUseCount((__bridge IOSurfaceRef)surface);
+    if (_handle) { xm2v_command_buffer_release(_handle); _handle = nullptr; }
+}
+// A texture over a surface's own pages marks the surface in use (IOSurfaceIncrementUseCount) until the GPU is done with it,
+// as Apple's drivers do for every surface a command buffer uses. Core Animation reuses a layer's surface only once it is not
+// in use: without the count, an app drew its next frame into the pages WindowServer's GPU was still reading (black and
+// half-drawn areas in windows).
 - (void)retainResource:(id)obj {
     if (!obj) return;
     @synchronized(self) {
-        if (!_retainedReleased) [_retainedResources addObject:obj];
+        if (_retainedReleased) return;
+        [_retainedResources addObject:obj];
+        if ([obj isKindOfClass:[XcmTexture class]]) {
+            XcmTexture *xt = (XcmTexture *)obj;
+            if (xt->_iosurfaceInPlace && xt->_iosurface && ![_inUseSurfaces containsObject:(__bridge id)xt->_iosurface]) {
+                [_inUseSurfaces addObject:(__bridge id)xt->_iosurface];
+                IOSurfaceIncrementUseCount(xt->_iosurface);
+            }
+        }
+    }
+}
+- (BOOL)firstReadOfSurface:(IOSurfaceRef)surface {
+    @synchronized(self) {
+        NSUInteger sid = IOSurfaceGetID(surface);
+        if ([_readSurfaces containsIndex:sid]) return NO;
+        [_readSurfaces addIndex:sid];
+        return YES;
     }
 }
 - (void)markDirtyIOSurfaceTexture:(XcmTexture *)tex {
@@ -2373,6 +2511,7 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
         for (XcmTexture *tex in _dirtyIOSurfaceTextures) {
             [tex syncToIOSurface];
             if (_displayOnly) [tex displayWriteDone];
+            [tex surfaceWriteDone];
         }
         [_dirtyIOSurfaceTextures removeAllObjects];
     }
@@ -2414,11 +2553,14 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
 }
 - (void)_releaseRetainedResourcesOnce {
     NSArray *toRelease = nil;
+    NSSet *inUse = nil;
     @synchronized(self) {
         if (_retainedReleased) return;
         _retainedReleased = YES;
         toRelease = [_retainedResources copy];
         [_retainedResources removeAllObjects];
+        inUse = [_inUseSurfaces copy];
+        [_inUseSurfaces removeAllObjects];
     }
     if (toRelease.count && _handle &&
         (MTLCommandBufferStatus)xm2v_command_buffer_status(_handle) == MTLCommandBufferStatusError) {
@@ -2430,15 +2572,28 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
             static NSMutableArray *gParkedResources;
             static dispatch_once_t once;
             dispatch_once(&once, ^{ gParkedResources = [NSMutableArray array]; });
+            // Its surfaces stay in use, for the same reason.
             @synchronized(gParkedResources) { [gParkedResources addObjectsFromArray:toRelease]; }
             return;
         }
     }
+    for (id surface in inUse) IOSurfaceDecrementUseCount((__bridge IOSurfaceRef)surface);
     (void)toRelease;
+}
+// The framebuffers this command buffer drew apart, copied to their surfaces' pages by its last pass.
+- (void)copyToSurfacePages {
+    for (XcmTexture *tex in _dirtyIOSurfaceTextures) {
+        if (!tex->_surfacePages) continue;
+        Xm2vBlitEncoder *blit = xm2v_blit_encoder_new(_handle);
+        bool copied = blit && xm2v_blit_encoder_copy_texture(blit, (tex->_viewed ?: tex)->_handle, tex->_surfacePages->_handle);
+        if (blit) copied = xm2v_blit_encoder_end(blit) && copied;
+        if (!copied) fprintf(stderr, "XCM framebuffer not copied to surface %u: %s\n", IOSurfaceGetID(tex->_iosurface), xm2v_last_error() ?: "?");
+    }
 }
 - (void)commit {
     BOOL needsWait = NO;
     NSUInteger nSched = 0, nComp = 0, nDirty = 0, nRet = 0;
+    uint32_t framebuffer = 0;
     NSArray *retSnapshot = nil;
     @synchronized(self) {
         if (_committed) return;
@@ -2446,13 +2601,16 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
         nSched = _scheduledHandlers.count;
         nComp = _completedHandlers.count;
         nDirty = _dirtyIOSurfaceTextures.count;
+        if (_handle) [self copyToSurfacePages];
         _displayOnly = nDirty > 0;
         for (XcmTexture *tex in _dirtyIOSurfaceTextures) {
             if (![tex displayFenced]) { _displayOnly = NO; break; }
         }
         if (_displayOnly) {
+            framebuffer = IOSurfaceGetID(_dirtyIOSurfaceTextures.firstObject->_iosurface);
             for (XcmTexture *tex in _dirtyIOSurfaceTextures) [tex displayWritePending];
         }
+        for (XcmTexture *tex in _dirtyIOSurfaceTextures) [tex surfaceWritePending];
         nRet = _retainedResources.count;
         if (nRet) retSnapshot = [_retainedResources copy];
         needsWait = (nSched || nComp || nDirty || nRet);
@@ -2474,8 +2632,9 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
     }
     if (_displayOnly) {
         std::lock_guard<std::mutex> lk(gDisplayFrameLock);
-        gDisplayFramePrevious = gDisplayFrameLast;
+        if (gDisplayFrameSurface != framebuffer) gDisplayFramePrevious = gDisplayFrameLast;
         gDisplayFrameLast = self;
+        gDisplayFrameSurface = framebuffer;
     }
     if (needsWait) {
         static dispatch_queue_t waitQ;
@@ -2497,27 +2656,31 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
             [self _releaseRetainedResourcesOnce];
         });
     }
+    if (_displayOnly) [self waitForFrameBefore];
+}
+// Until the pixels of the frame before this one's are in their framebuffer, so that this one is swapped only then:
+// XnuDisplay gives up the frame it waits for when a newer one is swapped. Where a frame takes longer than the display's
+// period to finish, each was given up for the next, and one in three was never shown. Two frames stay in flight.
+- (void)waitForFrameBefore {
+    XcmCommandBuffer *previous = nil;
+    {
+        std::lock_guard<std::mutex> lk(gDisplayFrameLock);
+        previous = gDisplayFramePrevious;
+    }
+    if (!previous) return;
+    if (previous->_handle) xm2v_command_buffer_wait_until_completed(previous->_handle, 0);
+    [previous _flushIOSurfacesOnce];   // and not its handlers: they are not this thread's to run inside a commit
 }
 - (void)commitAndWaitUntilSubmitted {
     [self commit];
 }
 // WindowServer asks this of each frame before it swaps the framebuffer. A frame that draws nothing but framebuffers the
-// display waits for is scheduled once committed; it waits for the frame before it instead, so that the frames in flight
-// stay at two. Anything else that draws a surface is still waited for to the end: its reader may be another process,
-// which has only the surface's memory.
+// display waits for is scheduled once committed (its commit waited for the frame before it). Anything else that draws a
+// surface is still waited for to the end: its reader may be another process, which has only the surface's memory.
 - (void)waitUntilScheduled {
     BOOL displayOnly = NO;
     @synchronized(self) { displayOnly = _committed && _displayOnly; }
-    if (!displayOnly) {
-        [self waitUntilCompleted];
-        return;
-    }
-    XcmCommandBuffer *previous = nil;
-    {
-        std::lock_guard<std::mutex> lk(gDisplayFrameLock);
-        if (gDisplayFrameLast == self) previous = gDisplayFramePrevious;
-    }
-    if (previous) [previous waitUntilCompleted];
+    if (!displayOnly) [self waitUntilCompleted];
 }
 - (void)waitUntilCompleted {
     if (_handle) xm2v_command_buffer_wait_until_completed(_handle, 0);
@@ -2748,6 +2911,23 @@ static NSUInteger xcmDev_maxTex2D(id, SEL) { return 16384; }
 static NSUInteger xcmDev_maxTex3D(id, SEL) { return 2048; }
 static NSUInteger xcmDev_maxTexLayers(id, SEL) { return 2048; }
 static NSUInteger xcmDev_maxColorAtt(id, SEL) { return 8; }
+// Metal's MTLAddDevice sends -initLimits, and _MTLDevice's takes the device's limits from a table of its own, by
+// -featureProfile. macOS 15's has no entry for a profile of 0 and ends the process there ("failed assertion
+// _limits.maxColorAttachments > 0 at line 4218 in -[_MTLDevice initLimits]": WindowServer, at its first look for a
+// Metal device). It has entries for 6 to 11, the Apple GPU families' (an M4 Pro's own device answers 11), and for
+// 10000 to 10002, the Mac ones'. On macOS 15 the device answers 10002, and its own limits (fillBaseLimits) go over
+// the table's once Metal has put that there. Other versions get what they got before: 0, and Metal's -initLimits alone.
+static bool xcmLimitsFromProfile(void) {
+    static const bool yes = [NSProcessInfo processInfo].operatingSystemVersion.majorVersion == 15;
+    return yes;
+}
+static NSUInteger xcmDev_featureProfile(id, SEL) { return xcmLimitsFromProfile() ? 10002 : 0; }
+static void fillBaseLimits(id device);
+static void xcmDev_initLimits(id self, SEL sel) {
+    Method metals = class_getInstanceMethod(objc_getClass("_MTLDevice"), sel);
+    if (metals) ((void (*)(id, SEL))method_getImplementation(metals))(self, sel);
+    if (xcmLimitsFromProfile()) fillBaseLimits(self);
+}
 static NSUInteger xcmDev_maxTGMem(id, SEL) { return 32768; }
 static NSUInteger xcmDev_minLinearAlign(id, SEL, MTLPixelFormat) { return 16; }
 static NSUInteger xcmDev_minTileAlign(id, SEL, MTLPixelFormat) { return 16; }
@@ -3009,8 +3189,14 @@ static id xcmDev_newTexture(id self, SEL, MTLTextureDescriptor *desc) {
     return t ? [[XcmTexture alloc] initWithHandle:t device:self descriptor:desc] : nil;
 }
 // The buffer over a surface's pages, kept for a second after its last use: a window server makes a texture of the same
-// surface again and again, and each import is a round trip to the host.
-struct XcmSurfaceBacking { XcmBuffer *buffer; IOSurfaceRef surface; uint8_t *root; size_t size; uint64_t used; bool mapped; uint64_t offset; };
+// surface again and again, and each import is a round trip to the host. With it the textures made over it, by plane and
+// form: every request of one form gets the same texture, so its uses are one image's. metal2vulkan tracks two images over
+// the same pages apart: a read through one after a write through the other waited for nothing (black, half-drawn areas in
+// windows).
+struct XcmSurfaceBacking {
+    XcmBuffer *buffer; IOSurfaceRef surface; uint8_t *root; size_t size; uint64_t used; bool mapped; uint64_t offset;
+    NSMutableDictionary<NSString *, XcmTexture *> *textures;
+};
 static const uint64_t kSurfaceBackingKeepNs = 1000000000ull;
 static std::mutex gSurfaceBackingLock;
 static std::unordered_map<uint32_t, XcmSurfaceBacking> gSurfaceBackings;
@@ -3057,7 +3243,9 @@ static XcmBuffer *xcmSurfaceBacking(id self, IOSurfaceRef surface, uint8_t *root
     bool mapped = !root;
     auto it = gSurfaceBackings.find(IOSurfaceGetID(surface));
     if (it != gSurfaceBackings.end()) {
-        if (it->second.size == size && (mapped ? it->second.mapped : it->second.root == root)) {
+        // The surface is kept with its backing, so its id is no other's, and the pages under it are the same at any address
+        // the process has them at.
+        if (it->second.size == size && it->second.mapped == mapped) {
             it->second.used = now;
             if (mapped) *offset = it->second.offset;
             return it->second.buffer;
@@ -3097,7 +3285,7 @@ static XcmBuffer *xcmSurfaceBacking(id self, IOSurfaceRef surface, uint8_t *root
     }
     XcmBuffer *buffer = [[XcmBuffer alloc] initWithHandle:bh device:self options:MTLResourceStorageModeShared];
     CFRetain(surface);
-    gSurfaceBackings[IOSurfaceGetID(surface)] = { buffer, surface, root, size, now, mapped, mapped ? *offset : 0 };
+    gSurfaceBackings[IOSurfaceGetID(surface)] = { buffer, surface, root, size, now, mapped, mapped ? *offset : 0, [NSMutableDictionary dictionary] };
     if (!gSurfaceBackingSweep) {
         gSurfaceBackingSweep = true;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)kSurfaceBackingKeepNs), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ xcmSweepSurfaceBackings(); });
@@ -3107,6 +3295,10 @@ static XcmBuffer *xcmSurfaceBacking(id self, IOSurfaceRef surface, uint8_t *root
 
 // A texture over the surface's own pages; nil where the device does not import them.
 static XcmTexture *xcmNewTextureOverIOSurface(id self, MTLTextureDescriptor *desc, IOSurfaceRef surface, NSUInteger plane) {
+    // A device that imports no pages by their pointer (Venus) would make the no-copy buffer below a copy of the whole
+    // surface, which the import check then discards: WindowServer did that for each IOSurface texture it made, about
+    // half its main thread on an M2 Pro. Such a device's texture copies the surface's pixels (the caller's path).
+    if (!xm2v_device_imports_host_pointers(gXm2vDevice)) return nil;
     if (IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) return nil;
     uint8_t *root = (uint8_t *)IOSurfaceGetBaseAddress(surface);
     size_t alloc = IOSurfaceGetAllocSize(surface), page = (size_t)getpagesize();
@@ -3122,6 +3314,22 @@ static XcmTexture *xcmNewTextureOverIOSurface(id self, MTLTextureDescriptor *des
     uint64_t offset = (uint64_t)(base - root);
     XcmBuffer *backing = xcmSurfaceBacking(self, surface, root, (alloc + page - 1) & ~(page - 1), &offset);
     if (!backing) return nil;
+    MTLTextureSwizzleChannels sw = desc.swizzle;
+    NSString *form = [NSString stringWithFormat:@"%lu/%lu/%lu/%lux%lux%lu/%lu/%lu/%lu/%lu/%u.%u.%u.%u",
+        (unsigned long)plane, (unsigned long)desc.pixelFormat, (unsigned long)desc.textureType,
+        (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)desc.depth, (unsigned long)desc.mipmapLevelCount,
+        (unsigned long)desc.arrayLength, (unsigned long)desc.sampleCount, (unsigned long)desc.usage,
+        sw.red, sw.green, sw.blue, sw.alpha];
+    uint32_t sid = IOSurfaceGetID(surface);
+    // the surface's textures, where its backing is still this one (another thread may have replaced it meanwhile)
+    auto textures = [&]() -> NSMutableDictionary<NSString *, XcmTexture *> * {
+        auto it = gSurfaceBackings.find(sid);
+        return it != gSurfaceBackings.end() && it->second.buffer == backing ? it->second.textures : nil;
+    };
+    {
+        std::lock_guard<std::mutex> lk(gSurfaceBackingLock);
+        if (XcmTexture *same = textures()[form]) return same;
+    }
     Xm2vBuffer *bh = backing->_handle;
     MTLTextureDescriptor *copy = [desc copy];
     copy.storageMode = MTLStorageModeShared;
@@ -3130,7 +3338,12 @@ static XcmTexture *xcmNewTextureOverIOSurface(id self, MTLTextureDescriptor *des
     Xm2vTexture *t = xm2v_buffer_new_texture_with_iosurface_plane(bh, &td, offset, bpr, planes > 1);
     if (!t) {
         if (!root) os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: no texture over the mapped pages of surface %u: %{public}s", IOSurfaceGetID(surface), xm2v_last_error() ?: "?");
-        if (xcmTraceOn()) fprintf(stderr, "XCM newTextureIOSurface: not over the surface's pages: %s\n", xm2v_last_error() ?: "?");
+        // Copied in and out at each use from here on: a render target of the display's size costs milliseconds a frame.
+        static std::atomic<int> sNotOverLogs{0};
+        if (sNotOverLogs.fetch_add(1, std::memory_order_relaxed) < 20)
+            fprintf(stderr, "XCM newTextureIOSurface: not over the surface's pages (fmt=%lu %lux%lu bpr=%zu usage=0x%lx): %s\n",
+                    (unsigned long)desc.pixelFormat, (unsigned long)desc.width, (unsigned long)desc.height, bpr,
+                    (unsigned long)desc.usage, xm2v_last_error() ?: "?");
         return nil;
     }
     XcmTexture *tex = [[XcmTexture alloc] initWithHandle:t device:self descriptor:copy];
@@ -3140,7 +3353,20 @@ static XcmTexture *xcmNewTextureOverIOSurface(id self, MTLTextureDescriptor *des
     tex->_iosurface = surface;
     tex->_iosurfacePlane = plane;
     tex->_iosurfaceInPlace = YES;
+    std::lock_guard<std::mutex> lk(gSurfaceBackingLock);
+    NSMutableDictionary<NSString *, XcmTexture *> *kept = textures();
+    if (XcmTexture *same = kept[form]) return same;   // another thread made it meanwhile: the first is every user's
+    kept[form] = tex;
     return tex;
+}
+
+// Whether a texture over a surface's pages is drawn as an image of its own, which the command buffer's last pass copies to
+// the pages: WindowServer's render targets that no other process draws, the framebuffers. XnuDisplay completes a swap before the next frame is on
+// screen, so WindowServer draws into a framebuffer the host may still be reading: drawn in place, the host showed it half
+// drawn (flicker). The copy is one pass of whole texels.
+static bool xcmDrawnApart(MTLTextureDescriptor *desc, IOSurfaceRef surface) {
+    static const bool sWindowServer = !strcmp(getprogname(), "WindowServer");
+    return sWindowServer && (desc.usage & MTLTextureUsageRenderTarget) && xcmSurfaceOtherWriters(surface, false).empty();
 }
 
 static id xcmDev_newTextureIOSurface(id self, SEL, MTLTextureDescriptor *desc, IOSurfaceRef surface, NSUInteger plane) {
@@ -3219,10 +3445,8 @@ static id xcmDev_newTextureIOSurface(id self, SEL, MTLTextureDescriptor *desc, I
             }
         }
     }
-    if (surface) {
-        XcmTexture *over = xcmNewTextureOverIOSurface(self, desc, surface, plane);
-        if (over) return over;
-    }
+    XcmTexture *over = surface ? xcmNewTextureOverIOSurface(self, desc, surface, plane) : nil;
+    if (over && !xcmDrawnApart(desc, surface)) return over;
     // Force Shared storage internally so replaceRegion/getBytes sync with IOSurface directly.
     MTLTextureDescriptor *copy = [desc copy];
     copy.storageMode = MTLStorageModeShared;
@@ -3245,6 +3469,7 @@ static id xcmDev_newTextureIOSurface(id self, SEL, MTLTextureDescriptor *desc, I
         CFRetain(surface);
         tex->_iosurface = surface;
         tex->_iosurfacePlane = plane;
+        tex->_surfacePages = over;
         [tex syncFromIOSurfaceIfNeeded];
     }
     return tex;
@@ -3933,6 +4158,8 @@ static Class createBackendDeviceClass(void) {
             {"maxTextureDepth3D", (IMP)xcmDev_maxTex3D, "Q16@0:8"},
             {"maxTextureLayers", (IMP)xcmDev_maxTexLayers, "Q16@0:8"},
             {"maxColorAttachments", (IMP)xcmDev_maxColorAtt, "Q16@0:8"},
+            {"featureProfile", (IMP)xcmDev_featureProfile, "Q16@0:8"},
+            {"initLimits", (IMP)xcmDev_initLimits, "v16@0:8"},
             {"maxViewportCount", (IMP)xcmDev_maxViewportCount, "Q16@0:8"},
             {"maxArgumentBufferSamplerCount", (IMP)xcmDev_maxArgBufSamplers, "Q16@0:8"},
             {"maxThreadgroupMemoryLength", (IMP)xcmDev_maxTGMem, "Q16@0:8"},
@@ -4433,7 +4660,7 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
     // Behind the Metal device nothing is loaded: the caller may be inside an image's initializer under a dlopen, where
     // dyld lets no other thread load an image until the initializer returns, and a thread that loads one behind a
     // caller waiting for the device would wait for the caller. The driver is loaded (above) and the Vulkan loader is
-    // loaded here, on the caller's thread; the bridge finds the loader loaded (patches/metal2vulkan/0005).
+    // loaded here, on the caller's thread; the bridge finds the loader loaded (patches/metal2vulkan/0002).
     if (backend && directPfn && xcmCapsFromRegistry(port, backend) && dlopen(loader.c_str(), RTLD_NOW | RTLD_LOCAL)) {
         gCapsKnown = true;
         gDeviceOpenGroup = dispatch_group_create();

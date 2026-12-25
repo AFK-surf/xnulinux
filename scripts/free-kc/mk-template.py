@@ -16,13 +16,15 @@ from pathlib import Path
 
 LC_SEGMENT_64, LC_UUID, LC_BUILD_VERSION, LC_UNIXTHREAD = 0x19, 0x1b, 0x32, 0x5
 LC_CHAINED_FIXUPS, LC_FILESET_ENTRY = 0x80000034, 0x80000035
-BASE = 0xfffffff007004000   # VM_KERNEL_LINK_ADDRESS the kernel is linked for: the collection needs no move
 KPI = {'BSDKernel': 'com.apple.kpi.bsd', 'MACFramework': 'com.apple.kpi.dsep', 'IOKit': 'com.apple.kpi.iokit',
        'Libkern': 'com.apple.kpi.libkern', 'Mach': 'com.apple.kpi.mach', 'Private': 'com.apple.kpi.private',
        'Unsupported': 'com.apple.kpi.unsupported'}
 
 layout = json.loads(Path(sys.argv[1]).read_text())
 xnu, version, output = Path(sys.argv[2]), sys.argv[3], Path(sys.argv[4])
+# VM_KERNEL_LINK_ADDRESS the kernel is linked for, so the collection needs no move (k27/segaddrs.sh's KB): 64 GiB lower
+# for a host with 16 KiB pages (xnu-patches/16k/0001)
+BASE = int(sys.argv[5], 16) if len(sys.argv) > 5 else 0xfffffff007004000
 num = lambda s: int(s, 16)   # noqa: E731
 segs = [(name, num(off), num(size), prot, sect) for name, off, size, prot, sect in layout['segments']]
 linkinfo_off, linkinfo_size = map(num, layout['kernel_linkinfo'])

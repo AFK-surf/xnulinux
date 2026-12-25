@@ -28,6 +28,25 @@ case ${XNU_ASSERTIONS:-1} in
   0) PATCHES+=("$P/options/no-assertions.patch") ;;
   *) echo "XNU_ASSERTIONS=$XNU_ASSERTIONS: 0 or 1" >&2; exit 1 ;;
 esac
+# the kernel is built for the page size of the Linux it runs on, this one's (XNU_PAGE: another's): with 16 KiB pages
+# the patches of xnu-patches/16k go on top, and the kernel is linked 64 GiB lower (xnu-patches/16k/0001)
+XNU_PAGE=${XNU_PAGE:-$(getconf PAGESIZE)}
+case $XNU_PAGE in
+  4096) KB=0xfffffff007004000; PLK=0xfffffff004004000 ;;
+  16384) PATCHES+=("$P"/16k/*.patch); KB=0xffffffe007004000; PLK=0xffffffe004004000 ;;
+  *) echo "no hosted kernel for pages of $XNU_PAGE bytes" >&2; exit 1 ;;
+esac
+# the link address is in the kernel's build, which hands it to make (over makedefs/MakeInc.def); the segments' slots
+# (k27/segaddrs.sh) are this script's output, worked out from it below
+sed -i -E "s/ARM64_LINK_ADDR=0x[0-9a-f]+ ARM64_PLKSEG_ADDR=0x[0-9a-f]+/ARM64_LINK_ADDR=$KB ARM64_PLKSEG_ADDR=$PLK/" k27/x12377/build-kernel.sh
+grep -q "ARM64_LINK_ADDR=$KB ARM64_PLKSEG_ADDR=$PLK" k27/x12377/build-kernel.sh ||
+  { echo "k27/x12377/build-kernel.sh: no link address to set" >&2; exit 1; }
+# objects compiled for another page size have its link address, which make was given on its command line and does not
+# see change: none of them is kept
+if [ "$(cat out/k27/.linux64-page 2>/dev/null || echo 4096)" != "$XNU_PAGE" ]; then
+  rm -rf out/k27/obj/DEVELOPMENT_ARM64_BCM2837
+fi
+echo "$XNU_PAGE" > out/k27/.linux64-page
 FILES=$(cat $T/.linux64-patched 2>/dev/null; grep -h '^+++ b/' "${PATCHES[@]}" | sed 's|^+++ b/||')
 SNAP=$(mktemp -d)
 for f in $FILES; do [ -e $T/$f ] && mkdir -p $SNAP/$(dirname $f) && cp -p $T/$f $SNAP/$f; done
@@ -53,18 +72,18 @@ mirror "$P"/corecrypto/kernel $T/osfmk/xnulinux_crypto
 # the measuring link, without slots (k27/segaddrs.sh is this script's output): slots left from an earlier kernel can be too
 # small for this one, and ld stops on them. The measured kernel is moved aside, where nothing packages it
 : > k27/segaddrs.sh
-t=$SECONDS; JOBS=12 bash k27/build-kernel27.sh 2>&1 | tail -15; echo "kernel: $((SECONDS - t)) s"
+t=$SECONDS; JOBS=${JOBS:-12} bash k27/build-kernel27.sh 2>&1 | tail -15; echo "kernel: $((SECONDS - t)) s"
 mv out/k27/kernel-k27.macho out/k27/kernel-measure.macho
 sudo mkdir -p /lib/firmware/xnu	# where xnu.ko takes the kernel and the collection from: a new host has none
 # the kernel's slots in the collection, from layout.json and the measured kernel's sizes; with the kernelcache the script
 # also checks that layout.json is of that one's macOS build
 SLOTS_OF=(); [ -e "$KC" ] && SLOTS_OF=(--kernelcache "$KC")
-python3 "$POC"/scripts/free-kc/kernel-slots.py "$POC"/scripts/free-kc/layout.json out/k27/kernel-measure.macho --write k27/segaddrs.sh \
+python3 "$POC"/scripts/free-kc/kernel-slots.py "$POC"/scripts/free-kc/layout.json out/k27/kernel-measure.macho --write k27/segaddrs.sh --link-address $KB \
   "${SLOTS_OF[@]}" | tail -1
 rm out/k27/kernel-measure.macho
 [ -s k27/segaddrs.sh ] || { echo "k27/segaddrs.sh: kernel-slots.py wrote no slots" >&2; exit 1; }
 echo "linking the kernel at its slots"
-JOBS=12 bash k27/build-kernel27.sh 2>&1 | tail -3
+JOBS=${JOBS:-12} bash k27/build-kernel27.sh 2>&1 | tail -3
 # xnulinux's own kexts (kexts/*/NAME.json + NAME.cpp), built against the k27 kernel's objects. With or without Apple's
 # kernelcache: the collection without Apple's kexts (scripts/free-kc/build.sh) links XnuCPU, XnuDisk, XnuDrm, XnuChan and
 # XnuShm too, and compiles its kexts against build/netinc; with the kernelcache they are linked into the collection below

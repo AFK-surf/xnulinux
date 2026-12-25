@@ -185,6 +185,8 @@ bool xm2v_device_supports_texture_sample_count(const Xm2vDevice *dev, uint64_t c
 void xm2v_device_release(Xm2vDevice *dev);
 size_t xm2v_device_name(const Xm2vDevice *dev, char *out, size_t size);
 uint64_t xm2v_device_max_buffer_length(const Xm2vDevice *dev);
+/* Whether a no-copy buffer on the device can use its pages in place (xm2v_buffer_imported); false on Venus. */
+bool xm2v_device_imports_host_pointers(const Xm2vDevice *dev);
 bool xm2v_device_max_threads_per_threadgroup(const Xm2vDevice *dev, uint64_t out[3]);
 bool xm2v_device_supports_family(const Xm2vDevice *dev, int64_t family);
 

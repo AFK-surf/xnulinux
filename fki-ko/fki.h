@@ -10,7 +10,7 @@
 #ifndef _LINUX_FKI_H
 #define _LINUX_FKI_H
 
-#define FKI_VERSION 6
+#define FKI_VERSION 7
 
 #ifndef __KERNEL__
 #include <stdint.h>
@@ -94,11 +94,20 @@ int fki_random_wait(void);
 int fki_contig_alloc(unsigned long size, struct fki_region *r);
 void fki_contig_free(struct fki_region *r);
 /*
- * The top foreign window: the L1 table that Linux's TTBR1 L0 entry for va points to. On a 4K, 4-level (48-bit)
- * TTBR1 host, if the top L0 entry (index 511) is empty, fki_window_l1() asks Linux to allocate and install that
- * PUD/L1 table; Linux owns the table permanently (at most one 4 KiB page) and later loads reuse it. A foreign
- * kernel may own L1 entries Linux leaves empty in that table; fki_window_set installs one (then a full TLB flush).
+ * The top foreign window: the L1 table that Linux's TTBR1 L0 entry for va points to, or TTBR1's own table when
+ * Linux's kernel half has no L0 (47 bits with 16 KiB pages). With an L0 whose top entry is empty, fki_window_l1()
+ * asks Linux to allocate and install that PUD/L1 table; Linux owns the table permanently (one page) and later loads
+ * reuse it. A foreign kernel may own L1 entries Linux leaves empty in that table; fki_window_set installs one (then a
+ * full TLB flush), and is the only way to write one: without an L0, the table is Linux's swapper_pg_dir, read-only.
+ * fki_page_shift is the host's translation granule (12: 4 KiB, 14: 16 KiB), which that table and every table and page
+ * the foreign kernel hangs under it have: 512 entries of 1 GiB with the first, 2048 of 64 GiB with the second.
  */
+unsigned int fki_page_shift(void);
+/*
+ * A foreign kernel's stacks: an exception taken on one enters Linux's vectors, which take a stack pointer outside the
+ * lower half of a block of fki_stack_align bytes (twice the size of Linux's own stacks) for a stack overflow.
+ */
+unsigned long fki_stack_align(void);
 int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa);
 void fki_window_set(unsigned long long *slot, fki_u64 desc);
 /*

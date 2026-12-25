@@ -1,0 +1,141 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# The hosted kernel and kc-free.bin for both page sizes (XNU_PAGE 4096 and 16384; no Apple binaries: no kernelcache is
+# fetched), and QEMU checks of them with Linux at EL1 and at EL2 (VHE) on 4 KB and 16 KB kernels (tools/qemu-smoke): fki's
+# interface test, and a hosted XNU that boots from an HFS+ disk and runs a static launchd at EL0, or is refused when its
+# granule is not the host's. Each layout builds a Linux of its own, so it runs for what it checks alone.
+name: qemu-smoke
+on:
+  pull_request:
+    paths:
+      - .github/workflows/qemu-smoke.yml
+      - fki-ko/**
+      - xnu-ko/**
+      - xnu-patches/**
+      - scripts/free-kc/**
+      - scripts/vm-xnu-build.sh
+      - scripts/vm-xnu-rebuild.sh
+      - tools/qemu-smoke/**
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+env:
+  # the Linux the QEMU guests run (any recent mainline with set_swapper_pgd and LPA2's arm64.nolva)
+  LINUX_REV: 6320ee84a35854bb5d2af67975857ffad33b4b23
+  DVM_REV: 524d27bf57ae92375aa39e3a81e11727c08973ff
+
+jobs:
+  iface:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        layout: [4k-48, 16k-48, 16k-47]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-arm flex bison bc libelf-dev libssl-dev cpio >/dev/null
+      - name: Linux ${{ matrix.layout }}
+        run: |
+          git init -q "$RUNNER_TEMP/linux"
+          git -C "$RUNNER_TEMP/linux" fetch -q --depth 1 https://github.com/torvalds/linux "$LINUX_REV"
+          git -C "$RUNNER_TEMP/linux" checkout -q FETCH_HEAD
+          bash tools/qemu-smoke/build-kernel.sh "$RUNNER_TEMP/linux" "$RUNNER_TEMP/k" ${{ matrix.layout }}
+      - name: fki's interface test at EL1 and EL2
+        run: bash tools/qemu-smoke/run-iface.sh "$RUNNER_TEMP/k" "$RUNNER_TEMP/iface"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: iface-${{ matrix.layout }}-logs
+          path: ${{ runner.temp }}/iface/*.log
+          if-no-files-found: ignore
+
+  free-kc:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { granule: 4k, page: 4096 }
+          - { granule: 16k, page: 16384 }
+    env:
+      XNU_PAGE: ${{ matrix.page }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: The hosted kernel and kc-free.bin
+        run: |
+          dvm="$HOME/w/dvm"
+          mkdir -p "$(dirname "$dvm")"
+          git clone -q https://github.com/Droid-VM/macOS-DroidVM "$dvm"
+          git -C "$dvm" checkout -q "$DVM_REV"
+          bash scripts/vm-xnu-build.sh > "$RUNNER_TEMP/build.log" 2>&1 || { tail -80 "$RUNNER_TEMP/build.log"; exit 1; }
+          bash scripts/free-kc/build.sh > "$RUNNER_TEMP/free-kc.log" 2>&1 || { tail -60 "$RUNNER_TEMP/free-kc.log"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/kc"
+          cp /lib/firmware/xnu/kc-free.bin "$RUNNER_TEMP/kc/"
+          cp "$dvm/out/k27/kernel-k27.macho" "$RUNNER_TEMP/kc/kernel.macho"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kc-free-${{ matrix.granule }}
+          path: ${{ runner.temp }}/kc/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: free-kc-${{ matrix.granule }}-logs
+          path: ${{ runner.temp }}/*.log
+          if-no-files-found: ignore
+
+  xnu:
+    needs: free-kc
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { layout: 4k-48, kc: 4k, cpus: 1 }
+          - { layout: 4k-48, kc: 4k, cpus: 2 }
+          - { layout: 16k-48, kc: 16k, cpus: 1 }
+          - { layout: 16k-48, kc: 16k, cpus: 2 }
+          - { layout: 16k-47, kc: 16k, cpus: 1 }
+          - { layout: 16k-47, kc: 16k, cpus: 2 }
+          - { layout: 16k-48, kc: 4k, cpus: 1 }
+          - { layout: 4k-48, kc: 16k, cpus: 1 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-arm flex bison bc libelf-dev libssl-dev cpio clang lld hfsprogs gdisk >/dev/null
+      - uses: actions/download-artifact@v4
+        with:
+          name: kc-free-${{ matrix.kc }}
+          path: ${{ runner.temp }}/kc
+      - name: Linux ${{ matrix.layout }}
+        run: |
+          git init -q "$RUNNER_TEMP/linux"
+          git -C "$RUNNER_TEMP/linux" fetch -q --depth 1 https://github.com/torvalds/linux "$LINUX_REV"
+          git -C "$RUNNER_TEMP/linux" checkout -q FETCH_HEAD
+          bash tools/qemu-smoke/build-kernel.sh "$RUNNER_TEMP/linux" "$RUNNER_TEMP/k" ${{ matrix.layout }}
+      - name: A ${{ matrix.kc }} hosted XNU at EL1 and EL2 (${{ matrix.cpus }} CPU(s))
+        run: bash tools/qemu-smoke/run-xnu.sh "$RUNNER_TEMP/k" "$RUNNER_TEMP/kc/kc-free.bin" ${{ matrix.kc }} "$RUNNER_TEMP/xnu" ${{ matrix.cpus }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xnu-${{ matrix.layout }}-${{ matrix.kc }}-${{ matrix.cpus }}-logs
+          path: ${{ runner.temp }}/xnu/*.log
+          if-no-files-found: ignore

@@ -33,12 +33,14 @@ struct xnu_hostcall_range { uint64_t va, len; };
 struct xnu_hostcall_foreign { uint64_t ranges, count; };
 #define XNU_HOSTCALL_FOREIGN _IOW('X', 4, struct xnu_hostcall_foreign)
 #define XNU_HOSTCALL_FOREIGN_HELD _IOW('X', 5, struct xnu_hostcall_foreign)
+#define XNU_HOSTCALL_FOREIGN_DMABUF _IOW('X', 6, struct xnu_hostcall_foreign)
 
 #define MAX_CLIENTS 256
 #define MAX_MAPS 65536
 #define MAX_FENCES 65536
 
 static const char *node = "/dev/dri/renderD128";
+int guest_blob_dmabuf;
 static int hc = -1;
 int verbose;
 static int virgl;
@@ -145,6 +147,13 @@ int xnudrmd_foreign(const struct xnudrm_range *rg, uint32_t nr)
 	return fd < 0 ? -errno : fd;
 }
 
+int xnudrmd_foreign_dmabuf(const struct xnudrm_range *rg, uint32_t nr)
+{
+	struct xnu_hostcall_foreign a = { (uintptr_t)rg, nr };
+	int fd = ioctl(hc, XNU_HOSTCALL_FOREIGN_DMABUF, &a);
+	return fd < 0 ? -errno : fd;
+}
+
 int xnudrmd_foreign_held(const struct xnudrm_range *rg, uint32_t nr)
 {
 	struct xnu_hostcall_foreign a = { (uintptr_t)rg, nr };
@@ -167,19 +176,20 @@ void xnudrmd_unpin(void *va)
 int xnudrmd_ranges(void *va, size_t len, struct xnudrm_range *rg, uint32_t *nr)
 {
 	uint32_t maxr = (XNUDRM_MAX_MSG - sizeof(struct xnudrm_hdr)) / sizeof(*rg);
-	size_t i, n = len >> 12;
+	/* in the host's pages, as fki answers (one address a page): 4 KiB ones or, on a host with them, 16 KiB ones */
+	size_t page = (size_t)sysconf(_SC_PAGESIZE), i, n = len / page;
 	uint64_t *pa;
 
-	for (i = 0; i < n; i++) (void)*(volatile uint8_t *)((uint8_t *)va + (i << 12));	/* fault every page in */
+	for (i = 0; i < n; i++) (void)*(volatile uint8_t *)((uint8_t *)va + i * page);	/* fault every page in */
 	pa = malloc(n * 8);
 	if (!pa) return -ENOMEM;
 	struct xnu_hostcall_xlate x = { (uintptr_t)va, len, (uintptr_t)pa, n };
 	if (ioctl(hc, XNU_HOSTCALL_XLATE, &x)) { int e = -errno; free(pa); return e; }
 	*nr = 0;
 	for (i = 0; i < n; i++) {
-		if (*nr && rg[*nr - 1].pa + rg[*nr - 1].len == pa[i]) { rg[*nr - 1].len += 4096; continue; }
+		if (*nr && rg[*nr - 1].pa + rg[*nr - 1].len == pa[i]) { rg[*nr - 1].len += page; continue; }
 		if (*nr == maxr) { free(pa); return -E2BIG; }
-		rg[*nr].pa = pa[i]; rg[*nr].len = 4096; ++*nr;
+		rg[*nr].pa = pa[i]; rg[*nr].len = page; ++*nr;
 	}
 	free(pa);
 	return 0;
@@ -304,11 +314,15 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[a], "--virgl")) virgl = 1;
 		else node = argv[a];
 	}
-	if (!virgl) {	/* a render node that is not virtio-gpu: be the virtio-gpu device */
+	{
 		char name[32] = "";
 		struct drm_version v = { .name = name, .name_len = sizeof(name) - 1 };
 		int f = open(node, O_RDWR | O_CLOEXEC);
-		if (f >= 0 && !ioctl(f, DRM_IOCTL_VERSION, &v) && strcmp(name, "virtio_gpu")) virgl = 1;
+		if (f >= 0 && !ioctl(f, DRM_IOCTL_VERSION, &v)) {
+			if (strcmp(name, "virtio_gpu")) virgl = 1;	/* a render node that is not virtio-gpu: be the device */
+			/* Honeykrisp imports dma-bufs and no host pointers (VK_EXT_external_memory_host) */
+			guest_blob_dmabuf = !strcmp(name, "asahi");
+		}
 		if (f >= 0) close(f);
 	}
 #ifdef XNUDRM_VIRGL

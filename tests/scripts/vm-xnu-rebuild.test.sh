@@ -8,6 +8,7 @@
 . "$(dirname "$0")/lib.sh"
 sandbox_repo kexts
 P=$T/repo; D=$HOME/w/dvm; X=$D/out/k27/xnu
+LINKS=$T/link-addresses; export LINKS	# the link address of each kernel-slots.py run
 rm -rf "$P/scripts/kclink"; mkdir -p "$P/scripts/kclink"	# the linker and the AMFI patch: stand-ins that write the collection
 cat > "$P/scripts/kclink/kclink.py" <<'EOF'
 import sys
@@ -33,6 +34,7 @@ assert a[1].endswith('scripts/free-kc/layout.json') and a[2] == 'out/k27/kernel-
 measured = open(a[2]).read()
 if measured != 'kernel linked with: \n':
     sys.exit('measured a kernel linked at fixed slots: ' + measured)
+open(os.environ['LINKS'], 'a').write(a[a.index('--link-address') + 1] + '\n')
 open(a[a.index('--write') + 1], 'w').write('' if os.environ.get('SLOTS_EMPTY') else 'slots from the layout numbers\n')
 print('kernel slots: written' + (', checked against ' + a[a.index('--kernelcache') + 1] if '--kernelcache' in a else ''))
 EOF
@@ -58,6 +60,14 @@ if [ -n "$s" ] && [ -e k27/fail-at-slots ]; then echo "ld: the link at the slots
 echo "kernel linked with: $s" > out/k27/kernel-k27.macho; echo "kernel built"
 EOF
 echo 'stale slots of an earlier kernel' > "$D/k27/segaddrs.sh"	# what an earlier build left: non-empty, too small now
+# the kernel's build script, where the tree has the kernel's link address
+KB4=0xfffffff007004000; KB16=0xffffffe007004000
+mkdir -p "$D/k27/x12377"; echo "  ARM64_LINK_ADDR=$KB4 ARM64_PLKSEG_ADDR=0xfffffff004004000 \\" > "$D/k27/x12377/build-kernel.sh"
+# the page size of the Linux the script runs on: the test's, not this machine's
+echo 4096 > "$T/pagesize"
+stub getconf <<'EOF'
+[ "$*" = PAGESIZE ] && cat "$T/pagesize"
+EOF
 cat > "$D/scripts/build-native-kext.py" <<'EOF'
 import os, sys
 d = 'out/x12377/native-kexts/' + sys.argv[1]; os.makedirs(d, exist_ok=True)
@@ -146,4 +156,38 @@ check 'kit build: writes native descriptions without linking or installing a mix
 KERNELCACHE_FOR_KIT="$T/absent" /bin/bash "$P/scripts/vm-xnu-rebuild.sh" > "$T/out" 2>&1; s=$?
 check 'kit build: a missing reference kernelcache is an error' eval '[ "$s" != 0 ] && grep -q "missing kernelcache" "$T/out"'
 [ $FAILED = 0 ] || sed 's/^/    | /' "$T/out"
+
+# a Linux with 16 KiB pages: its kernel has the patches of xnu-patches/16k on top and another link address, and no
+# object of the 4 KiB kernel is kept (make does not see the address, a word of its command line, change)
+addrs() { echo "$(grep -c "$1" "$D/k27/x12377/build-kernel.sh") $(tail -1 "$LINKS")"; }
+mkdir -p "$P/xnu-patches/16k" "$D/out/k27/obj/DEVELOPMENT_ARM64_BCM2837"
+cat > "$P/xnu-patches/16k/0001-b.patch" <<'EOF'
+--- a/bsd/a.c
++++ b/bsd/a.c
+@@ -1 +1 @@
+-int a = 1;
++int a = 16;
+EOF
+echo kernelcache > "$D/out/kc/kc27.bin"
+: > "$D/out/k27/obj/DEVELOPMENT_ARM64_BCM2837/of-4k.o"; echo 16384 > "$T/pagesize"
+/bin/bash "$P/scripts/vm-xnu-rebuild.sh" > "$T/out" 2>&1; s=$?
+check 'pages of 16 KiB: the script ends well, with the patches of xnu-patches/16k after the others' \
+  eval '[ $s = 0 ] && grep -qx "int a = 16;" "$X/bsd/a.c" && [ "$(grep "^applied " "$T/out" | tail -1)" = "applied 0001-b.patch" ]'
+check '... the link address 64 GiB lower in the kernel build and for its slots' [ "$(addrs $KB16)" = "1 $KB16" ]
+check '... and the objects of the 4 KiB kernel gone' not test -e "$D/out/k27/obj/DEVELOPMENT_ARM64_BCM2837/of-4k.o"
+[ $FAILED = 0 ] || sed 's/^/    | /' "$T/out"
+mkdir -p "$D/out/k27/obj/DEVELOPMENT_ARM64_BCM2837"; : > "$D/out/k27/obj/DEVELOPMENT_ARM64_BCM2837/of-16k.o"
+/bin/bash "$P/scripts/vm-xnu-rebuild.sh" > "$T/out" 2>&1; s=$?
+check '... a second build of it keeps its objects' [ $s = 0 -a -e "$D/out/k27/obj/DEVELOPMENT_ARM64_BCM2837/of-16k.o" ]
+rm -f "$D/out/kc/kc27.bin"
+/bin/bash "$P/scripts/vm-xnu-rebuild.sh" > "$T/out" 2>&1; s=$?
+check "... and without Apple's kernelcache, its slots from the layout numbers at the same address" [ $s = 0 -a "$(addrs $KB16)" = "1 $KB16" ]
+echo kernelcache > "$D/out/kc/kc27.bin"; echo 4096 > "$T/pagesize"
+/bin/bash "$P/scripts/vm-xnu-rebuild.sh" > "$T/out" 2>&1; s=$?
+check 'pages of 4 KiB again: the patches of xnu-patches/16k are off, the link address is back, the 16 KiB objects gone' \
+  eval '[ $s = 0 ] && grep -qx "int a = 1;" "$X/bsd/a.c" && [ "$(addrs $KB4)" = "1 $KB4" ] && [ ! -e "$D/out/k27/obj/DEVELOPMENT_ARM64_BCM2837/of-16k.o" ]'
+[ $FAILED = 0 ] || sed 's/^/    | /' "$T/out"
+echo 65536 > "$T/pagesize"
+/bin/bash "$P/scripts/vm-xnu-rebuild.sh" > "$T/out" 2>&1; s=$?
+check 'pages of 64 KiB: refused, with the size' eval '[ $s != 0 ] && grep -q "65536" "$T/out"'
 finish

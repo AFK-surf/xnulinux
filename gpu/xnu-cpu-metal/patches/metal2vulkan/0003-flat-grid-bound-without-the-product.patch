@@ -1,8 +1,19 @@
+From: xnulinux
+Subject: [PATCH] the flat grid's bound asked without the product, for NVIDIA's compiler
+
+A kernel that runs its grid flat tests whether every invocation's index fits in 32 bits, a test that
+compares the 64-bit product of the counts and the threadgroup size against 2^32. NVIDIA's shader
+compiler (580.178.04 on a GB10) ends the process at vkCreateComputePipelines on that comparison
+where the threadgroup size, a specialization constant, is a power of two above 1: ANGLE's index
+conversion kernel ended the host's render worker. The last bound is asked as the product before it
+against 2^32 divided by the threadgroup size, the same answer without the product.
+
+---
 diff --git a/crates/metal2vulkan/src/lower/dispatch.rs b/crates/metal2vulkan/src/lower/dispatch.rs
-index bf19a2b..6523d67 100644
+index 9276c9cb..65566ffa 100644
 --- a/crates/metal2vulkan/src/lower/dispatch.rs
 +++ b/crates/metal2vulkan/src/lower/dispatch.rs
-@@ -1665,17 +1665,20 @@ impl KernelDecl {
+@@ -2041,17 +2041,20 @@ impl KernelDecl {
              Ok(ArmEnd::FallThrough(vec![x, y, z_lo, inside]))
          });
          // Any other workgroup: whether every invocation's index fits in 32 bits, `a = nx·ny`,

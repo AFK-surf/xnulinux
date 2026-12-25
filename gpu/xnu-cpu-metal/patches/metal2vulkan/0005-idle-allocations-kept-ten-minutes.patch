@@ -1,0 +1,67 @@
+From: xnulinux
+Subject: [PATCH] idle allocations kept ten minutes
+
+An idle allocation is freed after 600 s rather than 250 ms, and a quiet device frees what it keeps
+after 600 s rather than a second. Through Venus an allocation is a host call of 20 to 48 ms on an M2
+Pro that holds every other GPU request of the hosted system: WindowServer made a 64 MiB block of
+images as the menu bar clock changed each minute, an idle desktop committed nothing in between, and
+the block was freed and made again every minute, a stall each time.
+
+---
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 6dc0f154..a0550944 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -56,7 +56,7 @@ pub(crate) const BASE_ADDRESS: u64 = 16;
+ /// block's first byte is placed at one from the allocation's.
+ const BASE_ALIGN: u64 = 2 << 20;
+ 
+-/// The idle age, in nanoseconds of [`host_time`](crate::host_time): 250 ms, one value for every
++/// The idle age, in nanoseconds of [`host_time`](crate::host_time): 600 s, one value for every
+ /// device, the least time what the device keeps idle stays before the idle rule weighs it
+ /// ([`idle_due`]). An allocation is idle once it holds no live block: its idle time starts when
+ /// its last live block comes back, and only a take that lands in it again ends it. The free waits
+@@ -66,7 +66,12 @@ const BASE_ALIGN: u64 = 2 << 20;
+ /// reserve ([`State::whole`]) is not freed while the device is in use. A driver may hold a
+ /// submission made during a free for the rest of it:
+ /// [`Metrics::submissions_during_frees`](crate::Metrics::submissions_during_frees) counts them.
+-pub(crate) const IDLE_AGE_NANOS: u64 = 250_000_000;
++///
++/// 600 s in xnulinux, where upstream waits 250 ms: through Venus an allocation is a host call of
++/// 20 to 48 ms on an M2 Pro, during which no other GPU request of the hosted system goes through,
++/// and WindowServer's images, made as the menu bar's clock changed each minute and freed between,
++/// were made again every minute.
++pub(crate) const IDLE_AGE_NANOS: u64 = 600_000_000_000;
+ 
+ /// The idle events: what the device keeps idle is passed over, and due, once this many of the
+ /// device's events ([`Pool::event`]) have come since it went idle, as well as the idle age. The
+@@ -84,22 +89,23 @@ pub(crate) const IDLE_AGE_NANOS: u64 = 250_000_000;
+ /// these events within the idle age frees nothing sooner than the idle age frees it.
+ pub(crate) const IDLE_EVENTS: u64 = 1024;
+ 
+-/// The quiet time, in nanoseconds of [`host_time`](crate::host_time): a second. Once the device
++/// The quiet time, in nanoseconds of [`host_time`](crate::host_time): 600 s. Once the device
+ /// has had no command buffer in flight and no event ([`IDLE_EVENTS`]) for this long, it is quiet:
+ /// the block-maker thread frees everything it keeps idle, the further staging regions and the
+ /// parameter ring's blocks past the first included, and makes nothing ahead of need until the
+ /// device's next event. A class that holds a block keeps its reserve, one unit of 16 MiB, and the
+ /// device keeps its first staging region, 16 MiB, while it holds a block of the pool: at most
+-/// 48 MiB a device kept through a quiet second, so the take that ends the quiet and the copy that
++/// 48 MiB a device kept through a quiet 600 s, so the take that ends the quiet and the copy that
+ /// ends it make nothing on their threads. A class's reserve goes once the device is quiet and
+ /// the class holds no block, and the first region once the device holds none. So a program that
+-/// stops and gives its blocks back gives back what it held within a second of its last call; the
++/// stops and gives its blocks back gives back what it held within 600 s of its last call; the
+ /// clock runs only while nothing is in flight, so no device's frame time starts it. The price:
+-/// the first take of a class that held no block, after a quiet second, and the first copy after
++/// the first take of a class that held no block, after a quiet 600 s, and the first copy after
+ /// one with no block held, make their memory on their own thread. A further staging region goes
+ /// once no span of it has been live for this long, whether or not the device is in use
+-/// ([`crate::submit::Work::idle_region`]).
+-pub(crate) const QUIET_NANOS: u64 = 1_000_000_000;
++/// ([`crate::submit::Work::idle_region`]). 600 s in xnulinux, where upstream waits a second, for
++/// the reason of [`IDLE_AGE_NANOS`]: an idle desktop commits nothing for most of a minute.
++pub(crate) const QUIET_NANOS: u64 = 600_000_000_000;
+ 
+ /// The long bound: the bytes a class's idle long allocations, each made for a take longer than
+ /// [`ALLOCATION_LEN`], hold at most while the device is in use. Past it the idle rule frees the

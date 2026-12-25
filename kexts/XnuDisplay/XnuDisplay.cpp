@@ -28,6 +28,7 @@
 #include "IOMobileFramebufferABI.h"
 #include "DroidVMVirtioGpu.h"
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -237,10 +238,26 @@ private:
     uint32_t fCursorCropX, fCursorCropY;
     bool fCursorVisible;
     uint64_t fCursorUpdates, fCursorMoves;
+    // What of a layer's surface is shown, and where on the display: x, y, width, height. The desktop's is the whole display's
+    // size, except in a mode that WindowServer makes itself for a built-in display: 1512x945 points of a notched panel's 1512x982
+    // are a smaller surface, under the rows beside the notch. The swap says where.
+    struct Place {
+        int32_t source[4], target[4];
+    };
+    Place placeOf(IOMFBSwapIORequest *, unsigned layer, IOSurface *);
+    bool onDisplay(const Place &place) const
+    {
+        const int32_t *target = place.target;
+        return target[0] >= 0 && target[1] >= 0 && target[2] > 0 && target[3] > 0 &&
+               static_cast<uint64_t>(target[0]) + target[2] <= fVideo.v_width && static_cast<uint64_t>(target[1]) + target[3] <= fVideo.v_height;
+    }
+    Place fShownPlace, fCopyPlace;      // of fShown and fCopyNext
+    int32_t fScanoutTarget[4];          // where the last copy was drawn
+    bool fPlaceRefused;
     // A video on layer 2 that the desktop's surface is transparent over: WindowServer leaves a protected one to the display.
     struct Underlay {
         IOSurface *surface;             // retained
-        int32_t source[4], target[4];   // x, y, width, height in the surface and on the display
+        Place place;
     };
     struct UnderlayView;
     Underlay fUnderlay, fCopyUnderlay;
@@ -253,15 +270,17 @@ private:
     YuvTables *fYuv;
     uint32_t fUnderlayMatrix, fUnderlayRefused;
     uint32_t fUnderlayBeat, fUnderlayHeld;   // the host's frame count at the last composite, and the wait for its next
-    bool viewUnderlay(const Underlay &, UnderlayView &, uint64_t width, uint64_t height);
-    bool composites(IOSurface *, const Underlay &);
+    bool viewUnderlay(const Underlay &, UnderlayView &, const Place &desktop);
+    bool composites(IOSurface *, const Place &, const Underlay &);
     void underlayRow(UnderlayView &, uint32_t *line, int64_t y);
-    void copySurface(IOSurface *, bool refresh = false, const Underlay *under = nullptr);
+    bool rowBuffers(uint64_t pixels);
+    void freeRowBuffers();
+    void copySurface(IOSurface *, const Place &, bool refresh, const Underlay *under);
     bool scanOut(IOSurface *);
     struct ScanoutResource;
     ScanoutResource *scanoutResource(IOSurface *, uint32_t format);
     bool releaseResource(ScanoutResource &);
-    void requestCopy(IOSurface *, bool refresh, uint64_t work = 0);
+    void requestCopy(IOSurface *, const Place &, bool refresh, uint64_t work = 0);
     bool awaitFrame(IOSurface *);
     void copyLoop();
     static void copyThreadMain(void *, wait_result_t);
@@ -306,14 +325,18 @@ private:
     PE_Video fVideo;
     IOMemoryMap *fScanoutMap;
     // xnulinux: shared with the host, before the scanout (xnu.ko's struct fb_ctl). While presentBeat counts, a host program shows
-    // the frames from their own surfaces (`ranges`) and nothing is copied. A reader has a whole frame when frameSeq is even and
-    // frameSubmits == frameSerial, before and after its read: WindowServer draws into the surface again after a later swap.
+    // the frames from their own surfaces (`ranges`) and nothing is copied. A reader has a whole name when frameSeq is even and
+    // the same after its read. A surface is named once its frame is finished; its pages change again in one copy at the end of
+    // a later frame (gpu/xnu-cpu-metal draws framebuffers apart), after a newer one is named. frameSubmits == frameSerial says
+    // more: no swap was taken since.
     struct FramebufferControl {
         uint32_t magic, maxWidth, maxHeight, wantWidth, wantHeight, wantDensity, width, height;
         uint32_t presentBeat;
         uint32_t frameSeq, frameID, frameWidth, frameHeight, frameRowBytes;   // frameID 0: the scanout
         uint64_t frameOffset;
-        uint32_t frameRanges, frameSubmits, frameSerial, reserved[13];
+        uint32_t frameRanges, frameSubmits, frameSerial;
+        uint32_t desktop[4];   // x, y, width, height on the display (Place), named with the frame; width 0: all of it
+        uint32_t reserved[9];
         struct {uint64_t pa, len;} ranges[];
     };
     static constexpr uint32_t kControlMagic = 0x4d424658;   // "XFBM"
@@ -331,21 +354,24 @@ private:
     uint32_t fPublishedIDs, fBeatSeen, fBeatTicks, fProgrammedSerial;
     bool fPresenter, fCopying;
     void pollPresenter();
-    bool publish(IOSurface *surface);
-    void publishScanout(bool begin);
+    bool publish(IOSurface *surface, const Place &place);
+    void publishDesktop(const Place &place);
+    void publishScanout(bool begin, const Place &place);
     void releasePublished(Published &slot);
     IOMemoryMap *fControlMap;
     volatile FramebufferControl *fControl;
     uint32_t fMaxWidth, fMaxHeight, fDensity, fSeen[3], fNext[3];
     static constexpr uint32_t kReplugMs = 1000;
     uint64_t fReplugDue;
+    bool fBuiltIn;
     void pollMode();
     void setMode(uint32_t width, uint32_t height);
     uint8_t *fHalfToByte;     // 'RGhA' surfaces: the 8-bit value of each half float >> 2 (a channel), clamped to [0, 1]
     uint16_t *fRow;           // one 'RGhA' row
     uint32_t *fLine;          // one converted row, written to the scanout at once (it is write-combined)
     uint8_t fXr10ToByte[1024];   // 'b3a8' surfaces: the 8-bit value of each 10-bit extended-range channel, clamped to [0, 1]
-    uint64_t fRowBytes;
+    uint32_t *fScaled;        // that row at the width it has on the display, where it is another one
+    uint64_t fRowPixels;      // the pixels fRow and fLine hold
     uint8_t *fScanout;
     IOTimerEventSource *fVBL;
     DisplayColorRemapMode fColorRemapMode;
@@ -419,6 +445,17 @@ static IOPMPowerState gPowerStates[2] = {   // AppleParavirtDisplay's gPowerStat
     {1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
 };
 
+// Whether xnu.ko was told that the panel is a MacBook's with its notch (notched_panel=, /product as on such a Mac). The
+// shape is the built-in display's on a Mac, so this display is not external then, and WindowServer does not take it for a
+// paravirtualized one (see the class registration).
+static bool notchedPanel()
+{
+    IORegistryEntry *product = IORegistryEntry::fromPath("/product", gIODTPlane);
+    bool notched = product && product->propertyExists("partially-occluded-display");
+    OSSafeReleaseNULL(product);
+    return notched;
+}
+
 bool XnuDisplay::start(IOService *provider)
 {
     fRefreshHz = 120;
@@ -434,6 +471,7 @@ bool XnuDisplay::start(IOService *provider)
     fMaxWidth = static_cast<uint32_t>(fVideo.v_width);
     fMaxHeight = static_cast<uint32_t>(fVideo.v_height);
     fDensity = 1;
+    fBuiltIn = notchedPanel();
     IOMemoryDescriptor *memory = IOMemoryDescriptor::withPhysicalAddress((fVideo.v_baseAddr & ~3UL) - kControlBytes, kControlBytes,
                                                                          kIODirectionInOut);
     if (memory) {
@@ -443,6 +481,7 @@ bool XnuDisplay::start(IOService *provider)
     if (fControlMap)
         fControl = reinterpret_cast<volatile FramebufferControl *>(fControlMap->getVirtualAddress());
     if (fControl && fControl->magic == kControlMagic && fControl->maxWidth >= fMaxWidth && fControl->maxHeight >= fMaxHeight) {
+        fDensity = fControl->wantDensity;
         fMaxWidth = fControl->maxWidth;
         fMaxHeight = fControl->maxHeight;
     } else {
@@ -525,24 +564,16 @@ void XnuDisplay::stop(IOService *provider)
     if (fEntries)
         IOFree(fEntries, VirtioGpu::kMaxEntries * sizeof(VirtioGpuEntry));
     fEntries = nullptr;
-    if (fHalfToByte)
-        IOFree(fHalfToByte, 16384);
     if (fYuv)
         IOFree(fYuv, sizeof(YuvTables));
     fYuv = nullptr;
     fUnderlayMatrix = 0;   // a new table is made for whatever matrix comes next
-    if (fRow)
-        IOFree(fRow, fRowBytes);
-    if (fLine)
-        IOFree(fLine, fMaxWidth * 4ULL);
+    freeRowBuffers();
     if (fUnderlayRow)
         IOFree(fUnderlayRow, fUnderlayRowWidth * 8);
     if (fUnderlayScaled)
         IOFree(fUnderlayScaled, fMaxWidth * 4ULL);
     fUnderlayScaled = nullptr;
-    fHalfToByte = nullptr;
-    fRow = nullptr;
-    fLine = nullptr;
     fUnderlayRow = nullptr;
     if (fShown)
         reinterpret_cast<OSObject *>(fShown)->release();
@@ -613,7 +644,8 @@ void XnuDisplay::vblFired(OSObject *owner, IOTimerEventSource *)
 }
 
 // A new mode is a new display to WindowServer: unplugged, then plugged in with the new timing. The host's words are not
-// written at once, so a request counts when seen twice running.
+// written at once, so a request counts when seen twice running. WindowServer does not follow a built-in display that is
+// plugged in again (it went on drawing the old size, and nothing was shown): that one keeps the mode of the boot.
 void XnuDisplay::pollMode()
 {
     if (!fControl)
@@ -636,6 +668,13 @@ void XnuDisplay::pollMode()
     if (!settled || (asked[0] == fVideo.v_width && asked[1] == fVideo.v_height && asked[2] == fDensity) || !asked[0] || !asked[1] ||
         asked[0] > fMaxWidth || asked[1] > fMaxHeight || asked[2] < 1 || asked[2] > 2)
         return;
+    if (fBuiltIn) {
+        if (memcmp(fNext, asked, sizeof(fNext)) != 0)
+            IOLog("XnuDisplay: mode %ux%u density %u asked: the built-in display keeps %lux%lu density %u\n", asked[0], asked[1],
+                  asked[2], fVideo.v_width, fVideo.v_height, fDensity);
+        memcpy(fNext, asked, sizeof(fNext));
+        return;
+    }
     memcpy(fNext, asked, sizeof(fNext));
     IOReturn status = hotPlug_notify(0);
     IOLog("XnuDisplay: mode %ux%u density %u asked, unplugged (%#x)\n", asked[0], asked[1], asked[2], status);
@@ -681,13 +720,21 @@ void XnuDisplay::releasePublished(Published &slot)
     slot = {};
 }
 
-void XnuDisplay::publishScanout(bool begin)
+void XnuDisplay::publishDesktop(const Place &place)
+{
+    const bool known = onDisplay(place);   // not of a mode before
+    for (unsigned i = 0; i < 4; i++)
+        fControl->desktop[i] = known ? static_cast<uint32_t>(place.target[i]) : 0;
+}
+
+void XnuDisplay::publishScanout(bool begin, const Place &place)
 {
     if (!fControl)
         return;
     if (begin) {
         fControl->frameSeq = fControl->frameSeq | 1;
         __sync_synchronize();
+        publishDesktop(place);
         fControl->frameID = 0;
         fControl->frameWidth = static_cast<uint32_t>(fVideo.v_width);
         fControl->frameHeight = static_cast<uint32_t>(fVideo.v_height);
@@ -700,8 +747,9 @@ void XnuDisplay::publishScanout(bool begin)
     fControl->frameSeq = (fControl->frameSeq | 1) + 1;
 }
 
-// Names the surface's own pages as the frame. False: this one is to be copied.
-bool XnuDisplay::publish(IOSurface *surface)
+// Names the surface's own pages as the frame: what of them is shown, which the host scales where its place has another size.
+// False: this one is to be copied.
+bool XnuDisplay::publish(IOSurface *surface, const Place &place)
 {
     uint64_t width = ioSurfaceWidth(surface), height = ioSurfaceHeight(surface), rowBytes = ioSurfaceBytesPerRow(surface);
     uint64_t base = ioSurfaceBaseOffset(surface);
@@ -714,8 +762,8 @@ bool XnuDisplay::publish(IOSurface *surface)
         rowBytes = ioSurfacePlaneBytesPerRow(surface, 0);
         format = kFormatBGRA;
     }
-    if (!fControl || !memory || format != kFormatBGRA || width != fVideo.v_width || height != fVideo.v_height || rowBytes < width * 4 ||
-        (rowBytes & 3) || (base & 3))
+    if (!fControl || !memory || format != kFormatBGRA || !onDisplay(place) || place.source[2] > static_cast<int64_t>(fMaxWidth) ||
+        place.source[3] > static_cast<int64_t>(fMaxHeight) || rowBytes < width * 4 || (rowBytes & 3) || (base & 3))
         return false;
     Published *slot = nullptr, *oldest = &fPublished[0];
     for (Published &entry : fPublished) {
@@ -778,10 +826,11 @@ bool XnuDisplay::publish(IOSurface *surface)
     fControl->frameSeq = fControl->frameSeq | 1;
     __sync_synchronize();
     fControl->frameID = slot->id;
-    fControl->frameWidth = static_cast<uint32_t>(width);
-    fControl->frameHeight = static_cast<uint32_t>(height);
+    publishDesktop(place);
+    fControl->frameWidth = static_cast<uint32_t>(place.source[2]);
+    fControl->frameHeight = static_cast<uint32_t>(place.source[3]);
     fControl->frameRowBytes = static_cast<uint32_t>(rowBytes);
-    fControl->frameOffset = slot->lead + base;
+    fControl->frameOffset = slot->lead + base + place.source[1] * rowBytes + place.source[0] * 4ULL;
     fControl->frameRanges = slot->count;
     for (uint32_t i = 0; i < slot->count; i++) {
         fControl->ranges[i].pa = slot->ranges[i][0];
@@ -797,6 +846,8 @@ void XnuDisplay::setMode(uint32_t width, uint32_t height)
 {
     fControl->width = 0;
     fControl->height = 0;
+    for (unsigned i = 0; i < 4; i++)
+        fControl->desktop[i] = 0;
     fVideo.v_width = width;
     fVideo.v_height = height;
     fVideo.v_rowBytes = width * 4UL;
@@ -860,11 +911,11 @@ IOReturn XnuDisplay::swap_begin_gated()
     if (fFrames == frames && fShown && fRefreshLeft) {
         unsigned elapsed = kRefreshTicks - --fRefreshLeft;
         if (!(elapsed & (elapsed - 1)) || !fRefreshLeft)
-            requestCopy(fShown, true);
+            requestCopy(fShown, fShownPlace, true);
     } else if (fFrames == frames && fShown && fGpu.ready() && fTicks % fRefreshHz == 0) {
         // A still screen sends nothing, and the app's window (re)created meanwhile (the activity resumed, rotated) stayed black:
         // flush the surface on screen once a second, a single command when the host scans it out.
-        requestCopy(fShown, true);
+        requestCopy(fShown, fShownPlace, true);
     }
     if (at<IOMFBSwapIORequest *>(this, kSwapQueueFirst))
         fStalled++;
@@ -1103,11 +1154,13 @@ void XnuDisplay::program_hardware_gated()
             reinterpret_cast<OSObject *>(fUnderlay.surface)->release();
         fUnderlay.surface = video;
         for (unsigned i = 0; i < 4; i++) {
-            fUnderlay.source[i] = at<int32_t>(swap, kSwapSourceRects + 32 + 4 * i) >> 8;
-            fUnderlay.target[i] = at<int32_t>(swap, kSwapTargetRects + 32 + 4 * i) >> 8;
+            fUnderlay.place.source[i] = at<int32_t>(swap, kSwapSourceRects + 32 + 4 * i) >> 8;
+            fUnderlay.place.target[i] = at<int32_t>(swap, kSwapTargetRects + 32 + 4 * i) >> 8;
         }
     }
     IOSurface *surface = nullptr;
+    Place place = fShownPlace;
+    unsigned desktop = 0;
     uint64_t area = 0, shape = layers;
     for (unsigned layer = 0; layer < kSwapLayerCount; layer++) {
         IOSurface *candidate = (layers >> layer & 1) ? at<IOSurface *>(swap, kSwapMainSurface + 8 * layer) : nullptr;
@@ -1118,7 +1171,13 @@ void XnuDisplay::program_hardware_gated()
         if (width * height > area && ioSurfacePixelFormat(candidate) != kFormat420v) {
             area = width * height;
             surface = candidate;
+            desktop = layer;
         }
+    }
+    if (surface) {
+        place = placeOf(swap, desktop, surface);
+        for (unsigned i = 0; i < 4; i++)
+            shape = (shape * 31 + static_cast<uint32_t>(place.source[i])) * 31 + static_cast<uint32_t>(place.target[i]);
     }
     if (!surface && (layers & 4) && fShown) {   // the video alone changed: the desktop on screen, over it
         surface = fShown;
@@ -1132,6 +1191,9 @@ void XnuDisplay::program_hardware_gated()
             if (candidate)
                 IOLog(" %u: %llux%llu %#x", layer, ioSurfaceWidth(candidate), ioSurfaceHeight(candidate), ioSurfacePixelFormat(candidate));
         }
+        if (surface)
+            IOLog(", %d,%d %dx%d of %u to %d,%d %dx%d", place.source[0], place.source[1], place.source[2], place.source[3], desktop,
+                  place.target[0], place.target[1], place.target[2], place.target[3]);
         IOLog("\n");
     }
     if (surface && area * 4 >= static_cast<uint64_t>(fVideo.v_width) * fVideo.v_height) {   // a quarter of the screen at least
@@ -1155,7 +1217,8 @@ void XnuDisplay::program_hardware_gated()
             if (gap > fFrameGapMaxNs)
                 fFrameGapMaxNs = gap;
         }
-        requestCopy(surface, false, work);
+        requestCopy(surface, place, false, work);
+        fShownPlace = place;
         if (surface != fShown) {
             reinterpret_cast<OSObject *>(surface)->retain();
             if (fShown)
@@ -1165,6 +1228,35 @@ void XnuDisplay::program_hardware_gated()
         fRefreshLeft = kRefreshTicks;
     }
     swap_complete_gated();
+}
+
+// The place the swap gives a layer that is the desktop. One that is not within the surface and the display is logged, and the
+// surface shown pixel by pixel from the display's top left corner.
+XnuDisplay::Place XnuDisplay::placeOf(IOMFBSwapIORequest *swap, unsigned layer, IOSurface *surface)
+{
+    const int64_t width = static_cast<int64_t>(ioSurfaceWidth(surface)), height = static_cast<int64_t>(ioSurfaceHeight(surface));
+    Place place;
+    for (unsigned i = 0; i < 4; i++) {
+        place.source[i] = at<int32_t>(swap, kSwapSourceRects + 16 * layer + 4 * i) >> 8;
+        place.target[i] = at<int32_t>(swap, kSwapTargetRects + 16 * layer + 4 * i) >> 8;
+    }
+    const int32_t *source = place.source, *target = place.target;
+    const bool refused = source[0] < 0 || source[1] < 0 || source[2] <= 0 || source[3] <= 0 ||
+                         static_cast<int64_t>(source[0]) + source[2] > width || static_cast<int64_t>(source[1]) + source[3] > height ||
+                         !onDisplay(place);
+    if (refused != fPlaceRefused) {
+        fPlaceRefused = refused;
+        if (refused)
+            IOLog("XnuDisplay: no place for a surface of %lldx%lld on %lux%lu: %d,%d %dx%d to %d,%d %dx%d\n", width, height, fVideo.v_width,
+                  fVideo.v_height, source[0], source[1], source[2], source[3], target[0], target[1], target[2], target[3]);
+    }
+    if (refused) {
+        const int64_t across = static_cast<int64_t>(fVideo.v_width), down = static_cast<int64_t>(fVideo.v_height);
+        const int32_t shown[4] = {0, 0, static_cast<int32_t>(width < across ? width : across), static_cast<int32_t>(height < down ? height : down)};
+        memcpy(place.source, shown, sizeof(shown));
+        memcpy(place.target, shown, sizeof(shown));
+    }
+    return place;
 }
 
 // A half float's value in [0, 1] as a byte, in integer arithmetic (no floating point in the kernel).
@@ -1180,7 +1272,7 @@ static uint8_t halfToByte(uint16_t half)
     return static_cast<uint8_t>((scaled + (1u << (shift - 1))) >> shift);
 }
 
-void XnuDisplay::requestCopy(IOSurface *surface, bool refresh, uint64_t work)
+void XnuDisplay::requestCopy(IOSurface *surface, const Place &place, bool refresh, uint64_t work)
 {
     reinterpret_cast<OSObject *>(surface)->retain();
     IOLockLock(fCopyLock);
@@ -1195,6 +1287,7 @@ void XnuDisplay::requestCopy(IOSurface *surface, bool refresh, uint64_t work)
     if (fUnderlay.surface)
         reinterpret_cast<OSObject *>(fUnderlay.surface)->retain();
     fCopyNext = surface;
+    fCopyPlace = place;
     fCopyRefresh = refresh;
     fCopyWork = work;
     if (!skipped)
@@ -1238,6 +1331,7 @@ void XnuDisplay::copyLoop()
         bool refresh = fCopyRefresh;
         const uint64_t work = fCopyWork;
         const Underlay under = fCopyUnderlay;
+        const Place place = fCopyPlace;
         fCopyNext = nullptr;
         fCopyUnderlay = {};
         fCopying = true;
@@ -1261,12 +1355,12 @@ void XnuDisplay::copyLoop()
             if (!drawn)
                 fGpuLate++;
         }
-        const bool composite = under.surface && composites(surface, under);
+        const bool composite = under.surface && composites(surface, place, under);
         if ((refresh ? !framePending(surface) : awaitFrame(surface)) &&
-            (composite || (!scanOut(surface) && !(fPresenter && publish(surface))))) {
-            publishScanout(true);
-            copySurface(surface, refresh, composite ? &under : nullptr);
-            publishScanout(false);
+            (composite || (!scanOut(surface) && !(fPresenter && publish(surface, place))))) {
+            publishScanout(true, place);
+            copySurface(surface, place, refresh, composite ? &under : nullptr);
+            publishScanout(false, place);
         }
         reinterpret_cast<OSObject *>(surface)->release();
         if (under.surface)
@@ -1521,7 +1615,8 @@ bool XnuDisplay::scanOut(IOSurface *surface)
 struct XnuDisplay::UnderlayView {
     const uint8_t *luma, *chroma;
     uint64_t lumaRow, chromaRow;
-    int64_t left, right, top, bottom;     // on the display, within the copy
+    int64_t left, right, top, bottom;     // on the display, within the desktop
+    int64_t origin;                       // where the desktop's rows begin
     int64_t sourceX, sourceY, targetX, targetY, stepX, stepY;   // steps in 16.16
     int64_t width;
     int64_t row;                          // the video's row in fUnderlayRow
@@ -1529,12 +1624,12 @@ struct XnuDisplay::UnderlayView {
 };
 
 // False: the video is not shown, and the log says why once.
-bool XnuDisplay::viewUnderlay(const Underlay &under, UnderlayView &view, uint64_t copyWidth, uint64_t copyHeight)
+bool XnuDisplay::viewUnderlay(const Underlay &under, UnderlayView &view, const Place &desktop)
 {
     IOSurface *surface = under.surface;
     IOMemoryDescriptor *memory = ioSurfaceMemory(surface);
     const int64_t width = static_cast<int64_t>(ioSurfaceWidth(surface)), height = static_cast<int64_t>(ioSurfaceHeight(surface));
-    const int32_t *source = under.source, *target = under.target;
+    const int32_t *source = under.place.source, *target = under.place.target, *area = desktop.target;
     uint32_t refused = 0;
     uint64_t lumaOffset = 0, chromaOffset = 0;
     if (!memory || ioSurfacePlaneCount(surface) != 2 || ioSurfacePlaneBytesPerElement(surface, 0) != 1 ||
@@ -1607,17 +1702,18 @@ bool XnuDisplay::viewUnderlay(const Underlay &under, UnderlayView &view, uint64_
     view.targetY = target[1];
     view.stepX = (static_cast<int64_t>(source[2]) << 16) / target[2];
     view.stepY = (static_cast<int64_t>(source[3]) << 16) / target[3];
-    view.left = target[0] < 0 ? 0 : target[0];
-    view.top = target[1] < 0 ? 0 : target[1];
-    view.right = target[0] + target[2] < static_cast<int64_t>(copyWidth) ? target[0] + target[2] : static_cast<int64_t>(copyWidth);
-    view.bottom = target[1] + target[3] < static_cast<int64_t>(copyHeight) ? target[1] + target[3] : static_cast<int64_t>(copyHeight);
+    view.left = target[0] < area[0] ? area[0] : target[0];
+    view.top = target[1] < area[1] ? area[1] : target[1];
+    view.right = target[0] + target[2] < area[0] + area[2] ? target[0] + target[2] : area[0] + area[2];
+    view.bottom = target[1] + target[3] < area[1] + area[3] ? target[1] + target[3] : area[1] + area[3];
+    view.origin = area[0];
     view.width = width;
     view.row = -1;
     return view.left < view.right && view.top < view.bottom;
 }
 
 // False: the desktop is shown as without the video, by its own path.
-bool XnuDisplay::composites(IOSurface *desktop, const Underlay &under)
+bool XnuDisplay::composites(IOSurface *desktop, const Place &place, const Underlay &under)
 {
     const uint32_t format = ioSurfacePixelFormat(desktop);
     if (format != kFormatBGRA &&
@@ -1628,9 +1724,8 @@ bool XnuDisplay::composites(IOSurface *desktop, const Underlay &under)
         }
         return false;
     }
-    const uint64_t width = ioSurfaceWidth(desktop), height = ioSurfaceHeight(desktop);
     UnderlayView view;
-    return viewUnderlay(under, view, width < fVideo.v_width ? width : fVideo.v_width, height < fVideo.v_height ? height : fVideo.v_height);
+    return onDisplay(place) && viewUnderlay(under, view, place);
 }
 
 static inline uint32_t byteOf(int32_t value)
@@ -1638,7 +1733,7 @@ static inline uint32_t byteOf(int32_t value)
     return value < 0 ? 0 : value > 255 ? 255 : static_cast<uint32_t>(value);
 }
 
-// A row of the display: the video where the desktop's pixels (premultiplied) let it through.
+// The desktop's row at `y` of the display: the video where its pixels (premultiplied) let it through.
 void XnuDisplay::underlayRow(UnderlayView &view, uint32_t *line, int64_t y)
 {
     const YuvTables &yuv = *fYuv;   // viewUnderlay made it, for the view it filled in
@@ -1670,7 +1765,7 @@ void XnuDisplay::underlayRow(UnderlayView &view, uint32_t *line, int64_t y)
         }
         view.row = row;
     }
-    uint32_t *over = line + view.left;
+    uint32_t *over = line + (view.left - view.origin);
     const uint32_t *video = view.scaled;
     const uint64_t alphas = 0xff000000ff000000ULL;
     uint64_t pair;
@@ -1700,7 +1795,46 @@ void XnuDisplay::underlayRow(UnderlayView &view, uint32_t *line, int64_t y)
     }
 }
 
-void XnuDisplay::copySurface(IOSurface *surface, bool refresh, const Underlay *under)
+void XnuDisplay::freeRowBuffers()
+{
+    if (fRow)
+        IOFree(fRow, fRowPixels * 8);
+    if (fLine)
+        IOFree(fLine, fRowPixels * 4);
+    if (fScaled)
+        IOFree(fScaled, fMaxWidth * 4ULL);
+    if (fHalfToByte)
+        IOFree(fHalfToByte, 16384);
+    fRow = nullptr;
+    fLine = fScaled = nullptr;
+    fHalfToByte = nullptr;
+    fRowPixels = 0;
+}
+
+bool XnuDisplay::rowBuffers(uint64_t pixels)
+{
+    if (pixels <= fRowPixels)
+        return true;
+    freeRowBuffers();
+    fRowPixels = pixels > fMaxWidth ? pixels : fMaxWidth;
+    fRow = static_cast<uint16_t *>(IOMalloc(fRowPixels * 8));
+    fLine = static_cast<uint32_t *>(IOMalloc(fRowPixels * 4));
+    fScaled = static_cast<uint32_t *>(IOMalloc(fMaxWidth * 4ULL));
+    fHalfToByte = static_cast<uint8_t *>(IOMalloc(16384));
+    if (!fRow || !fLine || !fScaled || !fHalfToByte) {
+        freeRowBuffers();
+        return false;
+    }
+    // Indexed by the half float >> 2 (16 KiB, in the L1 cache where all 64 KiB were not): 8 bits of mantissa left, finer than
+    // a byte's step anywhere in [0, 1].
+    for (uint32_t index = 0; index < 16384; index++)
+        fHalfToByte[index] = halfToByte(static_cast<uint16_t>(index << 2 | 2));
+    for (uint32_t value = 0; value < 1024; value++)   // extended range: 384 is 0.0, 894 is 1.0
+        fXr10ToByte[value] = value <= 384 ? 0 : value >= 894 ? 255 : static_cast<uint8_t>((value - 384) * 255 / 510);
+    return true;
+}
+
+void XnuDisplay::copySurface(IOSurface *surface, const Place &place, bool refresh, const Underlay *under)
 {
     uint64_t width = ioSurfaceWidth(surface), height = ioSurfaceHeight(surface), rowBytes = ioSurfaceBytesPerRow(surface);
     uint64_t base = ioSurfaceBaseOffset(surface);
@@ -1732,31 +1866,15 @@ void XnuDisplay::copySurface(IOSurface *surface, bool refresh, const Underlay *u
     uint64_t pixelBytes = format == kFormatRGhA ? 8 : 4;
     if (!memory || !fScanout || rowBytes < width * pixelBytes || (format != kFormatBGRA && format != kFormatRGhA && format != kFormatB3A8))
         return;
-    uint64_t copyWidth = width < fVideo.v_width ? width : fVideo.v_width;
-    uint64_t copyHeight = height < fVideo.v_height ? height : fVideo.v_height;
-    if (!fLine) {
-        fRowBytes = fMaxWidth * 8ULL;
-        fRow = static_cast<uint16_t *>(IOMalloc(fRowBytes));
-        fLine = static_cast<uint32_t *>(IOMalloc(fMaxWidth * 4ULL));
-        fHalfToByte = static_cast<uint8_t *>(IOMalloc(16384));
-        if (!fRow || !fLine || !fHalfToByte) {
-            if (fRow)
-                IOFree(fRow, fRowBytes);
-            if (fLine)
-                IOFree(fLine, fMaxWidth * 4ULL);
-            if (fHalfToByte)
-                IOFree(fHalfToByte, 16384);
-            fRow = nullptr;
-            fLine = nullptr;
-            fHalfToByte = nullptr;
-            return;
-        }
-        // Indexed by the half float >> 2 (16 KiB, in the L1 cache where all 64 KiB were not): 8 bits of mantissa left, finer than
-        // a byte's step anywhere in [0, 1].
-        for (uint32_t index = 0; index < 16384; index++)
-            fHalfToByte[index] = halfToByte(static_cast<uint16_t>(index << 2 | 2));
-        for (uint32_t value = 0; value < 1024; value++)   // extended range: 384 is 0.0, 894 is 1.0
-            fXr10ToByte[value] = value <= 384 ? 0 : value >= 894 ? 255 : static_cast<uint8_t>((value - 384) * 255 / 510);
+    if (!onDisplay(place) || !rowBuffers(place.source[2]))
+        return;   // a surface of the mode before; no memory
+    const uint64_t copyWidth = place.source[2], shownWidth = place.target[2], shownHeight = place.target[3];
+    const uint64_t rowPixels = fVideo.v_rowBytes / 4;
+    if (memcmp(fScanoutTarget, place.target, sizeof(fScanoutTarget)) != 0) {   // what is beside it is black
+        memcpy(fScanoutTarget, place.target, sizeof(fScanoutTarget));
+        auto *all = reinterpret_cast<uint32_t *>(fScanout);
+        for (uint64_t pixel = 0; pixel < rowPixels * fVideo.v_height; pixel++)
+            all[pixel] = 0xff000000;
     }
     uint64_t began = mach_absolute_time(), mark = began, now;
     auto lap = [&](uint64_t &total) {
@@ -1771,58 +1889,56 @@ void XnuDisplay::copySurface(IOSurface *surface, bool refresh, const Underlay *u
     if (!bytes)
         return;
     UnderlayView view;
-    if (under && (format != kFormatBGRA || !viewUnderlay(*under, view, copyWidth, copyHeight)))
+    if (under && (format != kFormatBGRA || !viewUnderlay(*under, view, place)))
         under = nullptr;
     uint64_t lit = 0, raw = 0, center = 0;
     bool sample = !refresh;   // bring-up: the first frames and every 50th are logged, the last one goes into the periodic report
-    for (uint64_t y = 0; y < copyHeight; y++) {
-        uint8_t *line = fScanout + y * fVideo.v_rowBytes;
-        const uint8_t *source = bytes + base + y * rowBytes;
-        if (format == kFormatBGRA) {
+    for (uint64_t y = 0; y < shownHeight; y++) {
+        const uint64_t row = place.source[1] + y * place.source[3] / shownHeight;
+        const uint8_t *source = bytes + base + row * rowBytes + place.source[0] * pixelBytes;
+        if (format == kFormatRGhA) {
+            memcpy(fRow, source, copyWidth * 8);
+            lap(fReadNs);
+            const uint64_t *pixels = reinterpret_cast<const uint64_t *>(fRow);
+            for (uint64_t x = 0; x < copyWidth; x++) {
+                uint64_t rgba = pixels[x];
+                fLine[x] = 0xff000000u | fHalfToByte[rgba >> 2 & 0x3fff] << 16 | fHalfToByte[rgba >> 18 & 0x3fff] << 8 |
+                           fHalfToByte[rgba >> 34 & 0x3fff];
+                if (sample) {
+                    lit += (fLine[x] & 0xffffff) != 0;
+                    raw += rgba != 0;
+                    if (y == shownHeight / 2 && x == copyWidth / 2)
+                        center = rgba;
+                }
+            }
+        } else {
             memcpy(fLine, source, copyWidth * 4);
             lap(fReadNs);
-            if (under && static_cast<int64_t>(y) >= view.top && static_cast<int64_t>(y) < view.bottom) {
-                underlayRow(view, fLine, static_cast<int64_t>(y));
-                lap(fConvertNs);
-            }
-            memcpy(line, fLine, copyWidth * 4);
-            lap(fWriteNs);
-            continue;
         }
         if (format == kFormatB3A8) {   // blue in the low bits, as BGR10A2
-            memcpy(fLine, source, copyWidth * 4);
-            lap(fReadNs);
             for (uint64_t x = 0; x < copyWidth; x++) {
                 uint32_t bgr = fLine[x];
                 fLine[x] = 0xff000000u | fXr10ToByte[bgr >> 20 & 1023] << 16 | fXr10ToByte[bgr >> 10 & 1023] << 8 | fXr10ToByte[bgr & 1023];
                 if (sample) {
                     lit += (fLine[x] & 0xffffff) != 0;
                     raw += bgr != 0;
-                    if (y == copyHeight / 2 && x == copyWidth / 2)
+                    if (y == shownHeight / 2 && x == copyWidth / 2)
                         center = bgr;
                 }
             }
+        }
+        uint32_t *line = fLine;
+        if (shownWidth != copyWidth) {
+            line = fScaled;
+            for (uint64_t x = 0, position = 0, step = (copyWidth << 16) / shownWidth; x < shownWidth; x++, position += step)
+                line[x] = fLine[position >> 16];
+        }
+        const int64_t shownRow = static_cast<int64_t>(y) + place.target[1];
+        if (under && shownRow >= view.top && shownRow < view.bottom)
+            underlayRow(view, line, shownRow);
+        if (line != fLine || under || format != kFormatBGRA)
             lap(fConvertNs);
-            memcpy(line, fLine, copyWidth * 4);
-            lap(fWriteNs);
-            continue;
-        }
-        memcpy(fRow, source, copyWidth * 8);
-        lap(fReadNs);
-        const uint64_t *pixels = reinterpret_cast<const uint64_t *>(fRow);
-        for (uint64_t x = 0; x < copyWidth; x++) {
-            uint64_t rgba = pixels[x];
-            fLine[x] = 0xff000000u | fHalfToByte[rgba >> 2 & 0x3fff] << 16 | fHalfToByte[rgba >> 18 & 0x3fff] << 8 |
-                       fHalfToByte[rgba >> 34 & 0x3fff];
-            if (sample) {
-                lit += (fLine[x] & 0xffffff) != 0;
-                raw += rgba != 0;
-                if (y == copyHeight / 2 && x == copyWidth / 2)
-                    center = rgba;
-            }
-        }
-        lap(fConvertNs);
-        memcpy(line, fLine, copyWidth * 4);
+        memcpy(fScanout + shownRow * fVideo.v_rowBytes + place.target[0] * 4ULL, line, shownWidth * 4);
         lap(fWriteNs);
     }
     uint64_t ns;
@@ -1952,7 +2068,7 @@ bool XnuDisplay::createDisplayAttributes()
             setProperty("ParavirtDisplayPrefs", prefs);
             prefs->release();
         }
-        setProperty("external", true);
+        setProperty("external", !fBuiltIn);
         setProperty("primary", 0ULL, 32);   // AppleParavirtDisplay's display index
         done = setProperty("DisplayAttributes", attributes) && setProperty("Transport", transport) &&
             setProperty("ColorElements", colors) && setProperty("TimingElements", timings) &&

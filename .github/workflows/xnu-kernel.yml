@@ -71,7 +71,10 @@ jobs:
       - name: The kexts
         # vm-xnu-rebuild.sh leaves a kext that does not compile out of the collection and goes on: here that is an error
         run: |
-          if grep -E 'kext .* failed to build' "$RUNNER_TEMP/build.log"; then exit 1; fi
+          # with the compiler's messages before each line that says so
+          if grep -q -E 'kext .* failed to build' "$RUNNER_TEMP/build.log"; then
+            grep -B40 -E 'kext .* failed to build' "$RUNNER_TEMP/build.log"; exit 1
+          fi
           for j in kexts/*/*.json; do
             n=$(basename "$j" .json); o=~/w/dvm/out/x12377/native-kexts/$n/objects.json
             [ -s "$o" ] || { echo "$n: not built"; exit 1; }

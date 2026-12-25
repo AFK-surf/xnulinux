@@ -1,0 +1,231 @@
+From: xnulinux
+Subject: [PATCH] textures in place over host memory made without a save, at Metal's pitch, where the driver keeps linear bytes
+
+A texture in place over host memory's import (an IOSurface's pages) saved the bytes under it, moved its image
+out of the undefined layout, wrote them back and waited for the GPU in each make, as Vulkan lets that move
+discard them. WindowServer's main thread spent a third of its time there on an M2 Pro. And the image took the
+device's own pitch alone: Honeykrisp lays its linear images at a multiple of 128 bytes, an IOSurface's rows are
+often at one of 64, and such a surface was copied out whole after every frame drawn into it.
+
+DeviceOptions::linear_bytes_kept says of the driver what no Vulkan query does: the move keeps a linear image's
+bytes, attachment writes reach texels alone, and DRM_FORMAT_MOD_LINEAR images take any pitch of 16 bytes. The
+make is then the move alone, and the image is made at the surface's own pitch. Without the option nothing
+changes.
+
+---
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index aa68c85e..33bed424 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -338,6 +338,8 @@ pub(crate) struct Core {
+     /// a pass that mixes it with another attachment renders it through its stand-in
+     /// (`crate::pass::StandIn`).
+     pub(crate) linear_attachments: bool,
++    /// [`DeviceOptions::linear_bytes_kept`].
++    pub(crate) linear_bytes_kept: bool,
+     /// The depth and stencil resolve modes a render pass may resolve by.
+     pub(crate) resolve_modes: ResolveModes,
+     /// `VK_EXT_sample_locations`' commands and sample counts, where device creation enabled it
+@@ -726,6 +728,15 @@ pub struct DeviceOptions {
+     /// `None`, the default, is no limit. Metal's nearest counterpart is
+     /// `recommendedMaxWorkingSetSize`, which this does not implement.
+     pub host_memory_limit: Option<u64>,
++    /// No Metal counterpart: what the consumer knows of its driver and no Vulkan query tells: a
++    /// linear image's bytes change by the writes of its texels alone. Its move out of the undefined
++    /// layout keeps them, an attachment's store, clear or resolve writes no byte of its rows past
++    /// their texels, and its `DRM_FORMAT_MOD_LINEAR` images, of its `LINEAR` tiling's features, take
++    /// any row pitch of a multiple of 16 bytes. A texture in place over host memory's import is then
++    /// made at Metal's pitch (where the device enabled `VK_EXT_image_drm_format_modifier`), and its
++    /// make neither copies the bytes under it nor waits for the GPU. False, the default, takes
++    /// what Vulkan guarantees: the save and the write-back in the make, and the device's own pitch.
++    pub linear_bytes_kept: bool,
+     /// For the device tests: what the block-maker thread does with the internals asked of it,
+     /// from its first work on.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -1249,6 +1260,7 @@ impl Device {
+             indirect,
+             linear_attachments: (capabilities.features.linear_attachment).linear_color_attachment
+                 == vk::TRUE,
++            linear_bytes_kept: options.linear_bytes_kept,
+             resolve_modes,
+             sample_locations,
+             max_block_len,
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index c38fd009..0eb028f7 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -1371,6 +1371,9 @@ enum Keep {
+     /// the foreign queue family (`VK_QUEUE_FAMILY_FOREIGN_EXT`), of the image from the general
+     /// layout and of the range under it, in one barrier, so that both keep the bytes.
+     Acquire,
++    /// Host memory's import, on a driver whose move out of the undefined layout keeps a linear
++    /// image's bytes ([`DeviceOptions::linear_bytes_kept`](crate::DeviceOptions)): the move alone.
++    Move,
+     /// Host memory's import (`Device::import_host_memory`), whose memory has no other side to
+     /// acquire from: the move is between a copy of the range into `scratch` and a copy of it back
+     /// ([`Restoring`]). `scratch` is a Private block of the runtime's, taken at the making, which
+@@ -1593,6 +1596,14 @@ impl Image {
+                     restore: None,
+                 });
+             };
++            if let Keep::Move = imported.keep {
++                return Some(Homing {
++                    first,
++                    buffer: None,
++                    zero: None,
++                    restore: None,
++                });
++            }
+             let (buffer, offset, size) = (imported.buffer, imported.offset, imported.size);
+             let Keep::Restore {
+                 scratch,
+@@ -2977,6 +2988,7 @@ impl Device {
+             offset,
+             size: span.unwrap_or(bytes),
+             keep: match (laid, &named) {
++                (Some(Laid::HostMemory { .. }), _) if core.linear_bytes_kept => Keep::Move,
+                 (Some(Laid::HostMemory { .. }), Some(named)) => Keep::Restore {
+                     scratch: Mutex::new(None),
+                     kind: OverCopyKind {
+@@ -5887,16 +5899,22 @@ fn fit_linear<T>(
+ /// The linear image of a texture over a buffer in place, from `info`: linear, of the plan's linear
+ /// usage, made preinitialized; made for `handle`, where the memory is an import's
+ /// (`VUID-vkBindImageMemory-memory-02989`), through `external`, so undefined
+-/// (`VUID-VkImageCreateInfo-pNext-01443`).
++/// (`VUID-VkImageCreateInfo-pNext-01443`). Where `pitched` is given, of the
++/// `DRM_FORMAT_MOD_LINEAR` modifier at the pitch it names, in place of the linear tiling.
+ fn linear_info<'a>(
+     info: vk::ImageCreateInfo<'a>,
+     plan: &Plan,
+     handle: Option<vk::ExternalMemoryHandleTypeFlags>,
+     external: &'a mut vk::ExternalMemoryImageCreateInfo<'a>,
++    pitched: Option<&'a mut vk::ImageDrmFormatModifierExplicitCreateInfoEXT<'a>>,
+ ) -> vk::ImageCreateInfo<'a> {
+-    let info = info
+-        .tiling(vk::ImageTiling::LINEAR)
+-        .usage(plan.linear_usage());
++    let info = info.usage(plan.linear_usage());
++    let info = match pitched {
++        Some(pitched) => info
++            .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
++            .push_next(pitched),
++        None => info.tiling(vk::ImageTiling::LINEAR),
++    };
+     match handle {
+         Some(handle) => {
+             external.handle_types = handle;
+@@ -5907,6 +5925,21 @@ fn linear_info<'a>(
+     }
+ }
+ 
++/// The one plane's layout of an image made at a pitch of its own ([`Bind::InPlace`]'s `pitched`).
++fn pitched_layout(bind: Bind) -> Option<[vk::SubresourceLayout; 1]> {
++    match bind {
++        Bind::InPlace {
++            pitched: true,
++            bytes_per_row,
++            ..
++        } => Some([vk::SubresourceLayout {
++            row_pitch: bytes_per_row,
++            ..Default::default()
++        }]),
++        _ => None,
++    }
++}
++
+ /// Why the device's linear image `image` of `bind`, a [`Bind::InPlace`], does not lie as the
+ /// texture's bytes do, with its memory `requirements` and an allocation of its own required
+ /// (`own`): its rows at another pitch, an attachment's backing past its reach, its place off
+@@ -5930,6 +5963,7 @@ unsafe fn unfit(
+         at,
+         bytes_per_row,
+         reach,
++        pitched,
+         ..
+     } = bind
+     else {
+@@ -5940,8 +5974,15 @@ unsafe fn unfit(
+         mip_level: 0,
+         array_layer: 0,
+     };
+-    // SAFETY: the caller's contract.
+-    let layout = unsafe { device.get_image_subresource_layout(image, color) };
++    let layout = match pitched {
++        // At the pitch it was asked at, from its place, or Vulkan makes no such image.
++        true => vk::SubresourceLayout {
++            row_pitch: bytes_per_row,
++            ..Default::default()
++        },
++        // SAFETY: the caller's contract.
++        false => unsafe { device.get_image_subresource_layout(image, color) },
++    };
+     let memory_fits = !own
+         && requirements.memory_type_bits & (1 << memory_type) != 0
+         && at
+@@ -5987,11 +6028,15 @@ unsafe fn in_place_fit(
+     let device = &core.device;
+     let mut list = plan.format_list();
+     let mut external = vk::ExternalMemoryImageCreateInfo::default();
++    let rows = pitched_layout(bind);
++    let mut pitched = (rows.as_ref())
++        .map(|rows| vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default().plane_layouts(rows));
+     let info = linear_info(
+         image_info(d, shape, plan, &mut list),
+         plan,
+         handle,
+         &mut external,
++        pitched.as_mut(),
+     );
+     // SAFETY: the caller's contract: the device makes such an image.
+     let image =
+@@ -6514,6 +6559,7 @@ fn over_bind(
+         Some(Laid::DmaBuf { explicit: true, .. }) => dma_buf_fd(buffer),
+         _ => None,
+     };
++    let kept = core.linear_bytes_kept && matches!(laid, Some(Laid::HostMemory { .. }));
+     OverBind {
+         bind: Bind::InPlace {
+             memory: memory.device_memory(),
+@@ -6523,9 +6569,12 @@ fn over_bind(
+             block_len: memory.len,
+             at: at + offset,
+             bytes_per_row,
+-            reach: (usage.contains(TextureUsage::RENDER_TARGET) || plan.linear_resolves)
++            // On a driver whose attachment writes reach texels alone, no byte past them is at
++            // stake.
++            reach: ((usage.contains(TextureUsage::RENDER_TARGET) || plan.linear_resolves) && !kept)
+                 .then_some(reach),
+             dma_buf,
++            pitched: kept && core.exports.modifiers && bytes_per_row.is_multiple_of(16),
+         },
+         acquired,
+         span: dma_buf.map(|_| reach),
+@@ -6595,6 +6644,9 @@ enum Bind {
+         bytes_per_row: u64,
+         reach: Option<u64>,
+         dma_buf: Option<i32>,
++        /// Made at the pitch `bytes_per_row` as an image of `DRM_FORMAT_MOD_LINEAR`, whatever pitch
++        /// the device's own linear image takes, bound at its place in the block as that is.
++        pitched: bool,
+     },
+     /// `offset` in `heap`, whose block of `block_len` bytes and of the memory class `class` lies
+     /// at `base` in the allocation `memory`.
+@@ -6751,11 +6803,17 @@ impl Made {
+         let mut external = vk::ExternalMemoryImageCreateInfo::default();
+         let planes = explicit_planes(bind);
+         let mut explicit = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default();
++        let rows = pitched_layout(bind);
++        let mut pitched = (rows.as_ref()).map(|rows| {
++            vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default().plane_layouts(rows)
++        });
+         let info = match bind {
+             Bind::InPlace {
+                 dma_buf: Some(_), ..
+             } => explicit_info(info, plan, &planes, &mut external, &mut explicit),
+-            Bind::InPlace { handle, .. } => linear_info(info, plan, handle, &mut external),
++            Bind::InPlace { handle, .. } => {
++                linear_info(info, plan, handle, &mut external, pitched.as_mut())
++            }
+             Bind::Pooled | Bind::Transient | Bind::Heap { .. } => info,
+         };
+         let started = crate::host_time();

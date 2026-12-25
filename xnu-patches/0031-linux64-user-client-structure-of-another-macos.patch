@@ -1,0 +1,149 @@
+From: xnulinux
+Subject: [PATCH] linux64: a user client's input structure as another macOS builds it
+
+The collection links Apple's kexts of one macOS build and the system disk can be another build's. A user client
+method that takes an input structure of a fixed size (IOExternalMethodDispatch's checkStructureInputSize) refuses the
+structure an older macOS's program builds for it, which is shorter. IOMobileFramebufferUserClient's selector 5, the
+swap WindowServer submits for every frame, takes 1760 bytes in macOS 27.2 and gets 1300 from macOS 15.6.1's:
+CoreAnimation logs "display 1 swap_end returned error e00002c2" 65 times a second, XnuDisplay sees no swap and the
+screen stays one colour under a session whose programs all run.
+
+With boot-arg linux64_uc_pad=1 an inline input structure shorter than the method takes is handed to it padded with
+zeros to that size, so that what the newer build added reads as 0. macOS 15.6.1's swap is then taken, and its desktop
+is on the screen. Without the boot-arg nothing changes. The first 60 refused sizes are logged in both cases (class,
+selector, size given and size taken), and so is the error a method answers to a padded structure:
+IOSurfaceRootUserClient's selector 27 (144 bytes where 160 are taken) still answers 0xe00002c2 when padded.
+
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -6746,6 +6746,33 @@
+ 	panic("wrong externalMethod for IOUserClient2022");
+ }
+ 
++
++#include <pexpert/pexpert.h>
++/*
++ * LINUX64 (xnulinux): the collection's kexts are one macOS build's and the system disk's programs can be another's. A
++ * user client method that takes an input structure of one size refuses the structure an older macOS's program builds,
++ * which is shorter: IOMobileFramebufferUserClient's selector 5, the swap WindowServer submits for every frame, takes
++ * 1760 bytes in macOS 27.2 and gets 1300 from macOS 15.6.1's ("display 1 swap_end returned error e00002c2", 65 times a
++ * second, with nothing on the screen). With boot-arg linux64_uc_pad=1 an inline input structure shorter than the method
++ * takes is handed to it padded with zeros to that size: what the newer build added reads as 0. The first refused sizes
++ * are logged with or without the boot-arg, and so is the error a method answers to a padded structure.
++ */
++#define LINUX64_UC_BAD(cls, what, want, got) do { static int n_; if (n_ < 60) { n_++; \
++	kprintf("linux64: %s selector %u: %s is %u, the method takes %u\n", (cls), selector, (what), (unsigned)(got), (unsigned)(want)); } } while (0)
++#define LINUX64_UC_ERR(cls, err) do { static int n_; if ((err) != kIOReturnSuccess && linux64_pad && n_ < 60) { n_++; \
++	kprintf("linux64: %s selector %u: padded to %u, the method answers %#x\n", (cls), selector, linux64_pad, (err)); } } while (0)
++static bool
++linux64_uc_pad(void)
++{
++	static int yes = -1;
++	if (yes < 0) {
++		int v = 0;
++		(void)PE_parse_boot_argn("linux64_uc_pad", &v, sizeof(v));
++		yes = v != 0;
++	}
++	return yes != 0;
++}
++
+ IOReturn
+ IOUserClient2022::dispatchExternalMethod(uint32_t selector, IOExternalMethodArgumentsOpaque *arguments,
+     const IOExternalMethodDispatch2022 dispatchArray[], size_t dispatchArrayCount,
+@@ -6754,6 +6781,7 @@
+ 	IOReturn    err;
+ 	IOExternalMethodArguments * args = (typeof(args))arguments;
+ 	const IOExternalMethodDispatch2022 * dispatch;
++	uint32_t    linux64_pad = 0;
+ 
+ 	if (!dispatchArray) {
+ 		return kIOReturnError;
+@@ -6773,7 +6801,12 @@
+ 	if ((kIOUCVariableStructureSize != count)
+ 	    && (count != ((args->structureInputDescriptor)
+ 	    ? args->structureInputDescriptor->getLength() : args->structureInputSize))) {
+-		return kIOReturnBadArgument;
++		LINUX64_UC_BAD((target ? target->getMetaClass()->getClassName() : "?"), "the input structure", count, (args->structureInputDescriptor ? args->structureInputDescriptor->getLength() : args->structureInputSize));
++		if (linux64_uc_pad() && !args->structureInputDescriptor && args->structureInput != NULL && args->structureInputSize < count && count <= 4096) {
++			linux64_pad = count;
++		} else {
++			return kIOReturnBadArgument;
++		}
+ 	}
+ 
+ 	count = dispatch->checkScalarOutputCount;
+@@ -6799,7 +6832,25 @@
+ 	}
+ 
+ 	if (dispatch->function) {
++		const void * linux64_in = args->structureInput;
++		uint32_t linux64_size = args->structureInputSize;
++		void * linux64_buf = NULL;
++		if (linux64_pad) {
++			linux64_buf = IOMallocZeroData(linux64_pad);
++			if (!linux64_buf) {
++				return kIOReturnNoMemory;
++			}
++			memcpy(linux64_buf, linux64_in, linux64_size);
++			args->structureInput = linux64_buf;
++			args->structureInputSize = linux64_pad;
++		}
+ 		err = (*dispatch->function)(target, reference, args);
++		LINUX64_UC_ERR((target ? target->getMetaClass()->getClassName() : "?"), err);
++		if (linux64_buf) {
++			args->structureInput = linux64_in;
++			args->structureInputSize = linux64_size;
++			IOFreeData(linux64_buf, linux64_pad);
++		}
+ 	} else {
+ 		err = kIOReturnNoCompletion; /* implementer can dispatch */
+ 	}
+@@ -6813,6 +6864,7 @@
+ 	IOReturn    err;
+ 	IOService * object;
+ 	IOByteCount structureOutputSize;
++	uint32_t    linux64_pad = 0;
+ 
+ 	if (dispatch) {
+ 		uint32_t count;
+@@ -6825,7 +6877,12 @@
+ 		if ((kIOUCVariableStructureSize != count)
+ 		    && (count != ((args->structureInputDescriptor)
+ 		    ? args->structureInputDescriptor->getLength() : args->structureInputSize))) {
+-			return kIOReturnBadArgument;
++			LINUX64_UC_BAD(getMetaClass()->getClassName(), "the input structure", count, (args->structureInputDescriptor ? args->structureInputDescriptor->getLength() : args->structureInputSize));
++			if (linux64_uc_pad() && !args->structureInputDescriptor && args->structureInput != NULL && args->structureInputSize < count && count <= 4096) {
++				linux64_pad = count;
++			} else {
++				return kIOReturnBadArgument;
++			}
+ 		}
+ 
+ 		count = dispatch->checkScalarOutputCount;
+@@ -6841,7 +6898,25 @@
+ 		}
+ 
+ 		if (dispatch->function) {
++			const void * linux64_in = args->structureInput;
++			uint32_t linux64_size = args->structureInputSize;
++			void * linux64_buf = NULL;
++			if (linux64_pad) {
++				linux64_buf = IOMallocZeroData(linux64_pad);
++				if (!linux64_buf) {
++					return kIOReturnNoMemory;
++				}
++				memcpy(linux64_buf, linux64_in, linux64_size);
++				args->structureInput = linux64_buf;
++				args->structureInputSize = linux64_pad;
++			}
+ 			err = (*dispatch->function)(target, reference, args);
++			LINUX64_UC_ERR(getMetaClass()->getClassName(), err);
++			if (linux64_buf) {
++				args->structureInput = linux64_in;
++				args->structureInputSize = linux64_size;
++				IOFreeData(linux64_buf, linux64_pad);
++			}
+ 		} else {
+ 			err = kIOReturnNoCompletion; /* implementer can dispatch */
+ 		}

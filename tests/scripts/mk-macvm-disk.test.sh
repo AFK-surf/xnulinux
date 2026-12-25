@@ -224,7 +224,7 @@ check "the user is set up on the Data volume from the system volume's template, 
 check 'the old keybag is gone, and the app of $APPS (taken beside the caller'"'"'s W, not the staging directory) is installed' eval \
   '[ ! -e "$T/vols/data/private/var/keybags/old.kb" ] && [ "$(cat "$T/vols/data/Applications/Example.app/marker")" = "an app" ]'
 check 'the console shell job, the other jobs, the disabled daemons, the keyboard type and sysctl.conf are on the disk' python3 - "$T/vols/data" <<'EOF'
-import plistlib, sys
+import os, plistlib, sys
 D = sys.argv[1]
 load = lambda p: plistlib.load(open(f'{D}/{p}', 'rb'))
 shell = load('Library/LaunchDaemons/xnulinux.shell.plist')
@@ -235,6 +235,7 @@ for p, label in (('Library/LaunchDaemons/xnulinux.awake.plist', 'xnulinux.awake'
 dis = load('private/var/db/com.apple.xpc.launchd/disabled.plist')
 assert dis.get('com.apple.watchdogd') is True and dis.get('com.apple.bluetoothd') is True, dis
 assert 'com.apple.WindowServer' not in dis and 'com.apple.loginwindow' not in dis, dis
+assert os.path.isfile(f'{D}/private/var/db/com.apple.xpc.launchd/disabled.migrated')
 assert load('Library/Preferences/com.apple.keyboardtype.plist') == {'keyboardtype': {'22529-4617-0': 40}}
 assert open(f'{D}/private/etc/sysctl.conf').read() == 'kern.memorystatus_highwater_enabled=0\n'
 EOF

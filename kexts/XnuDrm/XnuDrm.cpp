@@ -13,7 +13,7 @@
 // Methods (IOConnectCallScalarMethod):
 //   0 call(in_ptr, in_len, out_ptr, out_max) -> reply_len   a message for xnudrmd (xnudrm_proto.h), client id filled in
 //   1 map(gem_handle, size) -> (user address, map id)        XNUDRM_MAP, then the pages mapped into the task (16 KB VM
-//                                                            pages: by the kernel's alias pages for Linux's 4 KB frames)
+//                                                            pages over a 4 KB host: by the kernel's alias pages)
 //   2 unmap(map id)
 //   3 setCaps(blob)
 //   4 guestBlob(user address, size) -> (GEM handle, resource id)   the task's pages, wired (XNUDRM_GUEST_BLOB)
@@ -332,14 +332,18 @@ IOReturn AGXDeviceUserClient::doMap(IOExternalMethodArguments *a)
 	IOMemoryDescriptor *md = nullptr;
 	IOMemoryMap *map = nullptr;
 	if (r->payload_len != avail || r->payload_len == 0 || (r->payload_len % sizeof(xnudrm_range)) != 0) ret = kIOReturnBadArgument;
+	bool whole = true;	// every range whole VM pages: the pages themselves, as a host with pages of the VM's size has them
 	for (uint32_t i = 0; ret == kIOReturnSuccess && i < nr; i++) {
 		if (!rg[i].len || ((rg[i].pa | rg[i].len) & 0xfff) || rg[i].len > (1ull << 36) - bytes) ret = kIOReturnBadArgument;
 		else bytes += rg[i].len;
+		if ((rg[i].pa | rg[i].len) & (PAGE_SIZE - 1)) whole = false;
 	}
-	// Linux's frames are 4 KB and lie wherever Linux has them. A task whose VM pages are larger takes several for a page,
-	// and the kernel names a physical page by one number: the kernel's alias pages stand for each page's frames
-	// (linux64_alias_map), and the mapping is of those
-	if (ret == kIOReturnSuccess && PAGE_SIZE > 4096) {
+	// Linux's frames are 4 KB on a 4 KB host and lie wherever Linux has them. A task whose VM pages are larger takes
+	// several for a page, and the kernel names a physical page by one number: the kernel's alias pages stand for each
+	// page's frames (linux64_alias_map), and the mapping is of those. Ranges of whole VM pages (a 16 KB host's, whose
+	// frames are the VM's pages) are mapped as they are: a kernel built for 16 KB frames writes one entry a page and has
+	// no alias pages to write (pmap's write_pte_fast), and an alias page's entry would point at no memory
+	if (ret == kIOReturnSuccess && PAGE_SIZE > 4096 && !whole) {
 		if (bytes % PAGE_SIZE) {
 			IOLog("XnuDrm: handle %llu: %llu bytes are not whole VM pages\n", handle, bytes);
 			ret = kIOReturnBadArgument;
