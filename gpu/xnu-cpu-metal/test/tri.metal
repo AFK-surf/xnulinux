@@ -91,3 +91,23 @@ kernel void array_reference(const constant Item (&items [[buffer(0)]])[], const 
 vertex VOut given_vertex(uint vid [[vertex_id]], const device float4 *corners [[buffer(0)]]) {
     return { corners[vid], float4(1.0) };
 }
+
+struct Samplers {
+    array<sampler, 3> samplers [[id(0)]];
+};
+
+struct Sampled {
+    thread texture2d<float> *texture;
+    constant sampler *samp;
+};
+
+// Bound textures, sampled through an argument buffer's samplers: nearest, linear, and nearest with the coordinate's
+// wrap, then a second texture through the first
+kernel void argument_samplers(texture2d<float> a [[texture(0)]], texture2d<float> b [[texture(1)]],
+                              constant Samplers &s [[buffer(0)]], device float *out [[buffer(1)]]) {
+    Sampled nearest = { &a, &s.samplers[0] }, linear = { &a, &s.samplers[1] }, wrapped = { &a, &s.samplers[2] };
+    out[0] = nearest.texture->sample(*nearest.samp, float2(0.4, 0.5)).x;
+    out[1] = linear.texture->sample(*linear.samp, float2(0.5, 0.5)).x;
+    out[2] = wrapped.texture->sample(*wrapped.samp, float2(1.25, 0.5)).x;
+    out[3] = b.sample(s.samplers[0], float2(0.4, 0.5)).x;
+}

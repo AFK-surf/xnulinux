@@ -1,0 +1,697 @@
+diff --git a/crates/metal2vulkan/src/bind/graphics.rs b/crates/metal2vulkan/src/bind/graphics.rs
+index 503dadd..35fd132 100644
+--- a/crates/metal2vulkan/src/bind/graphics.rs
++++ b/crates/metal2vulkan/src/bind/graphics.rs
+@@ -329,7 +329,7 @@ use crate::bind::mesh_arguments::{
+ };
+ use crate::bind::neutral::{zero_buffer_bytes, NeutralResource};
+ use crate::bind::plan::compute::{internal, not_implemented, spec_key, tile_memory};
+-use crate::bind::plan::resources::{separate_samplers, ResourcePlanner};
++use crate::bind::plan::resources::{separate_sampler_of, separate_samplers, ResourcePlanner};
+ use crate::bind::plan::slots::{
+     address_map_variant, anisotropic_variant, bindings, bound_value, buffer_use, check_slots,
+     check_sparse_textures, cross_variant, cubic_variant, heap_raw, heap_ycbcr_writes,
+@@ -2038,12 +2038,8 @@ fn plan(p: &RenderPipeline, device: &Device, shape: &BindShape) -> Result<Bindin
+                     resources.combined(texture, sampler, b.immutable_sampler.as_ref())?
+                 }
+                 BindingSource::SeparateTexture { texture, sampler } => {
+-                    let immutable = separate.get(&(texture.stage, sampler)).ok_or_else(|| {
+-                        internal(format!(
+-                            "separate texture {texture:?} without its sampler {sampler:?}"
+-                        ))
+-                    })?;
+-                    resources.separate_texture(texture, sampler, *immutable)?
++                    let immutable = separate_sampler_of(&separate, texture, sampler)?;
++                    resources.separate_texture(texture, sampler, immutable)?
+                 }
+                 BindingSource::InputAttachment(color_index) => {
+                     WriteSource::Attachment { color_index }
+diff --git a/crates/metal2vulkan/src/bind/heap.rs b/crates/metal2vulkan/src/bind/heap.rs
+index 0f92001..395bc2c 100644
+--- a/crates/metal2vulkan/src/bind/heap.rs
++++ b/crates/metal2vulkan/src/bind/heap.rs
+@@ -1067,6 +1067,9 @@ impl<'a> HeapPlanner<'a> {
+                                 ),
+                                 None => (false, None),
+                             },
++                            // No heap sampler binding's: the argument buffers' samplers are the
++                            // sampler arrays' (`Heap`).
++                            SamplerRef::Argument => (false, None),
+                         };
+                         opaque_black |= border;
+                         if let Some(filtering) = filtering.filter(|f| f.0 && !sampler.integer) {
+@@ -1458,6 +1461,9 @@ impl<'a> HeapPlanner<'a> {
+             (SamplerRef::Slot(_), Some(_)) => {
+                 Err(internal("a runtime heap sampler with an immutable sampler"))
+             }
++            (SamplerRef::Argument, _) => Err(internal(
++                "an argument buffer's sampler as a heap sampler binding",
++            )),
+         }
+     }
+ 
+diff --git a/crates/metal2vulkan/src/bind/plan/compute.rs b/crates/metal2vulkan/src/bind/plan/compute.rs
+index a72e9b0..b4f656c 100644
+--- a/crates/metal2vulkan/src/bind/plan/compute.rs
++++ b/crates/metal2vulkan/src/bind/plan/compute.rs
+@@ -59,7 +59,7 @@
+ //!   stride), `SlotBindOffset`, and `SlotGuestBase` (the bound buffer's Metal address; a slot bound
+ //!   with `set*Bytes` has none and is refused as `MissingGuestAddress`).
+ 
+-use super::resources::{separate_samplers, ResourcePlanner};
++use super::resources::{separate_sampler_of, separate_samplers, ResourcePlanner};
+ use super::slots::{
+     address_map_variant, anisotropic_variant, bindings, bound_value, buffer_use, check_slots,
+     check_sparse_textures, cross_variant, cubic_variant, heap_raw, heap_ycbcr_writes,
+@@ -639,12 +639,8 @@ fn plan(p: &ComputePipeline, device: &Device, shape: &BindShape) -> Result<Bindi
+                     resources.combined(texture, sampler, b.immutable_sampler.as_ref())?
+                 }
+                 BindingSource::SeparateTexture { texture, sampler } => {
+-                    let immutable = separate.get(&(texture.stage, sampler)).ok_or_else(|| {
+-                        internal(format!(
+-                            "separate texture {texture:?} without its sampler {sampler:?}"
+-                        ))
+-                    })?;
+-                    resources.separate_texture(texture, sampler, *immutable)?
++                    let immutable = separate_sampler_of(&separate, texture, sampler)?;
++                    resources.separate_texture(texture, sampler, immutable)?
+                 }
+                 // The consumer builds the structures (`bind::acceleration`).
+                 BindingSource::AccelerationStructure { slot, level } => {
+diff --git a/crates/metal2vulkan/src/bind/plan/resources.rs b/crates/metal2vulkan/src/bind/plan/resources.rs
+index 36b8efa..1f71754 100644
+--- a/crates/metal2vulkan/src/bind/plan/resources.rs
++++ b/crates/metal2vulkan/src/bind/plan/resources.rs
+@@ -220,6 +220,27 @@ pub(crate) fn separate_samplers(
+         .collect()
+ }
+ 
++/// The immutable sampler of the sampler that separate texture `texture` meets, among `separate`
++/// ([`separate_samplers`]): none for a runtime one, and none for the argument buffers' samplers,
++/// which are the elements of a set-1 array and no binding of the pair's.
++pub(crate) fn separate_sampler_of<'a>(
++    separate: &BTreeMap<(Stage, CombinedSampler), Option<&'a vk::SamplerDesc>>,
++    texture: SlotRef,
++    sampler: CombinedSampler,
++) -> Result<Option<&'a vk::SamplerDesc>, BindError> {
++    if sampler.sampler == SamplerRef::Argument {
++        return Ok(None);
++    }
++    separate
++        .get(&(texture.stage, sampler))
++        .copied()
++        .ok_or_else(|| {
++            internal(format!(
++                "separate texture {texture:?} without its sampler {sampler:?}"
++            ))
++        })
++}
++
+ /// Whether the Vulkan sampler `s` replaces texels with an opaque-black built-in border: some
+ /// axis clamps to the border and the color is `FLOAT_OPAQUE_BLACK` or `INT_OPAQUE_BLACK`.
+ pub(crate) fn opaque_black_border(s: &vk::SamplerDesc) -> bool {
+@@ -1718,6 +1739,9 @@ impl ResourcePlanner<'_> {
+             (SamplerRef::Slot(_), Some(_)) => Err(internal(
+                 "a runtime separate sampler with an immutable sampler",
+             )),
++            (SamplerRef::Argument, _) => Err(internal(
++                "an argument buffer's sampler as a separate sampler binding",
++            )),
+         }
+     }
+ 
+@@ -1757,7 +1781,7 @@ impl ResourcePlanner<'_> {
+                 SamplerRef::Slot(_) => SamplerSource::Neutral(NeutralResource::Sampler {
+                     compare: sampler.compare,
+                 }),
+-                SamplerRef::Constexpr(_) => SamplerSource::Immutable,
++                SamplerRef::Constexpr(_) | SamplerRef::Argument => SamplerSource::Immutable,
+             };
+             return Ok((ImageSource::Neutral(n), source));
+         }
+@@ -1869,6 +1893,10 @@ impl ResourcePlanner<'_> {
+                 }
+                 SamplerSource::Immutable
+             }
++            // The set-1 array's elements, which the heap planner makes: the pair writes the image
++            // alone. The state is the one whose handle the argument buffer holds, which no plan
++            // reads, so neither its border nor its filters are checked against this texture.
++            SamplerRef::Argument => SamplerSource::Immutable,
+         };
+         if let (ImageSource::Texture { view, .. }, SamplerSource::Immutable, Some(s)) =
+             (&image, &sampler, immutable)
+diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/cache/codec.rs
+index 9ad0cb9..7c2221a 100644
+--- a/crates/metal2vulkan/src/cache/codec.rs
++++ b/crates/metal2vulkan/src/cache/codec.rs
+@@ -875,7 +875,7 @@ codec_enum! {
+         SamplerArray { compare, integer },
+     }
+     AccelerationStructureLevel { Primitive, Instance }
+-    SamplerRef { Slot(f0), Constexpr(f0) }
++    SamplerRef { Slot(f0), Constexpr(f0), Argument }
+     SpecKey {
+         LocalSize(f0), FlatLocalSize, MultiRegion, TgLength(f0), Presence(f0), SampleCount,
+         AmplificationCount, ImageblockWidth, ImageblockHeight,
+diff --git a/crates/metal2vulkan/src/lower/sampler/anisotropic.rs b/crates/metal2vulkan/src/lower/sampler/anisotropic.rs
+index 71d9ece..cfa4818 100644
+--- a/crates/metal2vulkan/src/lower/sampler/anisotropic.rs
++++ b/crates/metal2vulkan/src/lower/sampler/anisotropic.rs
+@@ -339,7 +339,7 @@ pub(super) fn select(
+                 DeviceAnisotropy::Filters(linear, nearest),
+             )
+         }
+-        None => return Ok(None),
++        Some(SamplerRef::Argument) | None => return Ok(None),
+     };
+     let reached = dref.is_none()
+         && (shape.dim == ImageDim::D2 || cube)
+diff --git a/crates/metal2vulkan/src/lower/sampler/emit.rs b/crates/metal2vulkan/src/lower/sampler/emit.rs
+index 4c0a45d..d1beea9 100644
+--- a/crates/metal2vulkan/src/lower/sampler/emit.rs
++++ b/crates/metal2vulkan/src/lower/sampler/emit.rs
+@@ -667,6 +667,20 @@ pub(super) fn sampled_image(
+             };
+             Ok((binding.sampled_image(fb)?, image, None))
+         }
++        Source::Argument { key, sampler } => {
++            let Some(&(texture, samplers, image)) = cx.decl.families.sampler.argument.get(&key)
++            else {
++                return Err(cx.fail(format!("argument binding {key:?} is not declared")));
++            };
++            // The element of the sampler handle's table entry, as a heap image's is read.
++            let index = heap_sampler_field(cx, fb, sampler, EntryField::Element)?;
++            let base = fb.module().global_value(samplers)?;
++            let p = fb.access_chain_non_uniform(base, index)?;
++            let sampler = fb.load(p, MemAccess::default())?;
++            let texture = fb.module().global_value(texture)?;
++            let texture = fb.load(texture, MemAccess::default())?;
++            Ok((fb.sampled_image(texture, sampler)?, image, None))
++        }
+         Source::Heap { handle, key } => {
+             let Some(g) = cx.decl.families.sampler.heap.get(&key).copied() else {
+                 return Err(cx.fail(format!("heap sampler {key:?} is not declared")));
+@@ -838,7 +852,7 @@ pub fn sampling_value(
+         Some(d) => declared_value(cx, fb, s, d, value)?,
+         None => value,
+     };
+-    if let Source::HeapSampler { sampler, .. } = s.source {
++    if let Source::HeapSampler { sampler, .. } | Source::Argument { sampler, .. } = s.source {
+         if cx.plan.families.sampler.cubic_reach {
+             cubic_reach(cx, fb, sampler)?;
+         }
+@@ -869,7 +883,7 @@ fn swizzled_value(
+     s: &Sampling,
+     grads: Option<(SValue, SValue)>,
+ ) -> BResult<SValue> {
+-    let Source::Combined(key) = s.source else {
++    let Some(key) = s.source.slot() else {
+         return Err(cx.fail("a swizzled sampling of a heap element"));
+     };
+     let Some(word) = cx.decl.families.texture.swizzle.get(&key.texture).copied() else {
+@@ -1028,7 +1042,10 @@ pub(super) fn sampled_value(
+     // selection gives a slot whose observed samples or gathers it does not answer no tile-map arm.
+     let tiled = match s.source {
+         Source::Combined(key) => tile_map(cx, key.texture),
+-        Source::Heap { .. } | Source::HeapSampler { .. } | Source::HeapArray { .. } => None,
++        Source::Argument { .. }
++        | Source::Heap { .. }
++        | Source::HeapSampler { .. }
++        | Source::HeapArray { .. } => None,
+     };
+     let fetched = matches!(s.op, SampleOp::PixelFetch { .. });
+     if arm.is_some() && tiled.is_some() && !fetched && s.footprint.is_none() {
+@@ -1507,8 +1524,8 @@ pub(super) fn offset_base(
+     cx: &mut EmitCx<'_>,
+     s: &Sampling,
+ ) -> BResult<Option<crate::lower::texture::OffsetBase>> {
+-    match s.source {
+-        Source::Combined(key) if s.offset_base => {
++    match s.source.slot() {
++        Some(key) if s.offset_base => {
+             match cx.decl.families.texture.offset_base.get(&key.texture) {
+                 Some(&base) => Ok(Some(base)),
+                 None => Err(cx.fail(format!(
+@@ -1925,7 +1942,9 @@ pub(super) fn word_pixel(s: &Sampling) -> Option<Pixel> {
+                 ..
+             },
+         ) => Some(Pixel::Spec(n)),
+-        (_, Source::HeapSampler { sampler, .. }) => Some(Pixel::Heap(sampler)),
++        (_, Source::HeapSampler { sampler, .. } | Source::Argument { sampler, .. }) => {
++            Some(Pixel::Heap(sampler))
++        }
+         _ => None,
+     }
+ }
+@@ -2109,7 +2128,7 @@ pub(super) fn held_constants(
+     s: &Sampling,
+     held: SValue,
+ ) -> BResult<SValue> {
+-    let Source::Combined(key) = s.source else {
++    let Some(key) = s.source.slot() else {
+         return Ok(held);
+     };
+     // A swizzled slot's sampling sets them after its swizzle ([`swizzled_value`]).
+@@ -2166,7 +2185,7 @@ pub(super) fn held_value(
+     // a sample's (nearest, linear, or fetched) filtered value as a sample's, each with the access's
+     // lanes. Not where the sample's texel is the device's (`Sampling::half_texel`): it is held.
+     let half = match s.source {
+-        Source::Combined(key) if !s.depth && s.half_texel => {
++        Source::Combined(key) | Source::Argument { key, .. } if !s.depth && s.half_texel => {
+             half_class(cx, &ImageRef::Slot(key.texture), form)
+         }
+         Source::Heap { handle, .. }
+diff --git a/crates/metal2vulkan/src/lower/sampler/heap_raw.rs b/crates/metal2vulkan/src/lower/sampler/heap_raw.rs
+index bc8b839..abda98e 100644
+--- a/crates/metal2vulkan/src/lower/sampler/heap_raw.rs
++++ b/crates/metal2vulkan/src/lower/sampler/heap_raw.rs
+@@ -152,7 +152,9 @@ pub(crate) fn emit(
+         Source::Heap { handle, key } => (key.group, handle),
+         Source::HeapSampler { handle, key, .. } => (key.group, handle),
+         Source::HeapArray { handle, key, .. } => (key.group, handle),
+-        Source::Combined(_) => return Err(cx.fail("a raw heap sample of a slot")),
++        Source::Combined(_) | Source::Argument { .. } => {
++            return Err(cx.fail("a raw heap sample of a slot"))
++        }
+     };
+     let f32_routine = cx.decl.families.texture.heap_raw.get(&false).copied();
+     let half_routine = cx.decl.families.texture.heap_raw.get(&true).copied();
+diff --git a/crates/metal2vulkan/src/lower/sampler/linear.rs b/crates/metal2vulkan/src/lower/sampler/linear.rs
+index 2688cd0..7eacec5 100644
+--- a/crates/metal2vulkan/src/lower/sampler/linear.rs
++++ b/crates/metal2vulkan/src/lower/sampler/linear.rs
+@@ -89,7 +89,9 @@ pub(super) fn filter_note(
+             false => None,
+         },
+         Some(SamplerRef::Slot(n)) => Some(filtering_word(n).to_vec()),
+-        None => Some(vec![NoteTest::equal(NoteOn::ArgumentSamplers, 1, 1)]),
++        Some(SamplerRef::Argument) | None => {
++            Some(vec![NoteTest::equal(NoteOn::ArgumentSamplers, 1, 1)])
++        }
+     };
+     let Some(formats) = metal_filtered_ycbcr(cx, image) else {
+         return Ok(None);
+diff --git a/crates/metal2vulkan/src/lower/sampler/mod.rs b/crates/metal2vulkan/src/lower/sampler/mod.rs
+index 2f17828..8dbf1cf 100644
+--- a/crates/metal2vulkan/src/lower/sampler/mod.rs
++++ b/crates/metal2vulkan/src/lower/sampler/mod.rs
+@@ -31,8 +31,10 @@
+ //! sampler `i` made for the use, and element 0 with the neutral sampler (a missed or null sampler
+ //! handle). The handle is the index of the sampler's table entry: the sampling reads the entry's
+ //! element, and its state word (`metal::sampler::SamplerWord`) where it tests the sampler's pixel
+-//! coordinates ([`Pixel::Heap`]). A static texture sampled through a heap sampler is not
+-//! implemented (`ArgumentBufferTextures`).
++//! coordinates ([`Pixel::Heap`]). A static texture sampled through a heap sampler is the slot's
++//! separate texture binding for that use (`SamplerRef::Argument`), combined with the sampler
++//! array's element in the block that samples ([`Source::Argument`]); one of several candidates,
++//! and one whose residency the function observes, are not implemented (`ArgumentBufferTextures`).
+ //!
+ //! **The read sampler** (`air.get_read_sampler`) is what Metal's front end passes as the sampler
+ //! operand of a texture `read`, which ignores it: it denotes no sampler state and carries no
+@@ -321,6 +323,9 @@ pub const CUBIC_REACH_WORDS: u32 = 64;
+ pub enum Source {
+     /// A combined image-sampler binding.
+     Combined(BindingKey),
++    /// The separate texture binding of `key` (whose sampler is `SamplerRef::Argument`), through
++    /// element `sampler` (a heap sampler handle's value) of the sampler array of the key's use.
++    Argument { key: BindingKey, sampler: ValueId },
+     /// Element `handle` (a heap handle's value) of the heap array of `key.group`, through the
+     /// separate heap sampler of `key`.
+     Heap { handle: ValueId, key: HeapKey },
+@@ -342,6 +347,16 @@ pub enum Source {
+     },
+ }
+ 
++impl Source {
++    /// The binding of the texture slot the operation reads; `None` for a heap element.
++    pub fn slot(&self) -> Option<BindingKey> {
++        match *self {
++            Source::Combined(key) | Source::Argument { key, .. } => Some(key),
++            Source::Heap { .. } | Source::HeapSampler { .. } | Source::HeapArray { .. } => None,
++        }
++    }
++}
++
+ /// How a fragment's nonzero bias reaches the level. Metal shifts the level by its own reading of
+ /// the bias `b`, `B = clamp(floor(half(b) · 64) / 64, -32, 31.984375)` (`emit::metal_bias`; an
+ /// Apple M4, every quad of five samplers alike), the whole of it: Vulkan clamps the `Bias` operand,
+@@ -859,7 +874,7 @@ impl Sampling {
+     /// sampler its operation too.
+     pub fn name(&self) -> &'static str {
+         let compares = matches!(self.op, SampleOp::Gather { dref: Some(_), .. });
+-        if let Source::HeapSampler { .. } = self.source {
++        if let Source::HeapSampler { .. } | Source::Argument { .. } = self.source {
+             return match &self.op {
+                 SampleOp::Sample { .. } => "sampler.argument_sampler.sample",
+                 SampleOp::PixelFetch { .. } => "sampler.argument_sampler.pixel_fetch",
+@@ -1033,7 +1048,9 @@ impl Sampling {
+                 };
+                 32 + ARRAY_WORDS + table
+             }
+-            Source::HeapSampler { .. } => 56 + 2 * ENTRY_FIELD_WORDS + CUBIC_REACH_WORDS,
++            Source::HeapSampler { .. } | Source::Argument { .. } => {
++                56 + 2 * ENTRY_FIELD_WORDS + CUBIC_REACH_WORDS
++            }
+         };
+         let residency = if self.residency {
+             crate::lower::texture::RESIDENCY_WORDS
+@@ -1298,6 +1315,9 @@ pub enum Binding {
+ pub struct Declared {
+     /// The variables of each combined binding, with its image facts.
+     pub combined: BTreeMap<BindingKey, (Binding, CombinedImage)>,
++    /// The separate texture of each [`Source::Argument`] binding and the set-1 sampler array of its
++    /// use, with its image facts.
++    pub argument: BTreeMap<BindingKey, (GlobalId, GlobalId, CombinedImage)>,
+     /// The sampler variable of each heap sampler use.
+     pub heap: BTreeMap<HeapKey, GlobalId>,
+     /// The set-1 sampler array of each use of an argument buffer's sampler.
+@@ -1448,12 +1468,22 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+     // samples. The sampled images, and every other count, are the same in both forms, so this is
+     // the one limit the separate form relieves; one it still exceeds is the stage's refusal
+     // (`select`).
+-    let combined = count(decls.len())
++    // A pair of an argument buffer's sampler is separate in both forms, its sampler counted with
++    // set 1.
++    let paired = decls
++        .keys()
++        .filter(|k| k.sampler != SamplerRef::Argument)
++        .count();
++    let combined = count(paired)
+         .saturating_add(count(heap_samplers.len()))
+         .saturating_add(array_samplers);
+     let limit = cx.profile.fields().limits.max_per_stage_descriptor_samplers;
+     let separate = combined > limit;
+-    let uses: BTreeSet<CombinedSampler> = decls.values().map(|d| d.sampler).collect();
++    let uses: BTreeSet<CombinedSampler> = decls
++        .values()
++        .map(|d| d.sampler)
++        .filter(|s| s.sampler != SamplerRef::Argument)
++        .collect();
+     counts.samplers = if separate {
+         count(uses.len())
+             .saturating_add(count(heap_samplers.len()))
+@@ -1462,11 +1492,11 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+         combined
+     };
+     counts.sampled_images = count(decls.len());
+-    if separate {
+-        // A separate texture's symbol holds its use above its texture slot. Canonicalization
+-        // refuses any texture slot past Metal's 128 entries (`AbiError::SlotPastTable`), so every
+-        // slot here fits.
+-        for (key, d) in decls.iter_mut() {
++    // A separate texture's symbol holds its use above its texture slot. Canonicalization refuses
++    // any texture slot past Metal's 128 entries (`AbiError::SlotPastTable`), so every slot here
++    // fits.
++    for (key, d) in decls.iter_mut() {
++        if separate || key.sampler == SamplerRef::Argument {
+             d.symbol = ResourceSlot::separate_texture(cx.stage, key.texture, d.sampler)
+                 .ok_or_else(|| invariant("a separate texture's slot past Metal's table"))?;
+         }
+@@ -1524,7 +1554,10 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+ /// requirements.
+ pub fn heap_layout_features(plan: &Plan) -> Vec<crate::device::requirements::VkFeature> {
+     use crate::device::requirements::VkFeature;
+-    if plan.families.sampler.heap_sampler_decls.is_empty() {
++    let argument = |k: &BindingKey| k.sampler == SamplerRef::Argument;
++    if plan.families.sampler.heap_sampler_decls.is_empty()
++        && !plan.families.sampler.combined.iter().any(argument)
++    {
+         return Vec::new();
+     }
+     vec![
+@@ -1575,6 +1608,35 @@ pub fn sampler_arrays(plan: &Plan) -> Vec<crate::pipeline::interface::SamplerArr
+         .collect()
+ }
+ 
++/// The set-1 sampler array of the argument buffers' samplers made for `use_`, declared once in
++/// `arrays`.
++fn sampler_array(
++    mb: &mut ModuleBuilder,
++    plan: &Plan,
++    use_: SamplerUse,
++    arrays: &mut BTreeMap<SamplerUse, GlobalId>,
++) -> BResult<GlobalId> {
++    if let Some(g) = arrays.get(&use_) {
++        return Ok(*g);
++    }
++    let sampler = mb.ty(SType::Sampler)?;
++    let array = mb.ty(SType::RuntimeArray {
++        elem: sampler,
++        stride: None,
++    })?;
++    let g = mb.resource(
++        ResourceSlot {
++            stage: plan.stage,
++            kind: ResourceKind::Heap(HandleClass::sampler(use_)),
++            index: 0,
++        },
++        StorageClass::UniformConstant,
++        array,
++    )?;
++    arrays.insert(use_, g);
++    Ok(g)
++}
++
+ /// Declare the combined bindings, or their separate textures and samplers, and the runtime
+ /// samplers' coordinate constants.
+ pub fn declare(
+@@ -1583,10 +1645,23 @@ pub fn declare(
+     _modes: &mut Vec<ExecMode>,
+ ) -> BResult<Declared> {
+     let mut d = Declared::default();
++    // One sampler array per distinct use of an argument buffer's sampler.
++    let mut arrays: BTreeMap<SamplerUse, GlobalId> = BTreeMap::new();
+     // One separate sampler variable per distinct use.
+     let mut separate: BTreeMap<CombinedSampler, GlobalId> = BTreeMap::new();
+     for (key, c) in &plan.families.sampler.decls {
+         let image = c.image.declare(mb)?;
++        let facts = CombinedImage {
++            plane: plane_of(c.image.dim),
++            arrayed: c.image.arrayed,
++            texel: c.image.texel,
++        };
++        if key.sampler == SamplerRef::Argument {
++            let g = mb.resource(c.symbol, StorageClass::UniformConstant, image)?;
++            let samplers = sampler_array(mb, plan, c.sampler.sampler_use(), &mut arrays)?;
++            d.argument.insert(*key, (g, samplers, facts));
++            continue;
++        }
+         let binding = if plan.families.sampler.separate {
+             let g = mb.resource(c.symbol, StorageClass::UniformConstant, image)?;
+             let use_ = c.sampler;
+@@ -1608,17 +1683,7 @@ pub fn declare(
+             let ty = mb.ty(SType::SampledImage { image })?;
+             Binding::Combined(mb.resource(c.symbol, StorageClass::UniformConstant, ty)?)
+         };
+-        d.combined.insert(
+-            *key,
+-            (
+-                binding,
+-                CombinedImage {
+-                    plane: plane_of(c.image.dim),
+-                    arrayed: c.image.arrayed,
+-                    texel: c.image.texel,
+-                },
+-            ),
+-        );
++        d.combined.insert(*key, (binding, facts));
+     }
+     // One sampler variable per distinct heap sampler use.
+     let mut samplers: BTreeMap<CombinedSampler, GlobalId> = BTreeMap::new();
+@@ -1638,30 +1703,8 @@ pub fn declare(
+         };
+         d.heap.insert(*key, g);
+     }
+-    // One sampler array per distinct use of an argument buffer's sampler.
+-    let mut arrays: BTreeMap<SamplerUse, GlobalId> = BTreeMap::new();
+     for (key, use_) in &plan.families.sampler.heap_sampler_decls {
+-        let g = match arrays.get(use_) {
+-            Some(g) => *g,
+-            None => {
+-                let sampler = mb.ty(SType::Sampler)?;
+-                let array = mb.ty(SType::RuntimeArray {
+-                    elem: sampler,
+-                    stride: None,
+-                })?;
+-                let g = mb.resource(
+-                    ResourceSlot {
+-                        stage: plan.stage,
+-                        kind: ResourceKind::Heap(HandleClass::sampler(*use_)),
+-                        index: 0,
+-                    },
+-                    StorageClass::UniformConstant,
+-                    array,
+-                )?;
+-                arrays.insert(*use_, g);
+-                g
+-            }
+-        };
++        let g = sampler_array(mb, plan, *use_, &mut arrays)?;
+         d.heap_samplers.insert(*key, g);
+     }
+     // One constexpr sampler array per distinct array and use: a sized array of samplers.
+diff --git a/crates/metal2vulkan/src/lower/sampler/select.rs b/crates/metal2vulkan/src/lower/sampler/select.rs
+index ea95c99..874b3e4 100644
+--- a/crates/metal2vulkan/src/lower/sampler/select.rs
++++ b/crates/metal2vulkan/src/lower/sampler/select.rs
+@@ -110,7 +110,9 @@ fn own_bias(sampler: SamplerArg) -> Result<f32, Error> {
+         SamplerArg::Static(SamplerRef::Constexpr(words), _) => {
+             super::state_of(words)?.lod_bias.to_f32()
+         }
+-        SamplerArg::Static(SamplerRef::Slot(_), _) | SamplerArg::Heap(_) => 0.0,
++        SamplerArg::Static(SamplerRef::Slot(_) | SamplerRef::Argument, _) | SamplerArg::Heap(_) => {
++            0.0
++        }
+     })
+ }
+ 
+@@ -247,7 +249,9 @@ fn query_min_level(
+             }
+             None => Err(cx.invariant("an unplanned sampler slot")),
+         },
+-        None => Err(Unsupported::not_implemented(Feature::ImplicitLodOutsideFragment).into()),
++        Some((SamplerRef::Argument, _)) | None => {
++            Err(Unsupported::not_implemented(Feature::ImplicitLodOutsideFragment).into())
++        }
+     }
+ }
+ 
+@@ -297,10 +301,15 @@ pub fn select_sampling(
+     if texture == HandleTarget::One(Candidate::Absent) {
+         return AbsentArgument::select(cx, at, inst, t);
+     }
+-    // A static texture sampled through an argument buffer's sampler would pair the slot's own
+-    // image with the heap sampler; it is not implemented.
+-    if crate::lower::access::handle::heap_sampler_target(cx, smp)?.is_some() {
+-        return Err(Unsupported::not_implemented(Feature::ArgumentBufferTextures).into());
++    // A static texture sampled through an argument buffer's sampler is the slot's separate texture
++    // and the sampler array's element; a texture of several candidates is not implemented.
++    if let Some(h) = crate::lower::access::handle::heap_sampler_target(cx, smp)? {
++        return match texture {
++            HandleTarget::One(Candidate::Texture(index)) => {
++                select_slot(cx, call, index, SamplerArg::Heap(h), None, m)
++            }
++            _ => Err(Unsupported::not_implemented(Feature::ArgumentBufferTextures).into()),
++        };
+     }
+     let sampler = crate::lower::access::handle::sampler_target(cx, smp, m)?;
+     // A sampling through the absent sampler is the absent read too.
+@@ -849,7 +858,7 @@ fn heap_raw_sample(
+             State::Slot { sampler: n }
+         }
+         // An argument buffer's sampler's state is not checked against its textures at bind.
+-        SamplerArg::Heap(_) => return Ok(None),
++        SamplerArg::Static(SamplerRef::Argument, _) | SamplerArg::Heap(_) => return Ok(None),
+     };
+     if crate::lower::texture::residency(cx, at, ImageRef::Heap { group, handle })? {
+         return Ok(None);
+@@ -1820,7 +1829,9 @@ fn select_extended(
+                 }
+                 State::Slot { sampler: n }
+             }
+-            SamplerArg::Heap(_) => return Err(refused()),
++            SamplerArg::Static(SamplerRef::Argument, _) | SamplerArg::Heap(_) => {
++                return Err(refused())
++            }
+         },
+     };
+     if crate::lower::texture::residency(cx, at, ImageRef::Slot(index))? {
+@@ -2211,7 +2222,8 @@ fn select_one(
+                     SamplerArg::Static(SamplerRef::Constexpr(words), _) => {
+                         Some(super::state_of(words)?.max_anisotropy > 1)
+                     }
+-                    SamplerArg::Static(SamplerRef::Slot(_), _) | SamplerArg::Heap(_) => None,
++                    SamplerArg::Static(SamplerRef::Slot(_) | SamplerRef::Argument, _)
++                    | SamplerArg::Heap(_) => None,
+                 };
+                 // A route the device's description does not state is Vulkan's rule: the device's
+                 // own reading of the form handed to it (`PrecisionNote::CubeGradientFootprint`).
+@@ -2630,8 +2642,21 @@ fn select_one(
+                 key,
+             }
+         }
+-        (ImageRef::Slot(_), SamplerArg::Heap(_)) => {
+-            return Err(Unsupported::not_implemented(Feature::ArgumentBufferTextures).into())
++        // The slot's separate texture, through the sampler array of its use. No tile map or sparse
++        // arm reads its residency.
++        (ImageRef::Slot(texture), SamplerArg::Heap(sampler)) => {
++            if observed {
++                return Err(Unsupported::not_implemented(Feature::ArgumentBufferTextures).into());
++            }
++            let key = BindingKey {
++                texture,
++                sampler: SamplerRef::Argument,
++                compare,
++                unnormalized: false,
++            };
++            cx.families.sampler.combined.insert(key);
++            cubic_reach(cx);
++            Source::Argument { key, sampler }
+         }
+     };
+     // A depth comparison, the device's, reads the texture's depth image, which a device without
+@@ -2766,7 +2791,9 @@ fn clamps_reference(
+             return Err(cx.invariant("a sampler slot past Metal's 16"))
+         }
+         SamplerArg::Static(SamplerRef::Constexpr(_), _) => DepthCompares::CONSTEXPR,
+-        SamplerArg::Heap(_) => DepthCompares::ARGUMENT,
++        SamplerArg::Static(SamplerRef::Argument, _) | SamplerArg::Heap(_) => {
++            DepthCompares::ARGUMENT
++        }
+     };
+     let mask = cx.inputs.depth_compare_clamp_mask;
+     if bit == DepthCompares::ARGUMENT && mask != 0 {
+@@ -2956,6 +2983,8 @@ fn one_texel(
+             }
+             SamplerArg::Static(SamplerRef::Slot(n), _) => OneTexel::Word(n),
+             SamplerArg::Heap(h) => OneTexel::Heap(h),
++            // No operand is one: it names a binding (`BindingKey`).
++            SamplerArg::Static(SamplerRef::Argument, _) => return Err(refuse()),
+         },
+         SampleOp::Bicubic(_) | SampleOp::Lod { .. } | SampleOp::QueryLevel { .. } => {
+             OneTexel::Never
+diff --git a/crates/metal2vulkan/src/pipeline/link.rs b/crates/metal2vulkan/src/pipeline/link.rs
+index b8a11f6..1e2906a 100644
+--- a/crates/metal2vulkan/src/pipeline/link.rs
++++ b/crates/metal2vulkan/src/pipeline/link.rs
+@@ -898,7 +898,7 @@ fn immutable_samplers(
+             crate::pipeline::sym::SamplerRef::Constexpr(words) => {
+                 crate::lower::sampler::constexpr_desc(words, use_, p)
+             }
+-            crate::pipeline::sym::SamplerRef::Slot(_) => Err(invariant("a runtime sampler")),
++            _ => Err(invariant("a runtime sampler")),
+         })
+         .collect()
+ }
+diff --git a/crates/metal2vulkan/src/pipeline/sym.rs b/crates/metal2vulkan/src/pipeline/sym.rs
+index c5f1e86..9823d86 100644
+--- a/crates/metal2vulkan/src/pipeline/sym.rs
++++ b/crates/metal2vulkan/src/pipeline/sym.rs
+@@ -476,6 +476,10 @@ pub enum SamplerRef {
+     /// A constexpr sampler, by its canonical AIR state words (`air::abi::SamplerState`, bit 63 of
+     /// the first word clear): link bakes it into the layout as an immutable sampler.
+     Constexpr([u64; 2]),
++    /// The samplers the stage loads from argument buffers: an element of the set-1 sampler array
++    /// of the use, which the function names. Only a `SeparateTexture` symbol carries it: the
++    /// texture bound at a slot, sampled through them.
++    Argument,
+ }
+ 
+ impl SamplerRef {
+@@ -486,7 +490,7 @@ impl SamplerRef {
+     pub fn constexpr_address_modes(self) -> Option<[crate::metal::SamplerAddressMode; 3]> {
+         match self {
+             SamplerRef::Constexpr(words) => crate::lower::sampler::address_modes(words),
+-            SamplerRef::Slot(_) => None,
++            SamplerRef::Slot(_) | SamplerRef::Argument => None,
+         }
+     }
+ }
+@@ -1273,6 +1277,7 @@ mod tests {
+             SamplerRef::Slot(15),
+             SamplerRef::Constexpr([0, 0]),
+             SamplerRef::Constexpr([u64::MAX >> 1, 7]),
++            SamplerRef::Argument,
+         ] {
+             for compare in [false, true] {
+                 for integer in [false, true] {

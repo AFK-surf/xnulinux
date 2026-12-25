@@ -63,6 +63,9 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
   `vk_icd*` alone, and a Metal source is compiled in Metal's service (`_MTLDevice`'s own `newLibraryWithSource:`).
 - A shader argument can be a reference to an array of structs (`const constant T (&t)[]`, which Blender's shaders bind
   their storage buffers as): its declared size is one element's. `patches/metal2vulkan/0009` takes it.
+- A texture bound to the function can be sampled through a sampler of an argument buffer (Blender's EEVEE keeps its 20
+  samplers in one). `patches/metal2vulkan/0010` joins the texture's own binding with that
+  sampler. Without it the light pass has no pipeline and the picture is black.
 - A program can bind only what the pipeline's reflection lists (Blender does), and draws nothing without one.
   metal2vulkan knows what each function binds; the bridge gives it as JSON whose keys are the names of Metal's
   properties, and `XnuCpuMetalReflection.h` sets them on objects of Metal's classes.

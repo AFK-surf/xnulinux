@@ -745,6 +745,51 @@ static int run_array_reference_test(id<MTLDevice> dev, NSString *metallibPath) {
     return ok ? 0 : 1;
 }
 
+// Textures bound to the function, their samplers in an argument buffer, as Blender's EEVEE has them
+static int run_argument_sampler_test(id<MTLDevice> dev, NSString *metallibPath) {
+    printf("\n=== Bound textures through an argument buffer's samplers ===\n");
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:metallibPath] error:&err];
+    id<MTLFunction> fn = [lib newFunctionWithName:@"argument_samplers"];
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+    if (!pso) { printf("Argument samplers: no pipeline: %s\n", err.localizedDescription.UTF8String); return 1; }
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:2 height:1 mipmapped:NO];
+    id<MTLTexture> textures[2];
+    for (int i = 0; i < 2; i++) {
+        const float texels[2] = {10.0f * i + 1, 10.0f * i + 3};
+        textures[i] = [dev newTextureWithDescriptor:td];
+        [textures[i] replaceRegion:MTLRegionMake2D(0, 0, 2, 1) mipmapLevel:0 withBytes:texels bytesPerRow:sizeof(texels)];
+    }
+    id<MTLArgumentEncoder> args = [fn newArgumentEncoderWithBufferIndex:0];
+    id<MTLBuffer> table = [dev newBufferWithLength:args.encodedLength options:MTLResourceStorageModeShared];
+    [args setArgumentBuffer:table offset:0];
+    NSMutableArray *samplers = [NSMutableArray array];
+    for (int i = 0; i < 3; i++) {
+        MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+        sd.supportArgumentBuffers = YES;
+        sd.minFilter = sd.magFilter = i == 1 ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+        sd.sAddressMode = i == 2 ? MTLSamplerAddressModeRepeat : MTLSamplerAddressModeClampToEdge;
+        [samplers addObject:[dev newSamplerStateWithDescriptor:sd]];
+        [args setSamplerState:samplers[i] atIndex:i];
+    }
+    id<MTLBuffer> out = [dev newBufferWithLength:4 * sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:pso];
+    [enc setTexture:textures[0] atIndex:0];
+    [enc setTexture:textures[1] atIndex:1];
+    [enc setBuffer:table offset:0 atIndex:0];
+    [enc setBuffer:out offset:0 atIndex:1];
+    [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    const float *got = (const float *)out.contents;
+    bool ok = cb.status == MTLCommandBufferStatusCompleted && got[0] == 1 && got[1] == 2 && got[2] == 1 && got[3] == 11;
+    printf("Argument samplers verdict: %s (%g %g %g %g)\n", ok ? "PASS" : "FAIL", got[0], got[1], got[2], got[3]);
+    return ok ? 0 : 1;
+}
+
 // A pipeline says what its functions bind. Blender binds nothing else.
 static int run_reflection_test(id<MTLDevice> dev, NSString *metallibPath) {
     printf("\n=== Reflection ===\n");
@@ -893,8 +938,9 @@ int main(int argc, const char **argv) {
         int rc5 = run_array_reference_test(dev, [NSString stringWithUTF8String:argv[2]]);
         int rc6 = run_reflection_test(dev, [NSString stringWithUTF8String:argv[2]]);
         int rc7 = run_long_line_test(dev, [NSString stringWithUTF8String:argv[2]]);
+        int rc8 = run_argument_sampler_test(dev, [NSString stringWithUTF8String:argv[2]]);
         // (the comparison with the Mac's own GPU is not this device's business under the sandbox)
         int rc2 = noWrite ? 0 : run_coreimage_blur_test(dev);
-        return (rc1 == 0 && rc2 == 0 && rc3 == 0 && rc4 == 0 && rc5 == 0 && rc6 == 0 && rc7 == 0) ? 0 : 1;
+        return (rc1 == 0 && rc2 == 0 && rc3 == 0 && rc4 == 0 && rc5 == 0 && rc6 == 0 && rc7 == 0 && rc8 == 0) ? 0 : 1;
     }
 }
