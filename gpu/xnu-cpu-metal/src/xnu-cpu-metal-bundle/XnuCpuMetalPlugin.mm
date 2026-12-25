@@ -916,6 +916,7 @@ static void xcmFillTextureDesc(MTLTextureDescriptor *desc, Xm2vTextureDesc &td) 
     NSString *_sourceName;
     MTLFunctionType _functionType;
     MTLFunctionConstantValues *_constantValues;
+    NSDictionary *_reflection;
 }
 - (instancetype)initWithHandle:(Xm2vFunction *)h device:(id)dev library:(XcmLibrary *)lib name:(NSString *)name type:(MTLFunctionType)type;
 @end
@@ -938,9 +939,19 @@ static void xcmFillTextureDesc(MTLTextureDescriptor *desc, Xm2vTextureDesc &td) 
 - (id<MTLDevice>)device { return _device; }
 - (NSString *)name { return _name; }
 - (MTLFunctionType)functionType { return _functionType; }
-- (NSArray *)vertexAttributes { return @[]; }
-- (NSArray *)stageInputAttributes { return @[]; }
-- (NSDictionary *)functionConstantsDictionary { return @{}; }
+- (NSDictionary *)xcmReflection {
+    @synchronized(self) {
+        if (!_reflection) _reflection = (_handle ? xcmParsed(xm2v_function_reflection(_handle)) : nil) ?: @{};
+        return _reflection;
+    }
+}
+- (NSArray *)vertexAttributes { return xcmReflectEach([XcmVertexAttribute class], self.xcmReflection[@"vertexAttributes"]); }
+- (NSArray *)stageInputAttributes { return xcmReflectEach([XcmAttribute class], self.xcmReflection[@"stageInputAttributes"]); }
+- (NSDictionary *)functionConstantsDictionary {
+    NSMutableDictionary *all = [NSMutableDictionary dictionary];
+    for (NSDictionary *c in self.xcmReflection[@"functionConstants"]) all[c[@"name"]] = xcmReflect([XcmFunctionConstant class], c);
+    return all;
+}
 - (id<MTLArgumentEncoder>)newArgumentEncoderWithBufferIndex:(NSUInteger)bufferIndex {
     if (!_handle) return nil;
     Xm2vArgumentEncoder *enc = xm2v_function_new_argument_encoder(_handle, (uint32_t)bufferIndex);

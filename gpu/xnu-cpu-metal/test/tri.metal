@@ -134,3 +134,9 @@ struct QuadPatch { patch_control_point<ControlPoint> corners; };
 vertex VOut attribute_vertex(ControlPoint in [[stage_in]]) {
     return { float4(in.p, 0.0, 1.0), float4(1.0) };
 }
+
+constant uint first_value [[function_constant(3)]];
+constant bool backwards [[function_constant(5)]];
+kernel void constant_fill(device uint *out [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    out[i] = is_function_constant_defined(backwards) && backwards ? first_value - i : first_value + i;
+}

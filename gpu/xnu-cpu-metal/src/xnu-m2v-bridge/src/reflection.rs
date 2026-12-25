@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! What a pipeline's functions bind, as JSON: an object per `MTLBinding` or `MTLType`, its keys the names of Metal's
-//! properties, its enums Metal's numbers. A property that is nil is left out.
+//! What a pipeline's functions bind and what a function takes, as JSON: an object per `MTLBinding`, `MTLType`,
+//! `MTLAttribute` or `MTLFunctionConstant`, its keys the names of Metal's properties, its enums Metal's numbers. A
+//! property that is nil is left out.
 
 use metal2vulkan::reflection::{
-    ArrayType, Binding, PointerType, StructType, TextureReferenceType,
+    ArrayType, Attribute, Binding, PointerType, StructType, TextureReferenceType,
 };
-use metal2vulkan_runtime::{ComputePipelineState, RenderPipelineState};
+use metal2vulkan_runtime::{ComputePipelineState, Function, RenderPipelineState};
 use serde_json::{json, Value};
 use std::ffi::{c_char, CString};
 
@@ -122,6 +123,37 @@ pub extern "C" fn xm2v_render_pipeline_reflection(pso: *const RenderPipelineStat
             "tileBindings": bindings(r.tile_bindings()), "objectBindings": bindings(r.object_bindings()),
             "meshBindings": bindings(r.mesh_bindings()),
         }))
+    })
+}
+
+fn attributes(all: Vec<Attribute>) -> Value {
+    let one = |a: &Attribute| {
+        json!({"name": a.name(), "attributeIndex": a.attribute_index(), "attributeType": a.attribute_type().as_raw(),
+               "active": a.is_active(), "patchData": a.is_patch_data(),
+               "patchControlPointData": a.is_patch_control_point_data()})
+    };
+    all.iter().map(one).collect()
+}
+
+/// `{"functionConstants": [...], "vertexAttributes": [...], "stageInputAttributes": [...]}`, or null as above.
+#[no_mangle]
+pub extern "C" fn xm2v_function_reflection(f: *const Function) -> *mut c_char {
+    guard(std::ptr::null_mut(), || {
+        let f = get(f)?;
+        let failed = |e| format!("function reflection: {e:?}");
+        let constants: Vec<Value> = f
+            .function_constants_dictionary()
+            .map_err(failed)?
+            .values()
+            .map(|c| json!({"name": c.name(), "type": c.data_type().as_raw(), "index": c.index(), "required": c.is_required()}))
+            .collect();
+        text(&with(
+            json!({"functionConstants": constants}),
+            [
+                ("vertexAttributes", f.vertex_attributes().map_err(failed)?.map(attributes)),
+                ("stageInputAttributes", f.stage_input_attributes().map_err(failed)?.map(attributes)),
+            ],
+        ))
     })
 }
 

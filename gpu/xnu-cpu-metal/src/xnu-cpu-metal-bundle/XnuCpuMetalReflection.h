@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// A pipeline's reflection in Metal's classes, from the JSON of xnu-m2v-bridge/src/reflection.rs: each key is the name of
+// The reflection of a pipeline or a function in Metal's classes, from the JSON of xnu-m2v-bridge/src/reflection.rs: each key is the name of
 // the property its value is set on.
 #pragma once
 #import <Metal/Metal.h>
@@ -156,6 +156,32 @@ XCM_IS(MTLDataTypeArray)
 - (NSArray<MTLArgument *> *)tileArguments { return (NSArray *)_tileBindings; }
 @end
 
+@interface XcmFunctionConstant : MTLFunctionConstant
+@property (readwrite, nonatomic, copy) NSString *name;
+@property (readwrite, nonatomic) MTLDataType type;
+@property (readwrite, nonatomic) NSUInteger index;
+@property (readwrite, nonatomic) BOOL required;
+@end
+@implementation XcmFunctionConstant
+@synthesize name = _name, type = _type, index = _index, required = _required;
+@end
+
+#define XCM_ATTRIBUTE(cls, of)                                                                                                    \
+    @interface cls : of                                                                                                           \
+    @property (readwrite, nonatomic, copy) NSString *name;                                                                        \
+    @property (readwrite, nonatomic) NSUInteger attributeIndex;                                                                   \
+    @property (readwrite, nonatomic) MTLDataType attributeType;                                                                   \
+    @property (readwrite, nonatomic, getter=isActive) BOOL active;                                                                \
+    @property (readwrite, nonatomic, getter=isPatchData) BOOL patchData;                                                          \
+    @property (readwrite, nonatomic, getter=isPatchControlPointData) BOOL patchControlPointData;                                  \
+    @end                                                                                                                          \
+    @implementation cls                                                                                                           \
+    @synthesize name = _name, attributeIndex = _attributeIndex, attributeType = _attributeType, active = _active;                 \
+    @synthesize patchData = _patchData, patchControlPointData = _patchControlPointData;                                           \
+    @end
+XCM_ATTRIBUTE(XcmAttribute, MTLAttribute)
+XCM_ATTRIBUTE(XcmVertexAttribute, MTLVertexAttribute)
+
 static Class xcmBindingClass(NSDictionary *d) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -195,17 +221,29 @@ static id xcmReflect(Class cls, NSDictionary *d) {
     return o;
 }
 
-// The reflection of `json`, which this releases. nil where the caller's options ask for none, as Metal answers, and where
-// metal2vulkan refuses to describe a binding: the pipeline is good without.
-static id xcmReflection(Class cls, char *json) {
+// What `json` says, which this releases. nil without one: metal2vulkan refused to describe something.
+static NSDictionary *xcmParsed(char *json) {
     if (!json) {
         if (xcmTraceOn()) fprintf(stderr, "XCM no reflection: %s\n", xm2v_last_error());
         return nil;
     }
     NSData *text = [NSData dataWithBytes:json length:strlen(json)];
     xm2v_string_release(json);
-    NSDictionary *d = [NSJSONSerialization JSONObjectWithData:text options:0 error:nil];
+    return [NSJSONSerialization JSONObjectWithData:text options:0 error:nil];
+}
+
+// The reflection of a pipeline. nil where the caller's options ask for none, as Metal answers, and where there is none: the
+// pipeline is good without.
+static id xcmReflection(Class cls, char *json) {
+    NSDictionary *d = xcmParsed(json);
     return d ? xcmReflect(cls, d) : nil;
+}
+
+static NSArray *xcmReflectEach(Class cls, NSArray<NSDictionary *> *of) {
+    if (!of) return nil;
+    NSMutableArray *all = [NSMutableArray array];
+    for (NSDictionary *d in of) [all addObject:xcmReflect(cls, d)];
+    return all;
 }
 
 static bool xcmWantsReflection(MTLPipelineOption options) {

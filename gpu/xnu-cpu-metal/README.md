@@ -80,7 +80,8 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
   ends with an unrecognized selector. Not there: mesh and tile shaders, ray tracing, sparse textures, residency sets.
 - A program can bind only what the pipeline's reflection lists (Blender does), and draws nothing without one.
   metal2vulkan knows what each function binds; the bridge gives it as JSON whose keys are the names of Metal's
-  properties, and `XnuCpuMetalReflection.h` sets them on objects of Metal's classes.
+  properties, and `XnuCpuMetalReflection.h` sets them on objects of Metal's classes. A function's constants and vertex
+  attributes come the same way.
 - A vertex descriptor without attributes is none, whatever layouts it has (`-[MTLVertexDescriptor
   newSerializedDescriptor]` answers nil): Blender sets one for a shader that reads its vertices from a buffer.
 - llvmpipe does not clip lines to the viewport. One from behind the camera ends up to a million pixels away, where its

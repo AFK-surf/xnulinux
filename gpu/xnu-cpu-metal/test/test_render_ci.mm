@@ -971,6 +971,56 @@ static int run_reflection_test(id<MTLDevice> dev, NSString *metallibPath) {
     return ok ? 0 : 1;
 }
 
+// A function says what it takes: programs look up a shader's constants to give them their values
+static int run_function_test(id<MTLDevice> dev, NSString *metallibPath) {
+    printf("\n=== What functions take ===\n");
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:metallibPath] error:&err];
+    NSMutableString *got = [NSMutableString string];
+    NSDictionary<NSString *, MTLFunctionConstant *> *constants = [lib newFunctionWithName:@"constant_fill"].functionConstantsDictionary;
+    for (NSString *name in [constants.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        MTLFunctionConstant *c = constants[name];
+        [got appendFormat:@"%@ %@ type %lu index %lu required %d\n", name, c.name, (unsigned long)c.type, (unsigned long)c.index, c.required];
+    }
+    for (NSString *name in @[ @"attribute_vertex", @"patch_vertex", @"tri_vertex" ]) {
+        id<MTLFunction> f = [lib newFunctionWithName:name];
+        [got appendFormat:@"%@ %d %d", name, f.vertexAttributes != nil, f.stageInputAttributes != nil];
+        for (MTLVertexAttribute *a in f.vertexAttributes)
+            [got appendFormat:@" %@ %lu type %lu active %d patch %d point %d", a.name, (unsigned long)a.attributeIndex,
+                              (unsigned long)a.attributeType, a.isActive, a.isPatchData, a.isPatchControlPointData];
+        [got appendString:@"\n"];
+    }
+    // The constant by the index its description gives
+    MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
+    uint32_t first = 50;
+    bool backwards = true;
+    [values setConstantValue:&first type:constants[@"first_value"].type atIndex:constants[@"first_value"].index];
+    [values setConstantValue:&backwards type:constants[@"backwards"].type atIndex:constants[@"backwards"].index];
+    id<MTLFunction> fill = [lib newFunctionWithName:@"constant_fill" constantValues:values error:&err];
+    id<MTLComputePipelineState> pso = fill ? [dev newComputePipelineStateWithFunction:fill error:&err] : nil;
+    id<MTLBuffer> out = [dev newBufferWithLength:4 * 4 options:MTLResourceStorageModeShared];
+    if (pso) {
+        id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:out offset:0 atIndex:0];
+        [enc dispatchThreads:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+    }
+    const uint32_t *v = (const uint32_t *)out.contents;
+    [got appendFormat:@"left %lu, filled %u %u\n", (unsigned long)fill.functionConstantsDictionary.count, v[0], v[3]];
+    NSString *want = [NSString stringWithFormat:@"backwards backwards type %d index 5 required 0\nfirst_value first_value type %d index 3 required 1\n"
+                                                 "attribute_vertex 1 1 p 0 type %d active 1 patch 0 point 0\n"
+                                                 "patch_vertex 1 1 p 0 type %d active 1 patch 0 point 1\ntri_vertex 0 0\nleft 0, filled 50 47\n",
+                                                (int)MTLDataTypeBool, (int)MTLDataTypeUInt, (int)MTLDataTypeFloat2, (int)MTLDataTypeFloat2];
+    bool ok = [got isEqualToString:want];
+    printf("%sFunction verdict: %s\n", got.UTF8String, ok ? "PASS" : "FAIL");
+    if (!ok) printf("wanted:\n%s", want.UTF8String);
+    return ok ? 0 : 1;
+}
+
 // A line that comes from behind the camera: an end of it is a million pixels away
 static int run_long_line_test(id<MTLDevice> dev, NSString *metallibPath) {
     printf("\n=== Lines from behind the camera ===\n");
@@ -1208,9 +1258,10 @@ int main(int argc, const char **argv) {
         int rc11 = run_parallel_encoder_test(dev, [NSString stringWithUTF8String:argv[2]]);
         int rc12 = run_patches_test(dev, [NSString stringWithUTF8String:argv[2]]);
         int rc13 = run_pipeline_calls_test(dev, [NSString stringWithUTF8String:argv[2]]);
+        int rc14 = run_function_test(dev, [NSString stringWithUTF8String:argv[2]]);
         // (the comparison with the Mac's own GPU is not this device's business under the sandbox)
         int rc2 = noWrite ? 0 : run_coreimage_blur_test(dev);
         return (rc1 == 0 && rc2 == 0 && rc3 == 0 && rc4 == 0 && rc5 == 0 && rc6 == 0 && rc7 == 0 && rc8 == 0 && rc9 == 0 && rc10 == 0 && rc11 == 0 &&
-                rc12 == 0 && rc13 == 0) ? 0 : 1;
+                rc12 == 0 && rc13 == 0 && rc14 == 0) ? 0 : 1;
     }
 }
