@@ -188,7 +188,7 @@ module_param(hostdisk, charp, 0444);
 module_param(hostdisk_rw, int, 0444);
 static void *hd_file; static fki_u64 hd_size;
 /*
- * fki's byte channels (fki.h: /dev/xnu-chan0, /dev/xnu-chan1 on the host). Channel 0 is this module's: what a host
+ * fki's byte channels (fki.h: /dev/xnu-chan0 to /dev/xnu-chan2 on the host). Channel 0 is this module's: what a host
  * process writes to it is typed into XNU's /dev/console (LINUX64_CALL_CONSOLE_READ). The others are XNU's to open
  * (LINUX64_CALL_CHAN); xnu_chans has a bit for each one it has open. XNU opens and closes its channels one at a
  * time (bsd/kern/linux64_host.c), so the bits change one at a time.

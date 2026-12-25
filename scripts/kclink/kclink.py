@@ -356,9 +356,8 @@ def main():
     kept_syms = {}
     native_linked = {}
 
-    def base_vtable(spec):
-        """The address of the spec's `vtable` superclass's vtable, in the kept or already-linked native kext that has it."""
-        vt = spec['vtable']
+    def base_vtable(spec, vt):
+        """The address of a `vtable` entry's superclass's vtable, in the kept or already-linked native kext that has it."""
         name = f'__ZTV{len(vt["base"])}{vt["base"]}'
         if vt['base_kext'] in keep:
             if vt['base_kext'] not in kept_syms:
@@ -395,24 +394,22 @@ def main():
     natives = {}
     linked = []
     for spec, kx in specs:
-        inherited = None
-        if spec.get('vtable'):
-            bvt = base_vtable(spec)
-            inherited = lambda j, bvt=bvt: slot(bvt, j)     # noqa: E731
-        try:
-            r = kx.link(resolve, inherited)
-        except kextld.LinkError as e:
-            fail(str(e))
-        if spec.get('vtable'):
-            # the slots this kext does not override must be its superclass's: a header that does not match the
-            # superclass the collection has shows here
-            vt, nvt = spec['vtable'], kx.vtable()
+        vts = kx.vtable_specs()
+        bvts = [base_vtable(spec, vt) for vt in vts]
+        for vt, bvt in zip(vts, bvts):
             # the spec's slot count is the superclass's own in this collection: a superclass that gained virtual methods
             # (macOS 27.3's IOMobileFramebuffer is larger) has slots the check below would not look at
             real = max((j for j in range(bvt[1]) if slot(bvt, j) is not None), default=-1) + 1
             if vt['slots'] != real:
                 fail(f'{spec["bundle"]}: the spec says {vt["base"]}\'s vtable has {vt["slots"]} slots, this collection\'s has {real}')
-            own = [(kx.segs[s]['addr'], kx.segs[s]['addr'] + kx.segs[s]['size']) for s in kx.segs if kx.segs[s]['size']]
+        try:
+            r = kx.link(resolve, lambda k, j: slot(bvts[k], j))
+        except kextld.LinkError as e:
+            fail(str(e))
+        own = [(kx.segs[s]['addr'], kx.segs[s]['addr'] + kx.segs[s]['size']) for s in kx.segs if kx.segs[s]['size']]
+        for vt, bvt, nvt in zip(vts, bvts, kx.vtables()):
+            # the slots this kext does not override must be its superclass's: a header that does not match the
+            # superclass the collection has shows here
             bad = []
             for j in range(vt['slots']):
                 if j in vt.get('ignore_slots', []):

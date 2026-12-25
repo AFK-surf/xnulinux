@@ -107,6 +107,31 @@ class Natives(unittest.TestCase):
         self.assertIn("the spec says Base's vtable has 1 slots, this collection's has 2",
                       self.refused('--native', self.w.native(SPEC_ONE, [base_o]), self.w.native(few_spec, [sub_o])))
 
+    def test_two_vtable_classes_in_one_kext(self):
+        """A kext with two classes whose superclasses are in another kext: each takes its own superclass's slots."""
+        base_o = Object()
+        base_o.define('_one_start', base_o.text(RET))
+        base_o.define('_one_stop', base_o.text(RET))
+        privs = [base_o.define(f'_priv{i}', base_o.text(RET), ext=False) for i in range(2)]
+        bvt = base_o.section('__DATA_CONST', '__const', bytes(48), 3)
+        base_o.define('__ZTV1A', bvt, 0)
+        base_o.pointer(bvt, 16, privs[0])
+        base_o.define('__ZTV1B', bvt, 24)
+        base_o.pointer(bvt, 40, privs[1])
+        sub_o = Object()
+        sub_o.define('_two_start', sub_o.text(RET))
+        sub_o.define('_two_stop', sub_o.text(RET))
+        svt = sub_o.section('__DATA_CONST', '__const', bytes(48), 3)    # SubB's vtable right after SubA's one slot
+        sub_o.define('__ZTV4SubA', svt, 0)
+        sub_o.pointer(svt, 16, sub_o.undefined('_a_private_slot'))
+        sub_o.define('__ZTV4SubB', svt, 24)
+        sub_o.pointer(svt, 40, sub_o.undefined('_b_private_slot'))
+        spec = dict(SPEC_TWO, vtable=[{'class': 'SubA', 'base': 'A', 'base_kext': ONE, 'slots': 1},
+                                      {'class': 'SubB', 'base': 'B', 'base_kext': ONE, 'slots': 1}])
+        kc = self.linked('--native', self.w.native(SPEC_ONE, [base_o]), self.w.native(spec, [sub_o]))
+        self.assertEqual(kc.pointer(kc.natives['__ZTV4SubA'] + 16)[0], kc.natives['_priv0'])
+        self.assertEqual(kc.pointer(kc.natives['__ZTV4SubB'] + 16)[0], kc.natives['_priv1'])
+
     def test_auth_ptr_and_refgrps_preserve_pac_fixups(self):
         """(__DATA, __auth_ptr) and (__DATA_CONST, __auth_ptr) land in __DATA_CONST,__auth_ptr with full PAC fixup
         metadata (key, diversity, addrDiv, addend) and ADRP+LDR loads from them resolve to the relocated slot;

@@ -24,3 +24,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libdrm-dev libvulkan-dev
           make -C tools/hosted/xnu-vt CFLAGS='-O2 -Werror'
+  xnu-usb:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build xnu-usb
+        run: make -C tools/hosted/xnu-usb

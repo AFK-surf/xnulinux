@@ -122,7 +122,7 @@ Apple's installer (`tart` or another Virtualization.framework installer).
    /opt/xnulinux/kit/scripts/apple-kc/link.sh /opt/xnulinux/kit
    ```
    It downloads only `kernelcache.release.vma2` from Apple's macOS 27.3 IPSW (HTTP range requests, about 81 MB, not the
-   whole IPSW) and checks its sha256 against `kit.json`. It then links the Apple kexts the kit names (31, 72 with their dependencies) with our kernel
+   whole IPSW) and checks its sha256 against `kit.json`. It then links the Apple kexts the kit names (44, 85 with their dependencies) with our kernel
    and kexts using `scripts/kclink`, and installs the result as `/lib/firmware/xnu/kc-apple.bin`. The adjacent
    `kc-apple.bin.corecrypto.sha256` holds the SHA-256 of corecrypto's loaded segments before EL0 instruction patching.
    On a pure EL0 host, the operator can pass that value explicitly as the `el0_fips_sha256` module parameter for

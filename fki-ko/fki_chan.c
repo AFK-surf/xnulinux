@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Byte channels between the foreign kernel and Linux user processes (fki.h): /dev/xnu-chan0, /dev/xnu-chan1.
+ * Byte channels between the foreign kernel and Linux user processes (fki.h): /dev/xnu-chan0 to /dev/xnu-chan2.
  *
  * A channel is two rings of bytes, one each way, each with one producer and one consumer. A ring's head is its
  * producer's to move and its tail its consumer's, so neither side waits for the other to move bytes: the foreign
