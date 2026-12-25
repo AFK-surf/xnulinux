@@ -12,6 +12,7 @@ crate-type = ["cdylib", "staticlib"]
 metal2vulkan = { path = "../metal2vulkan/crates/metal2vulkan", features = ["ash"] }
 metal2vulkan-runtime = { path = "../metal2vulkan/crates/metal2vulkan-runtime" }
 libc = "0.2"
+serde_json = "1"
 
 [profile.release]
 opt-level = 3

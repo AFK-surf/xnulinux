@@ -35,6 +35,8 @@ use std::ptr::NonNull;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+mod reflection;
+
 thread_local! {
     static LAST_ERR: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }

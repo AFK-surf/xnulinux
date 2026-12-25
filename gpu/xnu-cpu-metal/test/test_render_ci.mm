@@ -745,6 +745,56 @@ static int run_array_reference_test(id<MTLDevice> dev, NSString *metallibPath) {
     return ok ? 0 : 1;
 }
 
+// A pipeline says what its functions bind. Blender binds nothing else.
+static int run_reflection_test(id<MTLDevice> dev, NSString *metallibPath) {
+    printf("\n=== Reflection ===\n");
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:metallibPath] error:&err];
+    NSMutableString *got = [NSMutableString string];
+    void (^tell)(NSString *, NSArray *) = ^(NSString *stage, NSArray<id<MTLBinding>> *bindings) {
+        for (id<MTLBinding> b in bindings) {
+            [got appendFormat:@"%@ %@ %lu@%lu access %lu%s%s", stage, b.name, (unsigned long)b.type, (unsigned long)b.index,
+                              (unsigned long)b.access, b.isUsed ? "" : " unused", b.isArgument ? "" : " descriptor"];
+            if ([b conformsToProtocol:@protocol(MTLBufferBinding)]) {
+                id<MTLBufferBinding> m = (id<MTLBufferBinding>)b;
+                [got appendFormat:@" size %lu align %lu", (unsigned long)m.bufferDataSize, (unsigned long)m.bufferAlignment];
+                for (MTLStructMember *e in m.bufferStructType.members)
+                    [got appendFormat:@" %@+%lu:%lu", e.name, (unsigned long)e.offset, (unsigned long)e.dataType];
+            }
+            if ([b conformsToProtocol:@protocol(MTLTextureBinding)])
+                [got appendFormat:@" texture %lu", (unsigned long)((id<MTLTextureBinding>)b).textureType];
+            [got appendString:@"\n"];
+        }
+    };
+    MTLComputePipelineReflection *cr = nil;
+    MTLRenderPipelineReflection *rr = nil, *none = nil;
+    [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"array_reference"]
+                                     options:MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo reflection:&cr error:&err];
+    tell(@"kernel", cr.bindings);
+    MTLRenderPipelineDescriptor *rpd = [MTLRenderPipelineDescriptor new];
+    rpd.vertexFunction = [lib newFunctionWithName:@"tri_vertex"];
+    rpd.fragmentFunction = [lib newFunctionWithName:@"tri_fragment_texture"];
+    rpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    [dev newRenderPipelineStateWithDescriptor:rpd options:MTLPipelineOptionBindingInfo reflection:&rr error:&err];
+    tell(@"vertex", rr.vertexBindings);
+    tell(@"fragment", rr.fragmentBindings);
+    [dev newRenderPipelineStateWithDescriptor:rpd options:MTLPipelineOptionNone reflection:&none error:&err];
+    NSString *item = @"position+0:%d color+16:%d size+32:%d offset+40:%d flags+44:%d";
+    item = [NSString stringWithFormat:item, (int)MTLDataTypeInt4, (int)MTLDataTypeFloat4, (int)MTLDataTypeInt2, (int)MTLDataTypeInt,
+                                            (int)MTLDataTypeUInt];
+    NSString *want = [NSString stringWithFormat:@"kernel items 0@0 access 0 size 48 align 16 %@\nkernel four 0@1 access 0 size 48 align 16 %@\n"
+                                                 "kernel out 0@2 access 1 size 4 align 4\n"
+                                                 "fragment t 2@0 access 0 texture 2\nfragment s 3@0 access 0\n", item, item];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    bool ok = [got isEqualToString:want] && !none && cr.arguments.count == 3 && cr.arguments[0].isActive &&
+              [cr.arguments[2] isKindOfClass:[MTLArgument class]] && rr.fragmentArguments.count == 2;
+#pragma clang diagnostic pop
+    printf("%sReflection verdict: %s\n", got.UTF8String, ok ? "PASS" : "FAIL");
+    if (!ok) printf("wanted:\n%s", want.UTF8String);
+    return ok ? 0 : 1;
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
         if (argc < 3) {
@@ -787,8 +837,9 @@ int main(int argc, const char **argv) {
         int rc3 = run_browser_pass_test(dev, [NSString stringWithUTF8String:argv[2]]);
         int rc4 = run_barycentric_test(dev, [NSString stringWithUTF8String:argv[2]]);
         int rc5 = run_array_reference_test(dev, [NSString stringWithUTF8String:argv[2]]);
+        int rc6 = run_reflection_test(dev, [NSString stringWithUTF8String:argv[2]]);
         // (the comparison with the Mac's own GPU is not this device's business under the sandbox)
         int rc2 = noWrite ? 0 : run_coreimage_blur_test(dev);
-        return (rc1 == 0 && rc2 == 0 && rc3 == 0 && rc4 == 0 && rc5 == 0) ? 0 : 1;
+        return (rc1 == 0 && rc2 == 0 && rc3 == 0 && rc4 == 0 && rc5 == 0 && rc6 == 0) ? 0 : 1;
     }
 }

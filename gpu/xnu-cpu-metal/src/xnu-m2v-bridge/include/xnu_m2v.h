@@ -290,6 +290,11 @@ Xm2vComputePipeline *xm2v_compute_pipeline_new_with_linked(Xm2vDevice *dev, Xm2v
                                                            Xm2vFunction *const *linked_fns, uint32_t linked_count,
                                                            Xm2vFunction *const *private_fns, uint32_t private_count);
 void xm2v_compute_pipeline_release(Xm2vComputePipeline *pso);
+/* What the functions bind, as JSON whose keys are Metal's property names (src/reflection.rs); NULL where it is not known.
+ * The caller gives it back to xm2v_string_release. */
+char *xm2v_compute_pipeline_reflection(const Xm2vComputePipeline *pso);
+char *xm2v_render_pipeline_reflection(const Xm2vRenderPipeline *pso);
+void xm2v_string_release(char *s);
 uint64_t xm2v_compute_pipeline_max_threads(const Xm2vComputePipeline *pso);
 uint64_t xm2v_compute_pipeline_thread_width(const Xm2vComputePipeline *pso);
 uint64_t xm2v_compute_pipeline_static_tg_mem(const Xm2vComputePipeline *pso);

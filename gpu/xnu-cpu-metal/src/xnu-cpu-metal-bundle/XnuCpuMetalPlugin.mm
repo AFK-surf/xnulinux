@@ -58,6 +58,8 @@
 
 static bool xcmTraceOn() { static bool on = getenv("XNU_CPU_METAL_TRACE") != nullptr; return on; }
 
+#include "XnuCpuMetalReflection.h"
+
 static NSError *xcmError(NSString *domain, NSInteger code, const char *fallback) {
     const char *msg = xm2v_last_error();
     NSString *desc = (msg && msg[0]) ? [NSString stringWithUTF8String:msg]
@@ -3499,9 +3501,15 @@ static id xcmDev_newComputePSO(id self, SEL, id<MTLFunction> fn, NSError **error
     }
     return [[XcmComputePipeline alloc] initWithHandle:pso device:self];
 }
-static id xcmDev_newComputePSOOpts(id self, SEL, id<MTLFunction> fn, MTLPipelineOption, MTLComputePipelineReflection **refl, NSError **error) {
-    if (refl) *refl = nil;
-    return xcmDev_newComputePSO(self, nullptr, fn, error);
+static void xcmComputeReflection(id pso, MTLPipelineOption opts, MTLComputePipelineReflection **refl) {
+    if (!refl) return;
+    *refl = pso && xcmWantsReflection(opts)
+        ? xcmReflection([XcmComputeReflection class], xm2v_compute_pipeline_reflection(((XcmComputePipeline *)pso)->_handle)) : nil;
+}
+static id xcmDev_newComputePSOOpts(id self, SEL, id<MTLFunction> fn, MTLPipelineOption opts, MTLComputePipelineReflection **refl, NSError **error) {
+    id pso = xcmDev_newComputePSO(self, nullptr, fn, error);
+    xcmComputeReflection(pso, opts, refl);
+    return pso;
 }
 static void xcmCollectLinkedFunctions(MTLLinkedFunctions *linked,
                                       std::vector<Xm2vFunction *> &pubOut,
@@ -3519,7 +3527,6 @@ static void xcmCollectLinkedFunctions(MTLLinkedFunctions *linked,
 }
 
 static id xcmDev_newComputePSODesc(id self, SEL, MTLComputePipelineDescriptor *desc, MTLPipelineOption opts, MTLComputePipelineReflection **refl, NSError **error) {
-    (void)opts;
     if (refl) *refl = nil;
     if (!gXm2vDevice || !desc || ![desc.computeFunction isKindOfClass:[XcmFunction class]] || !((XcmFunction *)desc.computeFunction)->_handle) {
         if (error) *error = xcmError(MTLLibraryErrorDomain, MTLLibraryErrorInternal, "Invalid compute pipeline descriptor");
@@ -3550,7 +3557,9 @@ static id xcmDev_newComputePSODesc(id self, SEL, MTLComputePipelineDescriptor *d
         if (error) *error = xcmError(MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure, "Compute PSO failed");
         return nil;
     }
-    return [[XcmComputePipeline alloc] initWithHandle:pso device:self];
+    id made = [[XcmComputePipeline alloc] initWithHandle:pso device:self];
+    xcmComputeReflection(made, opts, refl);
+    return made;
 }
 static void xcmDev_newComputePSOAsync(id self, SEL, id<MTLFunction> fn, void (^handler)(id<MTLComputePipelineState>, NSError *)) {
     NSError *err = nil;
@@ -3769,9 +3778,11 @@ static id xcmDev_newRenderPSO(id self, SEL, MTLRenderPipelineDescriptor *desc, N
     }
     return rp;
 }
-static id xcmDev_newRenderPSOOpts(id self, SEL, MTLRenderPipelineDescriptor *desc, MTLPipelineOption, MTLRenderPipelineReflection **refl, NSError **error) {
-    if (refl) *refl = nil;
-    return xcmDev_newRenderPSO(self, nullptr, desc, error);
+static id xcmDev_newRenderPSOOpts(id self, SEL, MTLRenderPipelineDescriptor *desc, MTLPipelineOption opts, MTLRenderPipelineReflection **refl, NSError **error) {
+    id pso = xcmDev_newRenderPSO(self, nullptr, desc, error);
+    if (refl) *refl = pso && xcmWantsReflection(opts)
+        ? xcmReflection([XcmRenderReflection class], xm2v_render_pipeline_reflection(((XcmRenderPipeline *)pso)->_handle)) : nil;
+    return pso;
 }
 static id xcmDev_newSampler(id self, SEL, MTLSamplerDescriptor *desc) {
     if (!gXm2vDevice || !desc) return nil;
