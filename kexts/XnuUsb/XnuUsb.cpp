@@ -112,6 +112,7 @@ public:
     struct Pend { uint32_t seq; IOMemoryDescriptor *md; uint64_t offset, length; };
     IOLock *fLock;
     uint32_t fSel, fSeq;
+    bool fCopying;
     Pend fIn[kRing], fOut[kRing];
     uint32_t fInHead, fInTail, fOutHead, fOutTail;
     VHCIMessage fEvents[kRing], fCurrent;
@@ -138,6 +139,7 @@ class XnuUsbHC : public AppleUSBVHCI {
 public:
     XnuUsbEventQueue *fEvents[5];
     bool start(IOService *provider) override;
+    void free() override;
     void processInterrupts(AppleUSBVHCI::tInterruptMask, bool) override;
     void fire();
     AppleUSBVHCIMessageQueue* createMessageQueue(AppleUSBVHCI::tQueueIndex) override;
@@ -227,6 +229,7 @@ bool XnuUsbBufferQueue::init()
         return false;
     fLock = IOLockAlloc();
     fSeq = fInHead = fInTail = fOutHead = fOutTail = fEventHead = fEventTail = 0;
+    fCopying = false;
     fAction = nullptr;
     fOwner = nullptr;
     fContext = nullptr;
@@ -273,6 +276,8 @@ void XnuUsbBufferQueue::drop()
     IOMemoryDescriptor *mds[kRing];
     unsigned n = 0;
     IOLockLock(fLock);
+    while (fCopying)   // done() is writing into a buffer its owner takes back when this returns
+        IOLockSleep(fLock, &fCopying, THREAD_UNINT);
     while (fInHead != fInTail)
         mds[n++] = fIn[fInHead++ % kRing].md;
     fOutHead = fOutTail;
@@ -294,14 +299,17 @@ IOReturn XnuUsbBufferQueue::transferBuffer(IOMemoryDescriptor *md, unsigned long
     }
     Xfer x = { fSel, ++fSeq, static_cast<uint32_t>(length), 0 };
     XU_DBG("%#x: %s %llu seq %u\n", fSel, out ? "out" : "in", length, x.seq);
-    (out ? fOut : fIn)[tail++ % kRing] = { x.seq, out ? nullptr : md, offset, length };
-    if (!out && md)
-        md->retain();
+    bool sent = out ? linkSend(kOutData, 0, &x, sizeof(x), md, offset, md ? length : 0) : linkSend(kInWant, 0, &x, sizeof(x));
+    if (sent) {
+        (out ? fOut : fIn)[tail++ % kRing] = { x.seq, out ? nullptr : md, offset, length };
+        if (!out && md)
+            md->retain();
+    }
     IOLockUnlock(fLock);
-    if (out ? linkSend(kOutData, 0, &x, sizeof(x), md, offset, md ? length : 0) : linkSend(kInWant, 0, &x, sizeof(x)))
+    if (sent)
         return kIOReturnSuccess;
     XU_LOG("%#x: no room or no peer for %s %llu\n", fSel, out ? "out" : "in", length);
-    return kIOReturnSuccess;   // it stays pending: the endpoint's cancel takes it
+    return kIOReturnNoResources;
 }
 
 void XnuUsbBufferQueue::done(bool in, const Xfer *x, const uint8_t *data, size_t length)
@@ -319,6 +327,7 @@ void XnuUsbBufferQueue::done(bool in, const Xfer *x, const uint8_t *data, size_t
         if (bytes > p->length)
             bytes = p->length;
         head++;
+        fCopying = true;
     }
     IOLockUnlock(fLock);
     XU_DBG("%#x: %s done seq %u status %u bytes %llu%s\n", fSel, in ? "in" : "out", x->seq, x->a, bytes, found ? "" : " (not pending)");
@@ -332,6 +341,8 @@ void XnuUsbBufferQueue::done(bool in, const Xfer *x, const uint8_t *data, size_t
     IOLockLock(fLock);
     if (fEventTail - fEventHead < kRing)
         fEvents[fEventTail++ % kRing] = { 0x1006, static_cast<uint16_t>(x->a), fSel, bytes };
+    fCopying = false;
+    IOLockWakeup(fLock, &fCopying, false);
     IOLockUnlock(fLock);
 }
 
@@ -389,21 +400,45 @@ void XnuUsbBufferQueue::pump()
         owner->release();
 }
 
-// the controller
+// the controller; gLink.hc is read and retained under the table's lock
+static void linkSetHC(XnuUsbHC *hc)
+{
+    IOLockLock(gLink.tableLock);
+    gLink.hc = hc;
+    IOLockUnlock(gLink.tableLock);
+}
+
+static XnuUsbHC *linkCopyHC(bool take = false)
+{
+    IOLockLock(gLink.tableLock);
+    XnuUsbHC *hc = gLink.hc;
+    if (hc)
+        hc->retain();
+    if (take)
+        gLink.hc = nullptr;
+    IOLockUnlock(gLink.tableLock);
+    return hc;
+}
+
 bool XnuUsbHC::start(IOService *provider)
 {
-    for (auto &e : fEvents)
-        e = nullptr;
     *reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(this) + 0x504) |= 5;   // as AppleUSBVHCIRSM::start
-    gLink.hc = this;   // the replies to what start() sends come through it
+    linkSetHC(this);   // the replies to what start() sends come through it
     if (!AppleUSBVHCI::start(provider)) {
         XU_LOG("the controller did not start\n");
-        gLink.hc = nullptr;
+        linkSetHC(nullptr);
         return false;
     }
     registerService(0);
     XU_LOG("controller started\n");
     return true;
+}
+
+void XnuUsbHC::free()
+{
+    for (auto &e : fEvents)
+        OSSafeReleaseNULL(e);
+    AppleUSBVHCI::free();
 }
 
 void XnuUsbHC::fire()
@@ -504,13 +539,13 @@ void XnuUsb::chanEvent(void *)
 
 void XnuUsb::frame(const Frame *f, const uint8_t *body)
 {
-    XnuUsbHC *hc = gLink.hc;
+    XnuUsbHC *hc = linkCopyHC();
     if (f->kind == kHello) {
         XU_LOG("the device side says hello\n");
         IOLockLock(gLink.txLock);
         gLink.peer = true;
         IOLockUnlock(gLink.txLock);
-        if (!gLink.hc)
+        if (!hc)
             registerService(0);
     } else if (f->kind == kMsg && f->length == sizeof(VHCIMessage) && f->queue < 5 && hc && hc->fEvents[f->queue]) {
         VHCIMessage m;
@@ -544,6 +579,7 @@ void XnuUsb::frame(const Frame *f, const uint8_t *body)
     } else {
         XU_LOG("frame kind %u queue %u length %u not taken\n", f->kind, f->queue, f->length);
     }
+    OSSafeReleaseNULL(hc);
 }
 
 void XnuUsb::linkThread(void *arg, wait_result_t)
@@ -591,9 +627,7 @@ void XnuUsb::linkThread(void *arg, wait_result_t)
             IOLockUnlock(gLink.txLock);
             gLink.rxLength = 0;
             linux64_chan_close(kChan);
-            if (XnuUsbHC *hc = gLink.hc) {   // its commands fail from here on: a new one comes with the next hello
-                hc->retain();
-                gLink.hc = nullptr;
+            if (XnuUsbHC *hc = linkCopyHC(true)) {   // its commands fail from here on: a new one comes with the next hello
                 hc->terminate(kIOServiceRequired | kIOServiceSynchronous);
                 hc->release();
                 XnuUsbBufferQueue *left[64];

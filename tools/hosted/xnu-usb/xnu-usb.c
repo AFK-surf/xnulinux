@@ -27,7 +27,7 @@ enum { P_OVERCURRENT = 1 << 1, P_CONNECTED = 1 << 2, P_RESET = 1 << 3, P_ENABLED
 
 struct ep { int open, type, maxpkt, state, stalled; uint32_t room; };	// by endpoint address
 static struct ep eps[256];
-struct pend { struct usbdevfs_urb urb; uint32_t sel, seq; int in, ctl, dead, retried; struct pend *next, **prev; };
+struct pend { struct usbdevfs_urb urb; uint32_t sel, seq; int in, ctl, dead, retried, fin; struct pend *next, **prev; };
 static struct pend *pending;
 static int dev = -1, chan = -1, devnum, verbose;
 static const char *name;
@@ -117,6 +117,8 @@ static int try_open_dev(void)	// a device other than the last one, on the bus an
 {
 	char path[64];
 	if (sysnum("devnum") <= 0 || sysnum("devnum") == devnum || sysnum("bConfigurationValue") <= 0) return 0;
+	// the controller is a high-speed one: a SuperSpeed device's descriptors are not valid on it
+	if (sysnum("speed") > 480) { devnum = sysnum("devnum"); say("%s is on a %d Mbit/s link: not taken (480 at most)", name, sysnum("speed")); return 0; }
 	usleep(300000);	// the host's own drivers bind first; they are then disconnected
 	devnum = sysnum("devnum");
 	snprintf(path, sizeof path, "/dev/bus/usb/%03d/%03d", sysnum("busnum"), devnum);
@@ -195,8 +197,10 @@ static void command(const struct msg *m)
 	case 0x0011: case 0x0012: case 0x0013: case 0x0015: reply(m, ST_OK, 0); break;
 	case 0x0014: {
 		discard(-1);
+		release_all();	// a reset with interfaces claimed gives them back to Linux's drivers
 		int r = ioctl(dev, USBDEVFS_RESET, 0) ? errno : 0;
 		say("port reset: %s", r ? strerror(r) : "done");
+		claim_all();
 		if (!r) portstatus |= P_ENABLED;
 		reply(m, r ? ST_ERR : ST_OK, 0);
 		break;
@@ -281,6 +285,27 @@ static void take(const struct frame *f, uint8_t *body)
 	}
 }
 
+static void drop(struct pend *p)
+{
+	*p->prev = p->next; if (p->next) p->next->prev = p->prev;
+	free(p->urb.buffer); free(p);
+}
+// an endpoint's completions go in the order of its requests: a retried one is behind those submitted after it
+static void deliver(int ep)
+{
+	for (;;) {
+		struct pend *o = 0;
+		for (struct pend *p = pending; p; p = p->next)
+			if (!p->ctl && !p->dead && p->sel == sel(ep) && (!o || (int32_t)(p->seq - o->seq) < 0)) o = p;
+		if (!o || !o->fin) return;
+		struct usbdevfs_urb *u = &o->urb;
+		struct xfer d = { o->sel, o->seq, vstatus(u->status), u->actual_length };
+		if (verbose) say("%s %02x done status %d len %d of %d", o->in ? "in" : "out", ep, u->status, u->actual_length, u->buffer_length);
+		if (o->in) wr(K_INDATA, 0, &d, sizeof d, u->buffer, u->actual_length);
+		else { wr(K_OUTDONE, 0, &d, sizeof d, 0, 0); if (eps[ep].state == 0 && !eps[ep].room) rxd(ep, OUT_CAPACITY); }
+		drop(o);
+	}
+}
 static void reap(void)
 {
 	struct usbdevfs_urb *u;
@@ -309,13 +334,11 @@ static void reap(void)
 				} else { u->status = 0; eps[ep].stalled = 2; }
 			}
 			if (eps[ep].stalled) eps[ep].stalled--;
-			struct xfer d = { p->sel, p->seq, vstatus(u->status), u->actual_length };
-			if (verbose) say("%s %02x done status %d len %d of %d", p->in ? "in" : "out", ep, u->status, u->actual_length, u->buffer_length);
-			if (p->in) wr(K_INDATA, 0, &d, sizeof d, u->buffer, u->actual_length);
-			else { wr(K_OUTDONE, 0, &d, sizeof d, 0, 0); if (eps[ep].state == 0 && !eps[ep].room) rxd(ep, OUT_CAPACITY); }
+			p->fin = 1;
+			deliver(ep);
+			continue;
 		}
-		*p->prev = p->next; if (p->next) p->next->prev = p->prev;
-		free(u->buffer); free(p);
+		drop(p);
 	}
 }
 static void gone(void)

@@ -20,11 +20,13 @@ does:
     sudo tools/hosted/xnu-usb/xnu-usb 1-1
 
 The device appears in the hosted system when the program starts, leaves when it ends, and comes back when it is
-plugged in again at the same port.
+plugged in again at the same port. Eject its volumes in the hosted system before ending the program. Linux's own
+drivers do not get the device back when the program ends: they bind again when it is plugged in again.
 
 ## What it does not do
 
-- One device at a time, enumerated at high speed whatever the link to the host is.
+- One device at a time, on a link of 480 Mbit/s at most: the controller is a high-speed one, and the program does
+  not take a device on a SuperSpeed link.
 - No isochronous endpoints.
 - A bulk endpoint's stall is not shown to the hosted system: the program clears the halt and ends the transfer short,
   which is what a mass-storage driver expects and not what every class does.
