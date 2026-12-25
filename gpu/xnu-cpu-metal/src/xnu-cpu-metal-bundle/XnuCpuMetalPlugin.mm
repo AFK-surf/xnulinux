@@ -3624,6 +3624,9 @@ static id xcmDev_newRenderPSO(id self, SEL, MTLRenderPipelineDescriptor *desc, N
             }
         }
     }
+    // Metal makes nothing of a descriptor without attributes ([MTLVertexDescriptor newSerializedDescriptor] is nil), and
+    // metal2vulkan refuses a layout that no attribute names. Blender sets one for a shader that reads its vertices itself.
+    if (vattrs.empty()) vlayouts.clear();
     rd.vertex_attributes = vattrs.empty() ? nullptr : vattrs.data();
     rd.vertex_attribute_count = (uint32_t)vattrs.size();
     rd.vertex_layouts = vlayouts.empty() ? nullptr : vlayouts.data();

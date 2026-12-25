@@ -36,6 +36,7 @@ static int run_render_pass_test(id<MTLDevice> dev, NSString *triMetallibPath) {
     MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
     rpd.vertexFunction = vfn;
     rpd.fragmentFunction = ffn;
+    rpd.vertexDescriptor.layouts[0].stride = 16; // no attribute names it: Metal takes no notice of it
     rpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
     id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:rpd error:&err];
     if (!pso) {
