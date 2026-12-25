@@ -75,6 +75,9 @@ int macho_load(struct xnu_image *img, const void *file, unsigned long size, unsi
 				return -ENOEXEC;
 			if (s->vmaddr < img->vmlow) img->vmlow = s->vmaddr;
 			if (s->vmaddr + s->vmsize > img->vmhigh) img->vmhigh = s->vmaddr + s->vmsize;
+			if (mh->filetype == MH_FILESET && s->fileoff == 0 &&
+			    s->filesize >= sizeof(*mh) + (u64_t)mh->sizeofcmds)
+				img->collection_mh = s->vmaddr;
 			const struct sect64 *sc = (const void *)(s + 1);
 			for (u32_t i = 0; i < s->nsects; i++)
 				if (!x_strncmp(sc[i].sectname, "__thread_starts", 16)) {

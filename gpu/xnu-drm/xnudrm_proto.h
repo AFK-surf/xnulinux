@@ -18,6 +18,11 @@
 /* status is a Linux errno; the ones a client tests by value (macOS numbers some differently: ETIME is 101 there) */
 #define XNUDRM_ETIME 62
 
+/* XNUDRM_MAP reply arg1. Zero retains the virtio-gpu mapping convention. */
+#define XNUDRM_CACHE_CACHED 1
+#define XNUDRM_CACHE_UNCACHED 2
+#define XNUDRM_CACHE_WC 3
+
 enum xnudrm_op {
 	XNUDRM_OPEN = 1,	/* -> client (a new DRM file on the render node); arg0 = XNUDRM_VERSION */
 	XNUDRM_CLOSE,		/* client: closes the file, its mappings and fences */
