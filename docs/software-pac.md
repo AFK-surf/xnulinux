@@ -9,6 +9,8 @@ there after about two minutes; the first login takes about twenty, most of it fo
 
 ![Chess on the same host, drawn by the CPU](images/software-pac-chess.jpg)
 
+![Blender 5.3 on the same host, drawn by the CPU](images/software-pac-blender.jpg)
+
 macOS itself still reports `hw.optional.arm.FEAT_PAuth: 1`.
 
 Pointers stay unsigned everywhere, so **this mode has none of arm64e's protection** against forged pointers. Do not run
