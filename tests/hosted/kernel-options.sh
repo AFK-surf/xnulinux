@@ -1,12 +1,12 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 # What macOS expects of its kernel's configuration (xnu-patches/0037): paths by file number, the commpage's queue
-# functions, extended attributes on a FAT volume, the null file system. In the hosted macOS, as root, with the Command
-# Line Tools:
+# functions, extended attributes on a FAT volume, the null file system, and no jetsam, whose sysctl a Mac has not. In the
+# hosted macOS, as root, with the Command Line Tools:
 #
 #   sh kernel-options.sh
 #
-# Exit status 1: one is missing.
+# Exit status 1: one is not as macOS expects it.
 set -eu
 dir=$(mktemp -d /private/tmp/kernel-options.XXXXXX)
 disk=
@@ -67,4 +67,5 @@ check "/.vol paths" volfs
 check "OSAtomicFifoEnqueue and OSAtomicFifoDequeue" "$dir/fifo"
 check "extended attributes on FAT" fat
 check "nullfs" sh -c 'lsvfs | grep -q "^nullfs "'
+check "no jetsam" sh -c '! sysctl kern.memorystatus_available_pages > /dev/null 2>&1'
 exit $fail
