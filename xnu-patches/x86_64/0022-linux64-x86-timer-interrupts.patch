@@ -1,0 +1,443 @@
+diff --git a/osfmk/i386/cpu_data.h b/osfmk/i386/cpu_data.h
+index cb6f7a1..54d59c7 100644
+--- a/osfmk/i386/cpu_data.h
++++ b/osfmk/i386/cpu_data.h
+@@ -331,6 +331,9 @@ typedef struct cpu_data {
+ 	uint64_t                tsc_sync_delta;
+ #endif
+ 	uint32_t                cpu_soft_apic_lvt_timer;
++#if defined(LINUX64)
++	uint32_t                cpu_linux64_vint;	/* virtual interrupt-enable flag (hardware IF stays 0) */
++#endif
+ #if CONFIG_KCOV
+ 	kcov_cpu_data_t         cpu_kcov_data;
+ #endif
+diff --git a/osfmk/i386/genassym.c b/osfmk/i386/genassym.c
+index 69af6f8..26dc4a3 100644
+--- a/osfmk/i386/genassym.c
++++ b/osfmk/i386/genassym.c
+@@ -302,6 +302,10 @@ main(
+ 	    offsetof(cpu_data_t, cpu_hibernate));
+ 	DECLARE("CPU_INTERRUPT_LEVEL",
+ 	    offsetof(cpu_data_t, cpu_interrupt_level));
++#if defined(LINUX64)
++	DECLARE("CPU_LINUX64_VINT",
++	    offsetof(cpu_data_t, cpu_linux64_vint));
++#endif
+ 	DECLARE("CPU_NEED_SEGCHK",
+ 	    offsetof(cpu_data_t, cpu_curthread_do_segchk));
+ 	DECLARE("MTHR_SEGCHK", MTHR_SEGCHK);
+diff --git a/osfmk/i386/i386_lock.s b/osfmk/i386/i386_lock.s
+index 04b0a09..3da2756 100644
+--- a/osfmk/i386/i386_lock.s
++++ b/osfmk/i386/i386_lock.s
+@@ -70,10 +70,11 @@
+ #if defined(LINUX64)
+ /*
+  * Hosted by xnu.ko: Linux owns the IDT (software int $255 would enter Linux's spurious/reserved handler instead of
+- * XNU's). Take AST_URGENT directly with interrupts off while preserving all caller-saved registers and flags.
++ * XNU's), and hardware IF stays 0 throughout Ring 0. Check the virtual interrupt-enable flag cpu_linux64_vint,
++ * clear it for ast_taken_kernel(), and restore it (reloading CPU_DATA in case the thread switched CPUs).
+  */
+ #define LINUX64_PREEMPT_ENABLE_TRAP			\
+-	cli					;	\
++	movl	$0, PERCPU(CPU_LINUX64_VINT)	;	\
+ 	pushq	%rbp				;	\
+ 	movq	%rsp, %rbp			;	\
+ 	pushq	%rax				;	\
+@@ -87,6 +88,8 @@
+ 	pushq	%r11				;	\
+ 	andq	$-16, %rsp			;	\
+ 	call	EXT(ast_taken_kernel)		;	\
++	LOAD_CPU_DATA				\
++	movl	$1, PERCPU(CPU_LINUX64_VINT)	;	\
+ 	leaq	-72(%rbp), %rsp			;	\
+ 	popq	%r11				;	\
+ 	popq	%r10				;	\
+@@ -97,12 +100,23 @@
+ 	popq	%rdx				;	\
+ 	popq	%rcx				;	\
+ 	popq	%rax				;	\
+-	popq	%rbp				;	\
+-	POPF
++	popq	%rbp
++#define LINUX64_PREEMPT_ENABLE_CHECK			\
++	cmpl	$0, PERCPU(CPU_LINUX64_VINT)	;	\
++	jz	19f				;	\
++	LINUX64_PREEMPT_ENABLE_TRAP
+ #else
+ #define LINUX64_PREEMPT_ENABLE_TRAP			\
+ 	POPF					;	\
+ 	int	$(T_PREEMPT)
++#define LINUX64_PREEMPT_ENABLE_CHECK			\
++	PUSHF					;	\
++	testl	$EFL_IF, S_PC			;	\
++	jz	18f				;	\
++	LINUX64_PREEMPT_ENABLE_TRAP		;	\
++	jmp	19f				;	\
++18:							\
++	POPF
+ #endif
+ 
+ #define	PREEMPTION_LEVEL_DEBUG 1	
+@@ -114,15 +128,10 @@
+ 	jnz	19f				;	\
+ 	testl	$AST_URGENT,PERCPU(CPU_PENDING_AST)	;	\
+ 	jz	19f				;	\
+-	PUSHF					;	\
+-	testl	$EFL_IF, S_PC			;	\
+-	jz	18f				;	\
+-	LINUX64_PREEMPT_ENABLE_TRAP		;	\
++	LINUX64_PREEMPT_ENABLE_CHECK		;	\
+ 	jmp	19f				;	\
+ 17:							\
+ 	call	_preemption_underflow_panic	;	\
+-18:							\
+-	POPF					;	\
+ 19:
+ #else
+ #define	PREEMPTION_ENABLE				\
+@@ -131,13 +140,7 @@
+ 	jnz	19f				;	\
+ 	testl	$AST_URGENT,PERCPU(CPU_PENDING_AST)	;	\
+ 	jz	19f				;	\
+-	PUSHF					;	\
+-	testl	$EFL_IF, S_PC			;	\
+-	jz	18f				;	\
+-	LINUX64_PREEMPT_ENABLE_TRAP		;	\
+-	jmp	19f				;	\
+-18:							\
+-	POPF					;	\
++	LINUX64_PREEMPT_ENABLE_CHECK		;	\
+ 19:
+ #endif
+ 
+diff --git a/osfmk/i386/machine_routines.c b/osfmk/i386/machine_routines.c
+index 3d3e8a4..f0f54bd 100644
+--- a/osfmk/i386/machine_routines.c
++++ b/osfmk/i386/machine_routines.c
+@@ -385,16 +385,46 @@ ml_init_interrupt(void)
+ boolean_t
+ ml_get_interrupts_enabled(void)
+ {
++#if defined(LINUX64)
++	return CPU_DATA()->cpu_linux64_vint != 0;
++#else
+ 	unsigned long flags;
+ 
+ 	__asm__ volatile ("pushf; pop	%0":  "=r" (flags));
+ 	return (flags & EFL_IF) != 0;
++#endif
+ }
+ 
+ /* Set Interrupts Enabled */
+ boolean_t
+ ml_set_interrupts_enabled(boolean_t enable)
+ {
++#if defined(LINUX64)
++	extern void linux64_intr_enable_poll(cpu_data_t *cdp);
++	cpu_data_t *cdp = CPU_DATA();
++	boolean_t istate = (cdp->cpu_linux64_vint != 0);
++
++	assert(get_interrupt_level() ? (enable == FALSE) : TRUE);
++
++	if (enable) {
++		if (!istate && cdp->cpu_int_state == NULL) {
++			linux64_intr_enable_poll(cdp);
++			cdp = CPU_DATA();
++		}
++		if (get_preemption_level() == 0) {
++			while (__improbable(cdp->cpu_pending_ast & AST_URGENT)) {
++				cdp->cpu_linux64_vint = 0;
++				ast_taken_kernel();
++				cdp = CPU_DATA();
++			}
++		}
++		cdp->cpu_linux64_vint = 1;
++	} else {
++		cdp->cpu_linux64_vint = 0;
++	}
++
++	return istate;
++#else
+ 	unsigned long flags;
+ 	boolean_t istate;
+ 
+@@ -408,13 +438,7 @@ ml_set_interrupts_enabled(boolean_t enable)
+ 		__asm__ volatile ("sti;nop");
+ 
+ 		if ((get_preemption_level() == 0) && (*ast_pending() & AST_URGENT)) {
+-#if defined(LINUX64)
+-			__asm__ volatile ("cli" ::: "memory");
+-			ast_taken_kernel();
+-			__asm__ volatile ("sti;nop" ::: "memory");
+-#else
+ 			__asm__ volatile ("int %0" :: "N" (T_PREEMPT));
+-#endif
+ 		}
+ 	} else {
+ 		if (istate) {
+@@ -423,6 +447,7 @@ ml_set_interrupts_enabled(boolean_t enable)
+ 	}
+ 
+ 	return istate;
++#endif
+ }
+ 
+ /* Early Set Interrupts Enabled */
+@@ -1279,6 +1304,21 @@ cpu_kcov_data(int cpuid)
+ void
+ kernel_preempt_check(void)
+ {
++#if defined(LINUX64)
++	assert(get_preemption_level() == 0);
++
++	if (__improbable(*ast_pending() & AST_URGENT)) {
++		cpu_data_t *cdp = CPU_DATA();
++		if (cdp->cpu_linux64_vint) {
++			while (__improbable(cdp->cpu_pending_ast & AST_URGENT)) {
++				cdp->cpu_linux64_vint = 0;
++				ast_taken_kernel();
++				cdp = CPU_DATA();
++			}
++			cdp->cpu_linux64_vint = 1;
++		}
++	}
++#else
+ 	boolean_t       intr;
+ 	unsigned long flags;
+ 
+@@ -1297,15 +1337,10 @@ kernel_preempt_check(void)
+ 		 * now cause the PRE-EMPTION trap
+ 		 */
+ 		if (intr == TRUE) {
+-#if defined(LINUX64)
+-			__asm__ volatile ("cli" ::: "memory");
+-			ast_taken_kernel();
+-			__asm__ volatile ("sti;nop" ::: "memory");
+-#else
+ 			__asm__ volatile ("int %0" :: "N" (T_PREEMPT));
+-#endif
+ 		}
+ 	}
++#endif
+ }
+ 
+ boolean_t
+diff --git a/osfmk/i386/pal_native.h b/osfmk/i386/pal_native.h
+index bb9f29b..a9464b2 100644
+--- a/osfmk/i386/pal_native.h
++++ b/osfmk/i386/pal_native.h
+@@ -37,6 +37,26 @@
+ 
+ #define pal_is_usable_memory(b, t)      (TRUE)
+ 
++#if defined(LINUX64)
++/*
++ * Hosted by xnu.ko: keep hardware IF masked in Ring 0 so Linux interrupts never run on XNU's stacks or
++ * clobber live XNU FPU registers. Virtualize pal_sti/pal_cli via ml_set_interrupts_enabled(), and stop via host.
++ */
++extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
++__attribute__((noreturn)) extern void linux64_halt(boolean_t reboot);
++#define pal_hlt()                       linux64_halt(FALSE)
++#define pal_sti()                       ((void)ml_set_interrupts_enabled(TRUE))
++#define pal_cli()                       ((void)ml_set_interrupts_enabled(FALSE))
++
++static inline void
++pal_stop_cpu(boolean_t cli)
++{
++	if (cli) {
++		(void)ml_set_interrupts_enabled(FALSE);
++	}
++	linux64_halt(FALSE);
++}
++#else
+ #define pal_hlt()                       __asm__ volatile ("sti; hlt")
+ #define pal_sti()                       __asm__ volatile ("sti")
+ #define pal_cli()                       __asm__ volatile ("cli")
+@@ -49,6 +69,7 @@ pal_stop_cpu(boolean_t cli)
+ 	}
+ 	__asm__ volatile ( "wbinvd; hlt");
+ }
++#endif
+ 
+ #define pal_register_cache_state(t, v)
+ 
+diff --git a/osfmk/x86_64/linux64.c b/osfmk/x86_64/linux64.c
+index ca82047..e925e03 100644
+--- a/osfmk/x86_64/linux64.c
++++ b/osfmk/x86_64/linux64.c
+@@ -65,10 +65,18 @@ const unsigned int linux64_abi_version = LINUX64_ABI_VERSION;
+ unsigned int linux64_host_abi_version;		/* set by xnu.ko: the ABI it implements */
+ unsigned int linux64_host_events;		/* the host's events not taken yet (LINUX64_EVENT_*) */
+ unsigned int linux64_ipi_pending[LINUX64_CPU_SLOTS];
++unsigned long linux64_dbg[LINUX64_NCOUNTERS];
++
++static inline void
++linux64_count(enum linux64_counter c)
++{
++	__atomic_add_fetch(&linux64_dbg[c], 1, __ATOMIC_RELAXED);
++}
+ 
+ static unsigned long
+ linux64_call2(enum linux64_call call, unsigned long a1, unsigned long a2)
+ {
++	linux64_dbg[LINUX64_CTR_LAST_CALL] = (unsigned long)call;
+ 	return ((unsigned long (*)(unsigned long, unsigned long, unsigned long))linux64_hook)(call, a1, a2);
+ }
+ 
+@@ -317,12 +325,15 @@ linux64_kernel_fault(uintptr_t vaddr, uint32_t error_code, uintptr_t rip)
+ 	}
+ }
+ 
++static uint64_t linux64_last_kyield[MAX_CPUS];
++
+ /*
+  * XNU's timers, polled (rtc_timer_linux64 programs no hardware): when the CPU's deadline has passed, run what the local APIC
+- * timer's interrupt would, on a made-up kernel-mode interrupt frame. Called with interrupts off.
++ * timer's interrupt would. Uses the interrupted user frame when called from Ring 3 so timer_intr() sees user_mode and the
++ * real rip, or builds a kernel frame when polled from Ring 0/idle. Called with virtual interrupts off.
+  */
+ void
+-linux64_timer_poll(void)
++linux64_timer_poll(x86_saved_state_t *state)
+ {
+ 	x86_lcpu_t *l = x86_lcpu();
+ 	uint64_t deadline = l->rtcDeadline;
+@@ -331,19 +342,44 @@ linux64_timer_poll(void)
+ 	if (deadline == 0 || deadline == EndOfAllTime || mach_absolute_time() < deadline) {
+ 		return;
+ 	}
+-	bzero(&st, sizeof(st));
+-	st.flavor = x86_SAVED_STATE64;
+-	st.ss_64.isf.cs = KERNEL64_CS;
+-	st.ss_64.isf.rip = (uint64_t)__builtin_return_address(0);
++	if (state == NULL) {
++		bzero(&st, sizeof(st));
++		st.flavor = x86_SAVED_STATE64;
++		st.ss_64.isf.cs = KERNEL64_CS;
++		st.ss_64.isf.rip = (uint64_t)__builtin_return_address(0);
++		state = &st;
++	}
+ 	l->rtcDeadline = EndOfAllTime;	/* timer_intr() sets the next one through setPop() */
++	linux64_count(LINUX64_CTR_RTCLOCK);
+ 	disable_preemption();
+-	(void)rtclock_intr(&st);
++	(void)rtclock_intr(state);
+ 	enable_preemption();
+ }
+ 
++/*
++ * Kernel code running long without entering idle or user space never hits a host boundary (hardware IF stays 0).
++ * Every 2 ms when virtual interrupts are re-enabled in Ring 0, yield once to Linux (if preemption is enabled) and
++ * poll any due XNU timer.
++ */
++void linux64_intr_enable_poll(cpu_data_t *cdp);
++void
++linux64_intr_enable_poll(cpu_data_t *cdp)
++{
++	int cpu = cdp->cpu_number;
++	uint64_t now = mach_absolute_time();
++
++	if ((unsigned)cpu < MAX_CPUS && now - linux64_last_kyield[cpu] > 2000000ULL) {
++		linux64_last_kyield[cpu] = now;
++		if (get_preemption_level() == 0) {
++			linux64_call2(LINUX64_CALL_PREEMPTED, 1, 0);
++		}
++		linux64_timer_poll(NULL);
++	}
++}
++
+ /*
+  * machine_idle(), hosted: with no timer hardware, XNU idles by letting Linux run until its next deadline (the host sleeps
+- * at most 20 ms), then runs the timers that are due. Entered with interrupts off, left with them on, as machine_idle() is.
++ * at most 20 ms), then runs the timers that are due. Entered with virtual interrupts off, left with them on.
+  */
+ void
+ linux64_idle(void)
+@@ -351,7 +387,9 @@ linux64_idle(void)
+ 	static volatile unsigned int no_ipi;	/* x86 has no IPIs yet: nothing to wake the idle CPU early */
+ 	uint64_t deadline = x86_lcpu()->rtcDeadline, now = mach_absolute_time();
+ 	unsigned long ns;
++	int cpu;
+ 
++	linux64_count(LINUX64_CTR_MACHINE_IDLE);
+ 	if (deadline == 0 || deadline == EndOfAllTime) {
+ 		ns = 20000000;
+ 	} else if (deadline <= now) {
+@@ -359,8 +397,13 @@ linux64_idle(void)
+ 	} else {
+ 		ns = (unsigned long)(deadline - now);
+ 	}
++	linux64_count(LINUX64_CTR_HOST_IDLE);
+ 	linux64_call2(LINUX64_CALL_IDLE, ns, (unsigned long)&no_ipi);
+-	linux64_timer_poll();
++	cpu = cpu_number();
++	if ((unsigned)cpu < MAX_CPUS) {
++		linux64_last_kyield[cpu] = mach_absolute_time();
++	}
++	linux64_timer_poll(NULL);
+ 	pal_sti();
+ }
+ 
+@@ -519,7 +562,12 @@ enter_user:
+ 			ast_on(AST_BSD);
+ 		}
+ 
+-		linux64_timer_poll();
++		if (req.stop_kind == LINUX64_STOP_INTERRUPT) {
++			/* Give Linux a chance to schedule / run softirqs before checking XNU timers and ASTs. */
++			linux64_call2(LINUX64_CALL_PREEMPTED, 0, 0);
++		}
++
++		linux64_timer_poll(pcb->iss);
+ 
+ 		/*
+ 		 * User-side faults and exceptions in the log, at least the first ones: when a userland dies at startup this pc and
+@@ -567,15 +615,18 @@ enter_user:
+ 				thread->syscalls_unix++;
+ 				pal_sti();
+ 				unix_syscall64(pcb->iss);
++				pal_cli();
+ 				break;
+ 			case SYSCALL_CLASS_MACH:
+ 				thread->syscalls_mach++;
+ 				pal_sti();
+ 				mach_call_munger64(pcb->iss);
++				pal_cli();
+ 				break;
+ 			case SYSCALL_CLASS_MDEP:
+ 				pal_sti();
+ 				machdep_syscall64(pcb->iss);
++				pal_cli();
+ 				break;
+ 			case SYSCALL_CLASS_DIAG:
+ 				if (diagCall64(pcb->iss)) {
+@@ -583,10 +634,12 @@ enter_user:
+ 				}
+ 				pal_sti();
+ 				i386_exception(EXC_SYSCALL, 0x6000, 1);
++				pal_cli();
+ 				break;
+ 			default:
+ 				pal_sti();
+ 				i386_exception(EXC_SYSCALL, ss->rax, 1);
++				pal_cli();
+ 				break;
+ 			}
+ 			break;
+diff --git a/osfmk/x86_64/locore.s b/osfmk/x86_64/locore.s
+index 27a4872..f514296 100644
+--- a/osfmk/x86_64/locore.s
++++ b/osfmk/x86_64/locore.s
+@@ -184,8 +184,9 @@ LEXT(thread_exception_return)
+ #endif
+ 	cli
+ #if defined(LINUX64)
+-	/* Hosted by xnu.ko: discard the kernel frames up to the stack top and dispatch Ring 3 via FKI. */
++	/* Hosted by xnu.ko: mark virtual interrupts disabled, discard the kernel frames, and dispatch Ring 3 via FKI. */
+ 	LOAD_CPU_DATA
++	movl	$0, PERCPU(CPU_LINUX64_VINT)
+ 	movq	PERCPU(CPU_KERNEL_STACK), %rsp
+ 	andq	$-16, %rsp
+ 	call	EXT(linux64_user_return)

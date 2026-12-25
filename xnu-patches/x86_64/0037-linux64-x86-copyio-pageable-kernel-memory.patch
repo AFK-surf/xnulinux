@@ -1,0 +1,135 @@
+diff --git a/osfmk/x86_64/copyio.c b/osfmk/x86_64/copyio.c
+index b2d66ff..b14ce60 100644
+--- a/osfmk/x86_64/copyio.c
++++ b/osfmk/x86_64/copyio.c
+@@ -148,6 +148,28 @@ linux64_pmap_unlock_shared(pmap_t pmap, boolean_t try_locked)
+ 	}
+ }
+ 
++/*
++ * The kernel's side of a copy can be pageable (tmpfs keeps extended attributes in such memory), and with the pmap lock held,
++ * preemption off, its page fault cannot be resolved: the copy fails (locore.s's recovery table), the lock is dropped, the page
++ * is brought in here, and the copy is tried again. FALSE where a fault must fail instead of sleeping.
++ */
++static boolean_t
++linux64_copyio_page_in(char *kaddr, vm_size_t n, boolean_t kernel_reads)
++{
++	if (get_preemption_level() != 0 || !ml_get_interrupts_enabled()) {
++		return FALSE;
++	}
++	for (char *p = kaddr; p < kaddr + n; p = (char *)trunc_page((uintptr_t)p) + PAGE_SIZE) {
++		if (kernel_reads) {
++			(void)*(volatile char *)p;
++		} else {
++			/* a real write (compilers make an atomic OR of 0 a load): the buffer is the caller's, to be written over */
++			*(volatile char *)p = *(volatile char *)p;
++		}
++	}
++	return TRUE;
++}
++
+ static int
+ linux64_copyio_user(thread_t thread, pmap_t pmap, int copy_type,
+     user_addr_t user_addr, char *kernel_addr, vm_size_t nbytes, vm_size_t *lencopied)
+@@ -227,15 +249,20 @@ linux64_copyio_user(thread_t thread, pmap_t pmap, int copy_type,
+ 			return 0;
+ 		case COPYINSTR: {
+ 			vm_size_t chunk = MIN(rem, (vm_size_t)avail);
+-			const char *src = (const char *)up;
+-			for (vm_size_t i = 0; i < chunk; i++) {
+-				char c = src[i];
+-				kcur[copied + i] = c;
+-				if (c == '\0') {
+-					*lencopied = copied + i + 1;
+-					linux64_pmap_unlock_shared(pmap, try_locked);
+-					return 0;
++			vm_size_t n = 0;
++			int error = _bcopystr(up, kcur + copied, (int)chunk, &n);
++
++			if (error == 0) {
++				*lencopied = copied + n;
++				linux64_pmap_unlock_shared(pmap, try_locked);
++				return 0;
++			}
++			if (error == EFAULT) {
++				linux64_pmap_unlock_shared(pmap, try_locked);
++				if (!linux64_copyio_page_in(kcur + copied, chunk, FALSE)) {
++					return EFAULT;
+ 				}
++				continue;
+ 			}
+ 			linux64_pmap_unlock_shared(pmap, try_locked);
+ 			copied += chunk;
+@@ -250,12 +277,15 @@ linux64_copyio_user(thread_t thread, pmap_t pmap, int copy_type,
+ 		}
+ 		default: {
+ 			vm_size_t chunk = MIN(rem, (vm_size_t)avail);
+-			if (write) {
+-				bcopy(kcur, up, chunk);
+-			} else {
+-				bcopy(up, kcur, chunk);
+-			}
++			int error = write ? _bcopy(kcur, up, chunk) : _bcopy(up, kcur, chunk);
++
+ 			linux64_pmap_unlock_shared(pmap, try_locked);
++			if (error != 0) {
++				if (!linux64_copyio_page_in(kcur, chunk, write)) {
++					return EFAULT;
++				}
++				continue;
++			}
+ 			kcur += chunk;
+ 			uaddr += chunk;
+ 			rem -= chunk;
+diff --git a/osfmk/x86_64/linux64.c b/osfmk/x86_64/linux64.c
+index 981328c..dbee5ee 100644
+--- a/osfmk/x86_64/linux64.c
++++ b/osfmk/x86_64/linux64.c
+@@ -512,6 +512,13 @@ struct linux64_fault_record {
+ 	uint64_t rip;
+ } linux64_fault_info[MAX_CPUS];
+ 
++/* locore.s: instructions that may fault, and where to go on when the fault cannot be resolved */
++struct recovery {
++	uintptr_t       fault_addr;
++	uintptr_t       recover_addr;
++};
++extern struct recovery recover_table[], recover_table_end[];
++
+ void
+ linux64_kernel_fault(uintptr_t vaddr, uint32_t error_code, uintptr_t rip)
+ {
+@@ -529,7 +536,17 @@ linux64_kernel_fault(uintptr_t vaddr, uint32_t error_code, uintptr_t rip)
+ 	}
+ 	kr = vm_fault(kernel_map, vm_map_trunc_page(vaddr, PAGE_MASK), prot, FALSE, VM_KERN_MEMORY_NONE, THREAD_UNINT, NULL, 0);
+ 	if (kr != KERN_SUCCESS) {
+-		panic("linux64: kernel page fault at 0x%lx, error 0x%x, rip 0x%lx: vm_fault returned %d", vaddr, error_code, rip, kr);
++		/* linux64_fault_tramp's frame: the registers it saved, where it goes on, and the stack at the fault (in a leaf, its caller) */
++		uint64_t *r = *(uint64_t **)__builtin_frame_address(0);
++
++		for (const struct recovery *rp = recover_table; rp < recover_table_end; rp++) {
++			if (rp->fault_addr == rip) {	/* a copy that may fail: it returns EFAULT, as from kernel_trap() */
++				r[11] = rp->recover_addr;
++				return;
++			}
++		}
++		panic("linux64: kernel page fault at 0x%lx, error 0x%x, rip 0x%lx: vm_fault returned %d; rdi 0x%llx rsi 0x%llx rdx 0x%llx rcx 0x%llx rax 0x%llx, stack 0x%llx 0x%llx 0x%llx",
++		    vaddr, error_code, rip, kr, r[5], r[6], r[7], r[8], r[9], r[12], r[13], r[14]);
+ 	}
+ }
+ 
+diff --git a/osfmk/x86_64/locore.s b/osfmk/x86_64/locore.s
+index 9e78cf2..f4ab6c7 100644
+--- a/osfmk/x86_64/locore.s
++++ b/osfmk/x86_64/locore.s
+@@ -316,6 +316,10 @@ Entry(_bcopystr)
+ 	incq	%rsi
+ 	testq	%rdi,%rdi		/* if kernel address is ... */
+ 	jz	3f			/* not NULL */
++#if defined(LINUX64)
++	RECOVERY_SECTION
++	RECOVER(_bcopystr_fail)		/* the kernel's side can be pageable too: linux64_copyio_user() */
++#endif
+ 	movb	%al,(%rdi)		/* copy the byte */
+ 	incq	%rdi
+ 3:

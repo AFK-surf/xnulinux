@@ -27,6 +27,8 @@ module_param(kmax, int, 0444);
 static int kcount;
 static int idle_max;	/* end the run after this many XNU idle rounds (0: never) */
 module_param(idle_max, int, 0444);
+static char *boot_args = "";	/* x86_64: XNU boot-args after debug=0x8 (the VM test's rd=md0) */
+module_param(boot_args, charp, 0444);
 static int quiet_console = 1;	/* drop the known high-volume console and kprintf lines (see quiet_line) */
 module_param(quiet_console, int, 0444);
 static int quiet_line(const char *l, unsigned n)
@@ -79,6 +81,7 @@ struct cpu_slot_hot {
 static struct cpu_slot_hot cpu_hot[XNU_MAX_CPUS];
 static inline unsigned this_slot(void)
 {
+#if defined(__aarch64__)
 	if (el0_mode) {
 		unsigned long id;
 		__asm__ volatile("mrs %0, tpidrro_el0" : "=r"(id));
@@ -87,6 +90,10 @@ static inline unsigned this_slot(void)
 	unsigned long m;
 	__asm__ volatile("mrs %0, mpidr_el1" : "=r"(m));
 	return LINUX64_CPU_SLOT(m);
+#else
+	/* the Linux CPU number in MPIDR form: fki_cpu_mpidr() reports it, and world_x86_64.S looks it up the same way */
+	return LINUX64_CPU_SLOT((unsigned long)fki_cpu_id());
+#endif
 }
 static inline int this_cpu(void)
 {
@@ -111,9 +118,14 @@ static char *el0_fips_sha256 = "";
 module_param(el0_fips_sha256, charp, 0444);
 
 /* fki_pac_swap failed in an EL0 upcall: said here (XNU's keys may still be loaded); world.S then ends the run */
-__attribute__((target("branch-protection=none")))
+#if defined(__aarch64__)
+#define XNU_NO_BTI __attribute__((target("branch-protection=none")))
+#else
+#define XNU_NO_BTI	/* branch-protection is AArch64's; the x86_64 build has no PAC prologues to keep out of */
+#endif
+XNU_NO_BTI
 void xnu_world_pac_abort_el0(int err);
-__attribute__((target("branch-protection=none")))
+XNU_NO_BTI
 void xnu_world_pac_abort_el0(int err)
 {
 	static const char msg[] = "xnu: fki_pac_swap failed in EL0 upcall; ending the run\n";
@@ -123,8 +135,11 @@ void xnu_world_pac_abort_el0(int err)
 }
 
 static struct xnu_image img;
+#if defined(__aarch64__)
 static struct fki_pac_keys xnu_user_keys;	/* separate PAC key domain for EL0 user contexts */
+#endif
 static struct fki_region l2page;
+static struct fki_region xnu_dram;	/* x86_64: XNU's memory, apart from the image and boot data (below 4 GiB) */
 static unsigned long long *window_slot, *window_l1;
 static unsigned char window_owned[512];
 static u64_t diag_va[6];
@@ -137,6 +152,9 @@ static char *ramdisk;
 static char *bootargs;
 module_param(bootargs, charp, 0444);
 module_param(ramdisk, charp, 0444);
+/* x86_64: what a Mac's boot loader says it starts ("recoveryos"), hw.osenvironment in the hosted system; unset, a plain macOS */
+static char *os_environment;
+module_param(os_environment, charp, 0444);
 static const void *rd_data; static unsigned long rd_size; static void *rd_blob;
 /* The static trust cache a bootloader passes (raw trust cache module, e.g. the payload of the OS's StaticTrustCache.img4) */
 static char *trustcache;
@@ -180,6 +198,22 @@ module_param(fb_dump_ms, int, 0444);
 static u64_t fb_off;	/* the framebuffer's offset in the contiguous region (its Linux address: img.region.va + fb_off) */
 #define FB_SIZE (fb_width > 0 && fb_height > 0 ? (u64_t)FB_MAX_WIDTH * FB_MAX_HEIGHT * 4 : 0)
 #define FB_ROOM (FB_SIZE ? FB_CTL_SIZE + ((FB_SIZE + 0x3fff) & ~0x3fffULL) : 0)
+/* The control words and an opaque black screen of the largest mode, at the start of the FB_ROOM bytes at room */
+static void fb_room_init(unsigned char *room)
+{
+	struct fb_ctl *ctl = (struct fb_ctl *)room;
+	unsigned int *px = (unsigned int *)(room + FB_CTL_SIZE);
+	for (u64_t i = 0; i < FB_CTL_SIZE / 8; i++)
+		((u64_t *)ctl)[i] = 0;
+	for (u64_t i = 0; i < FB_SIZE / 4; i++)
+		px[i] = 0xff000000;
+	ctl->magic = FB_CTL_MAGIC;
+	ctl->max_width = (unsigned int)FB_MAX_WIDTH;
+	ctl->max_height = (unsigned int)FB_MAX_HEIGHT;
+	ctl->want_width = ctl->width = (unsigned int)fb_width;
+	ctl->want_height = ctl->height = (unsigned int)fb_height;
+	ctl->want_density = 1;
+}
 #define BOOT_EXTRA (((rd_size + 0x3fff) & ~0x3fffULL) + ((TC_SEG_SIZE + 0x3fff) & ~0x3fffULL) + FB_ROOM)
 /* A root disk backed by a host file (an HFS+ image): XNU's memdev md0 in host mode (LINUX64_CALL_RAMDISK_SIZE, _RW). */
 static char *hostdisk;
@@ -247,6 +281,11 @@ static int uuid_ok(const char *s)
 }
 static void *in_file; static fki_u64 in_off;
 struct xnu_world xnu_W;
+#if defined(__aarch64__)
+static inline const struct fki_pac_keys *xnu_keys(void) { return &xnu_W.xnu_keys; }
+#else
+static inline const struct fki_pac_keys *xnu_keys(void) { return 0; }	/* x86_64 has no pointer authentication */
+#endif
 
 static void logs(const char *s) { fki_log(s, x_strlen(s)); }
 static void logs_alert(const char *s) { fki_log_alert(s, x_strlen(s)); }
@@ -264,17 +303,25 @@ static void logkv(const char *k, u64_t v)
 typedef unsigned long (*strlen_fn)(const char *);
 typedef unsigned int (*crc32_fn)(unsigned int, const void *, unsigned long);
 
+static int probe_xnu_code(void);
 static int run_m1(void)
 {
 	struct fki_pac_keys saved; unsigned long c;
-	c = fki_enter(&xnu_W.xnu_keys, &saved);
+	c = fki_enter(xnu_keys(), &saved);
 	int n = macho_rebase(&img);
 	fki_leave(c, &saved);
 	logkv("xnu: threaded fixups applied", (u64_t)n);
 	if (n < 0) return n;
+	return probe_xnu_code();
+}
+
+/* XNU's own strlen and crc32, run on XNU's version string: the image is placed and its symbols are where they are linked */
+static int probe_xnu_code(void)
+{
+	struct fki_pac_keys saved; unsigned long c;
 	u64_t v = macho_sym(&img, "_version"), sl = macho_sym(&img, "_strlen"), cr = macho_sym(&img, "_crc32");
 	if (!v || !sl || !cr) { logs("xnu: symbols missing"); return -2; }
-	c = fki_enter(&xnu_W.xnu_keys, &saved);
+	c = fki_enter(xnu_keys(), &saved);
 	unsigned long len = ((strlen_fn)sl)((const char *)v);
 	unsigned int crc = ((crc32_fn)cr)(0, (const void *)v, len);
 	fki_leave(c, &saved);
@@ -324,7 +371,8 @@ module_param(dram_vendor, charp, 0444);
 module_param(disk_medium, charp, 0444);
 /*
  * The hosted system's ECID (/chosen "unique-chip-id"): with /product "udid-version" 2, MobileGestalt's device identifier
- * (UDID) is the chip id and this. 0: the platform's own, the same on every host.
+ * (UDID) is the chip id and this. 0: the platform's own, the same on every host. On x86_64 it is /efi/platform "system-id",
+ * which XNU makes the platform's UUID from.
  */
 static unsigned long ecid;
 module_param(ecid, ulong, 0444);
@@ -371,10 +419,12 @@ static void walk_log(const char *what, u64_t va, const unsigned long long *l1)
  * Kernel page faults on XNU addresses, taken in Linux's vectors while XNU runs (XNU's keys and stack live), go to
  * XNU's own linux64_kernel_fault (vm_fault on the kernel map). in_xnu_state is 0 while host code runs (upcalls, monitor).
  */
+#if defined(__aarch64__)
 static unsigned long (*xnu_kfault)(unsigned long far, unsigned long esr);
 static unsigned long (*xnu_kfault_recover)(unsigned long pc, unsigned long far, unsigned long esr);
 static unsigned long kfaults;
 static unsigned long kfault_moved;	/* kernel faults whose vm_fault came back on another CPU (the monitor's moved=) */
+#endif
 
 #define XNU_VA_LO 0xffffffe000000000ULL
 #define XNU_VA_HI 0xfffffffc00000000ULL
@@ -383,6 +433,7 @@ static unsigned long kfault_moved;	/* kernel faults whose vm_fault came back on 
  * arm_vm_init panics ("Unsupported memory configuration").
  */
 #define XNU_MEM_MAX ((XNU_VA_HI - XNU_VA_LO) / 2)
+#if defined(__aarch64__)
 /*
  * A kernel fault XNU's vm_fault should resolve is not resolved here, inside Linux's exception handler (a kprobe: no
  * sleeping, no rescheduling, and a nested fault in it is a missed kprobe and an oops), because vm_fault may page in
@@ -534,12 +585,13 @@ static int xnu_fault(unsigned long far, unsigned long esr, void *regs)
 	fki_regs_set_pc(regs, (unsigned long)xnu_world_fault_abort);
 	return 0;
 }
+#endif /* __aarch64__: the fault trampoline and the ESR/VA range it serves are the arm64 machine layer's */
 
 /* A secondary CPU's host thread: its own world, entered at linux64_cpu_entry(cpu_data); returns when the run ends */
 static unsigned long cpu_start_arg[XNU_MAX_CPUS];
 static int park_secondaries;	/* diagnostics: 1 keeps secondary CPUs out of XNU */
 module_param(park_secondaries, int, 0444);
-static int cpu_fn(void *arg)
+static int __maybe_unused cpu_fn(void *arg)
 {
 	int c = (int)(unsigned long)arg;
 
@@ -568,7 +620,11 @@ static int cpu_fn(void *arg)
 		return 0;
 	}
 	cpu_hot[c].in_xnu_state = 1;
+#if defined(__aarch64__)
 	long r = el0_mode ? xnu_world_call_el0(a_cpu_entry, cpu_start_arg[c]) : xnu_world_call(a_cpu_entry, cpu_start_arg[c]);
+#else
+	long r = xnu_world_call(a_cpu_entry, cpu_start_arg[c]);	/* no EL0 hosts on x86_64 */
+#endif
 	cpu_hot[c].in_xnu_state = 0;
 	if (!r) logkv("xnu: linux64_cpu_entry returned (unexpected) on CPU", (u64_t)c);
 	stop_run = 1;			/* one CPU's run ending (a fatal fault, a stop) ends all of them */
@@ -773,7 +829,11 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 		/* debugging: an XNU stack Linux's overflow check would reject (bit 14 of sp set) */
 		static int told;
 		unsigned long sp;
+#if defined(__aarch64__)
 		__asm__ volatile("mov %0, sp" : "=r"(sp));
+#else
+		__asm__ volatile("movq %%rsp, %0" : "=r"(sp));
+#endif
 		if ((sp & 0x4000) && told < 3) {
 			told++;
 			logkv("xnu: upcall on an XNU stack with sp bit 14 set, sp", sp);
@@ -801,6 +861,7 @@ long xnu_hook(unsigned long call, unsigned long a1, unsigned long a2)
 	return r;
 }
 
+#if defined(__aarch64__)
 static void derive_user_pac_keys(u64_t rop_pid, u64_t jop_pid, int djop,
 				 struct fki_pac_keys *out)
 {
@@ -847,9 +908,11 @@ static __always_inline u64_t xnu_user_pac_exec(u64_t val, u64_t disc,
 		return stripped;
 	return (stripped & ~(3ULL << 61)) | (1ULL << 61);
 }
+#endif /* __aarch64__: PAC operations are the arm64 EL0 host's */
 
 static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsigned long a2)
 {
+#if defined(__aarch64__)
 	if (call == LINUX64_CALL_USER_PAC_OP) {
 		struct linux64_user_pac_req *q = (struct linux64_user_pac_req *)a1;
 		if (!q)
@@ -1003,6 +1066,7 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
 		}
 		return 0;
 	}
+#endif /* __aarch64__: user PAC and the EL0 UTCB are the arm64 EL0 host's */
 	if (call == LINUX64_CALL_AS_MAP) {
 		struct linux64_map_req *q = (struct linux64_map_req *)a1;
 		if (q)
@@ -1153,6 +1217,60 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
 		if (kmax && ++kcount >= kmax) { logs("xnu: kprintf budget reached"); return 1; }
 		return 0;
 	}
+#if !defined(__aarch64__)
+	if (call == LINUX64_CALL_X86_USER_PML4_SYNC) {
+		int err = fki_x86_user_pml4_sync((fki_u64 *)a1);
+		if (a2)
+			*(long long *)a2 = (long long)err;
+		return 0;
+	}
+	if (call == LINUX64_CALL_X86_USER_RUN) {
+		struct linux64_x86_user_req *q = (struct linux64_x86_user_req *)a1;
+		if (!q)
+			return 0;
+		struct fki_x86_user_regs regs = {
+			.rax = q->rax, .rbx = q->rbx, .rcx = q->rcx, .rdx = q->rdx,
+			.rdi = q->rdi, .rsi = q->rsi, .rbp = q->rbp, .rsp = q->rsp,
+			.r8 = q->r8, .r9 = q->r9, .r10 = q->r10, .r11 = q->r11,
+			.r12 = q->r12, .r13 = q->r13, .r14 = q->r14, .r15 = q->r15,
+			.rip = q->rip, .rflags = q->rflags,
+			.fs_base = q->fs_base, .gs_base = q->gs_base,
+		};
+		struct fki_x86_user_stop stop = { 0 };
+		int err = fki_x86_user_run(q->cr3, &regs, &stop);
+		q->result = err;
+		if (err == 0) {
+			q->rax = regs.rax; q->rbx = regs.rbx; q->rcx = regs.rcx; q->rdx = regs.rdx;
+			q->rdi = regs.rdi; q->rsi = regs.rsi; q->rbp = regs.rbp; q->rsp = regs.rsp;
+			q->r8 = regs.r8; q->r9 = regs.r9; q->r10 = regs.r10; q->r11 = regs.r11;
+			q->r12 = regs.r12; q->r13 = regs.r13; q->r14 = regs.r14; q->r15 = regs.r15;
+			q->rip = regs.rip; q->rflags = regs.rflags;
+			q->fs_base = regs.fs_base; q->gs_base = regs.gs_base;
+			q->stop_kind = stop.kind;
+			q->trapno = stop.trapno;
+			q->error_code = stop.error_code;
+			q->cr2 = stop.cr2;
+		}
+		return 0;
+	}
+	if (call == LINUX64_CALL_KERNEL_TABLES && window_l1) {	/* x86_64: a1 = XNU's PDPT, whose entries below Linux's own (510, 511) are installed */
+		static unsigned long long pdpt[512];
+		int n = 0, last = -1;
+		x_memcpy(pdpt, (const void *)a1, sizeof(pdpt));	/* a copy first: the slot installed may be the one XNU's page is read through */
+		for (int i = 0; i < 510; i++) {
+			if (!(pdpt[i] & 1)) {
+				if (window_owned[i] && &window_l1[i] != window_slot) { window_l1[i] = 0; window_owned[i] = 0; last = i; }
+				continue;
+			}
+			if (window_l1[i] && !window_owned[i]) { logkv("xnu: PDPT slot in use by Linux, refusing:", i); return 1; }
+			if (window_l1[i] == pdpt[i]) continue;
+			window_l1[i] = pdpt[i]; window_owned[i] = 1; n++; last = i;
+		}
+		if (last >= 0) fki_window_set(&window_l1[last], window_l1[last]);	/* barrier + TLB flush */
+		logkv("xnu: XNU PDPT entries installed", n);
+		return 0;
+	}
+#endif
 	if (call == LINUX64_CALL_KERNEL_TABLES && window_l1) {	/* install XNU's kernel L1 entries (the kernel VA range only) */
 		/*
 		 * XNU's L1 table (cpu_tte) is read through the bootstrap window, and installing XNU's entry for the window's
@@ -1212,8 +1330,12 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
 		logkv("xnu:   at line", a->line);
 		return assert_fatal;
 	}
-	if (call == LINUX64_CALL_USER_ENTER) {		/* the first entry into user space (linux64_el0_run follows) */
+	if (call == LINUX64_CALL_USER_ENTER) {		/* the first entry into user space */
+#if defined(__aarch64__)
 		logkv("xnu: XNU enters user space (EL0); user pc", a1);
+#else
+		logkv("xnu: XNU enters user space (Ring 3); user pc", a1);
+#endif
 		return 0;
 	}
 	if (call == LINUX64_CALL_HALT) {	/* the hosted system shut down: XNU would spin with this CPU's interrupts masked */
@@ -1231,17 +1353,30 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
 			logkv("xnu: port_crumb", *(volatile u64_t *)diag_va[4]);
 		{	/* the frame-pointer chain from here through XNU's frames (the hook runs on XNU's stack); return addresses
 			 * with their pointer-authentication bits replaced by the kernel's all-ones top */
+#if defined(__aarch64__)
 			unsigned long *fp = el0_mode ? (unsigned long *)xnu_worlds[this_slot()]->xnu_regs[10] : __builtin_frame_address(0);
+#else
+			unsigned long *fp = __builtin_frame_address(0);
+#endif
+#if defined(__aarch64__)
 			unsigned long fp_lo = el0_mode ? (unsigned long)XNU_VA_LO : 0xffffff8000000000UL;	/* EL0: a stack can be in the aperture, below the image */
 			unsigned long fp_hi = 0xfffffffc00000000UL;
-			for (i = 0; i < 24 && fp && !((unsigned long)fp & 15) &&
+#else
+			/* x86_64: XNU's boot runs on the stack of the Linux task that loads xnu.ko, in Linux's half of the kernel range */
+			unsigned long fp_lo = 0xffff800000000000UL, fp_hi = 0xfffffffffffff000UL;
+#endif
+			for (i = 0; i < 24 && fp && !((unsigned long)fp & 7) &&	/* 8: the frame of x86's linux64_fault_tramp */
 			     (unsigned long)fp >= fp_lo && (unsigned long)fp + 16 <= fp_hi; i++) {
 				fki_u64 w0, w1;
 				/* on either host: a frame that is not mapped ends the walk (a panic's stack may be damaged; read
 				 * directly, Linux oopsed here with interrupts off in place of the panic's report) */
 				if (fki_high_read_u64x2((unsigned long)fp, &w0, &w1) != 0)
 					break;
+#if defined(__aarch64__)
 				unsigned long lr = (unsigned long)w1 | 0xffffff8000000000ul;
+#else
+				unsigned long lr = (unsigned long)w1;	/* no pointer authentication bits */
+#endif
 				unsigned long *next = (unsigned long *)w0;
 				logkv("xnu:   frame", lr);
 				if (next <= fp || (unsigned long)next - (unsigned long)fp > 0x100000UL) break;
@@ -1255,6 +1390,10 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
 		/* its thread was made before XNU ran (an upcall runs with preemption off: no thread creation here) */
 		if (c <= 0 || c >= cpus || cpu_mpidr[c] != (a1 & LINUX64_MPIDR_AFF_MASK) || !cpu_thread[c] || !a2 || cpu_start_arg[c]) {
 			logkv("xnu: XNU asked to start a CPU it was not given, MPIDR", a1);
+			logkv("xnu:   Linux CPU of that slot", (u64_t)(long)c);
+			logkv("xnu:   CPUs given", (u64_t)cpus);
+			logkv("xnu:   its thread", (u64_t)(unsigned long)(c > 0 && c < XNU_MAX_CPUS ? cpu_thread[c] : 0));
+			logkv("xnu:   cpu_data", a2);
 			return 0;
 		}
 		for (;;) {
@@ -1572,18 +1711,7 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
 		logkv("xnu: static trust cache bytes", tc_size);
 	}
 	if (FB_SIZE) {
-		struct fb_ctl *ctl = (struct fb_ctl *)(base_va + off_fb);
-		unsigned int *px = (unsigned int *)(base_va + off_fb + FB_CTL_SIZE);
-		for (u64_t i = 0; i < FB_CTL_SIZE / 8; i++)
-			((u64_t *)ctl)[i] = 0;
-		for (u64_t i = 0; i < FB_SIZE / 4; i++)
-			px[i] = 0xff000000;	/* opaque black until the first frame */
-		ctl->magic = FB_CTL_MAGIC;
-		ctl->max_width = (unsigned int)FB_MAX_WIDTH;
-		ctl->max_height = (unsigned int)FB_MAX_HEIGHT;
-		ctl->want_width = ctl->width = (unsigned int)fb_width;
-		ctl->want_height = ctl->height = (unsigned int)fb_height;
-		ctl->want_density = 1;
+		fb_room_init(base_va + off_fb);
 		ba->Video.v_baseAddr = phys + off_fb + FB_CTL_SIZE;
 		fb_pa = phys + off_fb;
 		ba->Video.v_display = 0;	/* no boot console drawn into it (the console is the serial line) */
@@ -1642,7 +1770,7 @@ static struct boot_args_v2 *build_boot(unsigned char *base_va, u64_t phys, u64_t
  * thread on another CPU prints XNU's debug counters (linux64_dbg, see the XNU patch) every 2 s.
  */
 static volatile const unsigned long *xnu_dbg;
-static void *monitor;
+static void __maybe_unused *monitor;
 static int monitor_cpu = -2;	/* -2: the first Linux CPU XNU does not run on; -1: no monitor */
 module_param(monitor_cpu, int, 0444);
 
@@ -1704,7 +1832,7 @@ static void acct_report(void)
 	logs(buf);
 }
 
-static int monitor_fn(void *arg)
+static int __maybe_unused monitor_fn(void *arg)
 {
 	static const struct { int i; const char *name; } dec[] = {
 		{ LINUX64_CTR_IDLE_THREAD, " idle_thread=" }, { LINUX64_CTR_MACHINE_IDLE, " machine_idle=" },
@@ -1728,8 +1856,10 @@ static int monitor_fn(void *arg)
 			for (int c = 0; c < cpus && xnu_dbg; c++) {
 				if ((c && !cpu_running[c]) || cpu_hot[c].upcalls != seen[c]) { seen[c] = cpu_hot[c].upcalls; still[c] = 0; continue; }
 				if (++still[c] == 1) {
+#if defined(__aarch64__)
 					struct xnu_world *w = xnu_worlds[LINUX64_CPU_SLOT(cpu_mpidr[c])];
 					unsigned long fp = w->xnu_regs[10];
+#endif
 					{
 						char ab[160]; char *q = ab;
 						put_str(&q, "xnu: XNU CPU "); q = put_dec(q, (unsigned long)c);
@@ -1741,6 +1871,7 @@ static int monitor_fn(void *arg)
 					logkv("xnu: XNU CPU silent for 2 s (no host call), cpu", (u64_t)c);
 					logkv("xnu:   its last host call", cpu_hot[c].last_call);
 					logkv("xnu:   still inside it (1) or back in XNU (0)", cpu_hot[c].in_call);
+#if defined(__aarch64__)
 					logkv("xnu:   lr at that call", w->xnu_regs[11]);
 					for (int f = 0; f < 16 && fp >= XNU_VA_LO && fp < XNU_VA_HI && !(fp & 7); f++) {
 						fki_u64 w0, w1;
@@ -1752,6 +1883,7 @@ static int monitor_fn(void *arg)
 						if (next <= fp || next - fp > 0x100000UL) break;
 						fp = next;
 					}
+#endif
 				}
 			}
 		}
@@ -1772,8 +1904,10 @@ static int monitor_fn(void *arg)
 		char buf[420]; char *p = buf;
 		put_str(&p, "xnu: monitor");
 		for (unsigned i = 0; i < sizeof(dec) / sizeof(dec[0]); i++) { put_str(&p, dec[i].name); p = put_dec(p, xnu_dbg[dec[i].i]); }
+#if defined(__aarch64__)
 		put_str(&p, " kfaults="); p = put_dec(p, kfaults);
 		put_str(&p, " moved="); p = put_dec(p, kfault_moved);
+#endif
 		for (unsigned i = 0; i < sizeof(hex) / sizeof(hex[0]); i++) { put_str(&p, hex[i].name); put_hex(&p, xnu_dbg[hex[i].i]); }
 		*p = 0;
 		logs(buf);
@@ -2066,6 +2200,25 @@ static void log_sha256(const char *prefix, const unsigned char d[32])
 	fki_log(line, p);
 }
 
+/*
+ * Make patched instructions visible to the instruction fetcher. AArch64's I-side caches are not coherent with data
+ * writes and EL0 hosts have no EL1 cache operations, so the host does them here; x86_64's are coherent.
+ */
+static inline void patch_flush(void *p)
+{
+#if defined(__aarch64__)
+	__asm__ volatile("dc cvau, %0\n\tdsb ish\n\tic ivau, %0" : : "r"(p) : "memory");
+#else
+	(void)p;
+#endif
+}
+static inline void patch_sync(void)
+{
+#if defined(__aarch64__)
+	__asm__ volatile("dsb ish\n\tisb" : : : "memory");
+#endif
+}
+
 static void el0_patch_macho_sections(const struct xnu_image *im, const struct mh64 *mh,
 				     const struct el0_va_span *cc_sects, unsigned cc_nsects,
 				     u64_t *n_ubsan, u64_t *n_idreg,
@@ -2110,7 +2263,7 @@ static void el0_patch_macho_sections(const struct xnu_image *im, const struct mh
 				if (w == 0xd43fe000U) {			/* brk #0xff00 */
 					u64_t va = (u64_t)&ins[i];
 					ins[i] = 0xd503201fU;		/* nop */
-					__asm__ volatile("dc cvau, %0\n\tdsb ish\n\tic ivau, %0" : : "r"(&ins[i]) : "memory");
+					patch_flush(&ins[i]);
 					if (va_in_spans(cc_sects, cc_nsects, va, 4))
 						(*n_cc_ubsan)++;
 					(*n_ubsan)++;
@@ -2119,7 +2272,7 @@ static void el0_patch_macho_sections(const struct xnu_image *im, const struct mh
 					u32_t rd = w & 0x1fU;
 					u64_t va = (u64_t)&ins[i];
 					ins[i] = 0xd2800000U | rd;	/* movz xN, #0 */
-					__asm__ volatile("dc cvau, %0\n\tdsb ish\n\tic ivau, %0" : : "r"(&ins[i]) : "memory");
+					patch_flush(&ins[i]);
 					if (va_in_spans(cc_sects, cc_nsects, va, 4))
 						(*n_cc_idreg)++;
 					if (*n_idreg < 16) {
@@ -2133,7 +2286,7 @@ static void el0_patch_macho_sections(const struct xnu_image *im, const struct mh
 	}
 }
 
-static void el0_patch_image(struct xnu_image *im)
+static void __maybe_unused el0_patch_image(struct xnu_image *im)
 {
 	const struct mh64 *mh = (const void *)im->file;
 	const struct lc *l = (const void *)(im->file + sizeof(*mh));
@@ -2239,7 +2392,7 @@ static void el0_patch_image(struct xnu_image *im)
 		el0_patch_macho_sections(im, mh, cc_sects, cc_nsects,
 					 &n_ubsan, &n_idreg, &n_cc_idreg, &n_cc_ubsan);
 	}
-	__asm__ volatile("dsb ish\n\tisb" : : : "memory");
+	patch_sync();
 	logkv("xnu: EL0 patched brk #0xff00 -> nop count", n_ubsan);
 	logkv("xnu: EL0 patched ID-reg mrs -> movz count", n_idreg);
 	logkv("xnu: EL0 corecrypto ID-reg patches", n_cc_idreg);
@@ -2294,10 +2447,10 @@ static void el0_patch_image(struct xnu_image *im)
 						fn[0] = 0xd503245fU;	/* bti c */
 						fn[1] = 0x52800000U;	/* mov w0, #0 */
 						fn[2] = 0xd65f03c0U;	/* ret */
-						for (int k = 0; k < 3; k++)
-							__asm__ volatile("dc cvau, %0\n\tdsb ish\n\tic ivau, %0" : : "r"(&fn[k]) : "memory");
-						__asm__ volatile("dsb ish\n\tisb" : : : "memory");
-						logkv("xnu: EL0 verified sha256 and patched _fipspost_post_integrity at", fn_va);
+					for (int k = 0; k < 3; k++)
+						patch_flush(&fn[k]);
+					patch_sync();
+					logkv("xnu: EL0 verified sha256 and patched _fipspost_post_integrity at", fn_va);
 					} else {
 						logkv("xnu: unexpected _fipspost_post_integrity prologue", p0);
 					}
@@ -2318,8 +2471,253 @@ static void el0_patch_image(struct xnu_image *im)
 	}
 }
 
+#if !defined(__aarch64__)
+/*
+ * x86_64: XNU runs in Linux's address space on Linux's page tables (run_m2b mapped and copied the kernel to where it is
+ * linked). The entry is the x86 LINUX64 machine layer's, linux64_x86_init, run through the world switch with the
+ * host's upcall in linux64_hook; the layer so far makes one kprintf and ends the run.
+ */
+/*
+ * A kernel page fault in XNU's text is Linux's to take (the IDT is Linux's), so FKI offers it here first: the exception
+ * returns into XNU's linux64_fault_tramp, with the address, the error code and the faulting rip in XNU's linux64_fault_info
+ * of this CPU. That runs vm_fault on the thread's own stack (it may block) and returns to the instruction that faulted. A
+ * fault with the pc outside XNU's text is Linux's.
+ */
+static unsigned long xnu_fault_tramp_x86;
+static unsigned long *xnu_fault_info_x86;	/* XNU's linux64_fault_info: far, error code, rip of each CPU */
+static int xnu_fault_x86(unsigned long far, unsigned long error_code, void *regs)
+{
+	unsigned long pc = fki_regs_pc(regs);
+
+	int c = this_cpu();
+
+	if (c < 0 || c >= XNU_MAX_CPUS || !cpu_hot[c].in_xnu_state || !xnu_fault_tramp_x86 || pc < 0xffffff8000000000ULL || pc >= 0xffffffc000000000ULL)
+		return 1;
+	/* nothing below the faulting rsp is free while Linux handles the fault: the context stays as it is, only the pc moves */
+	/* this CPU's record: with one for all, two CPUs faulting at once took each other's address and resumed at each other's pc */
+	xnu_fault_info_x86[3 * c] = far;
+	xnu_fault_info_x86[3 * c + 1] = error_code;
+	xnu_fault_info_x86[3 * c + 2] = pc;
+	fki_regs_set_pc(regs, xnu_fault_tramp_x86);
+	return 0;
+}
+
+static int enter_x86_init(void)
+{
+	u64_t a_init = macho_sym(&img, "_linux64_x86_init"), a_hook = macho_sym(&img, "_linux64_hook"),
+	      a_slide = macho_sym(&img, "_linux64_slide"), a_abi = macho_sym(&img, "_linux64_abi_version"),
+	      a_host_abi = macho_sym(&img, "_linux64_host_abi_version");
+	if (!a_init || !a_hook || !a_slide || !a_abi || !a_host_abi) { logs("xnu: x86 entry or LINUX64 symbols missing (kernel without the x86 LINUX64 patch?)"); return -2; }
+	if (!va_in_loaded_segs_prot(&img, a_init, 4, 5) || (a_hook & 7) || !va_in_loaded_segs_prot(&img, a_hook, 8, 3) ||
+	    (a_slide & 7) || !va_in_loaded_segs_prot(&img, a_slide, 8, 3) ||
+	    (a_abi & 3) || !va_in_loaded_segs_prot(&img, a_abi, 4, 1) ||
+	    (a_host_abi & 3) || !va_in_loaded_segs_prot(&img, a_host_abi, 4, 3)) {
+		logs("xnu: invalid x86 entry symbol address or segment permissions");
+		return -22;
+	}
+	if (*(unsigned int *)a_abi != LINUX64_ABI_VERSION) {
+		logkv("xnu: LINUX64_ABI_VERSION mismatch: kernel has", *(unsigned int *)a_abi);
+		logkv("xnu: LINUX64_ABI_VERSION expected by host", LINUX64_ABI_VERSION);
+		return -22;
+	}
+	*(unsigned int *)a_host_abi = LINUX64_ABI_VERSION;
+	*(u64_t *)a_hook = (u64_t)xnu_world_upcall;
+	*(u64_t *)a_slide = img.slide;
+	/* XNU's CPU 0 runs on Linux's CPU 0: its per-CPU data is found by the CPU number (RDPID), not by %gs */
+	int berr = fki_bind_cpu(0);
+	if (berr) { logkv("xnu: cannot bind to cpu0, err", (u64_t)berr); return berr; }
+	/*
+	 * XNU CPU n runs on Linux CPU n, in the save area of its slot (the x86 fki_cpu_mpidr() is the Linux CPU number, and
+	 * the slot is what world_x86_64.S looks up from it). Slots of the CPUs not given stay the boot CPU's.
+	 */
+	if (cpus < 1) cpus = 1;
+	if (cpus > XNU_MAX_CPUS) {
+		logkv("xnu: more CPUs asked for than XNU is built for, using", (u64_t)XNU_MAX_CPUS);
+		cpus = XNU_MAX_CPUS;
+	}
+	if (cpus > fki_num_cpus()) cpus = fki_num_cpus();
+	for (int i = 0; i < LINUX64_CPU_SLOTS; i++) {
+		linux_cpu_of_slot[i] = -1;
+		xnu_worlds[i] = &xnu_W;
+	}
+	for (int c = 0; c < cpus; c++) {
+		fki_u64 m = 0;
+		if (fki_cpu_mpidr(c, &m) || linux_cpu_of_slot[LINUX64_CPU_SLOT(m)] >= 0) {
+			logkv("xnu: no distinct slot for Linux CPU, using CPUs below it:", (u64_t)c);
+			cpus = c;
+			break;
+		}
+		cpu_mpidr[c] = m;
+		linux_cpu_of_slot[LINUX64_CPU_SLOT(m)] = (signed char)c;
+		xnu_worlds[LINUX64_CPU_SLOT(m)] = c ? &worlds[c] : &xnu_W;
+	}
+	logkv("xnu: XNU CPUs", (u64_t)cpus);
+	/*
+	 * The boot data follows the image in the window, as on arm64: what XNU's entry needs to make its boot_args, and the
+	 * device tree. A root with /chosen is the least PE_init_platform takes; the entry looks /chosen up to show it.
+	 */
+	u64_t wbase = img.vmlow & ~0x1fffffULL;		/* run_m2b's XNU_WINDOW_BASE */
+	unsigned char *base = (unsigned char *)wbase;
+	u64_t image_off = img.vmlow - wbase, image_size = img.vmhigh - img.vmlow;
+	u64_t off_args = (image_off + image_size + 0x3fff) & ~0x3fffULL, off_dt = off_args + 0x4000;
+	u64_t off_fb = (off_dt + 0x40000 + 0x3fff) & ~0x3fffULL;	/* the boot framebuffer, when there is one, follows the device tree */
+	u64_t mem_base = (off_fb + FB_ROOM + 0x1fffff) & ~0x1fffffULL;
+	struct linux64_x86_boot *xb = (struct linux64_x86_boot *)(base + off_args);
+	struct adt a;
+	if (mem_base >= img.region.size) { logs("xnu: no memory left after the boot data"); return -22; }
+	adt_init(&a, base + off_dt, 0x40000);
+	adt_node(&a, 2, 3);
+	adt_prop_str(&a, "name", "device-tree");
+	adt_prop_str(&a, "model", model);
+	int has_env = os_environment && os_environment[0];
+	adt_node(&a, 6 + has_env, 0);
+	adt_prop_str(&a, "name", "chosen");
+	{	/* XNU's early random generator panics without a seed here; Linux's generator is the source, as on arm64 */
+		static unsigned char seed[256];
+		fki_random(seed, sizeof(seed));
+		adt_prop(&a, "random-seed", seed, sizeof(seed));
+	}
+	{	/* an empty NVRAM, as arm64's device tree has: variables last until the system stops */
+		static unsigned char nvram[0x10000];
+		adt_prop_u32(&a, "nvram-bank-size", sizeof(nvram));
+		adt_prop_u32(&a, "nvram-bank-count", 1);
+		adt_prop_u32(&a, "nvram-current-bank", 0);
+		adt_prop(&a, "nvram-proxy-data", nvram, sizeof(nvram));
+	}
+	if (has_env) adt_prop_str(&a, "osenvironment", os_environment);
+	adt_node(&a, 1, 0);		/* what IODTNVRAM, the NVRAM's service, attaches to */
+	adt_prop_str(&a, "name", "options");
+	adt_node(&a, 1, 1);		/* /efi/platform: macOS's libimage4 looks there for a security chip; there is none */
+	adt_prop_str(&a, "name", "efi");
+	{	/* the platform UUID is made from system-id (gethostuuid(3) waits for one): the ECID, as on arm64 */
+		unsigned long id[2] = { ecid ? ecid : 0x0000584e554c4e58ULL, 0 };
+		adt_node(&a, 2, 0);
+		adt_prop_str(&a, "name", "platform");
+		adt_prop(&a, "system-id", id, sizeof(id));
+	}
+	if (a.err) { logs("xnu: device tree does not fit"); return -22; }
+	if (FB_SIZE) {	/* the memory is not XNU's to hand out (mem_base is past it) */
+		fb_room_init(base + off_fb);
+		fb_off = off_fb + FB_CTL_SIZE;
+		fb_pa = img.region.pa + off_fb;
+		xb->video_pa = img.region.pa + fb_off;
+		xb->video_rowbytes = (u64_t)fb_width * 4;
+		xb->video_width = (u64_t)fb_width;
+		xb->video_height = (u64_t)fb_height;
+		logkv("xnu: framebuffer bytes", FB_SIZE);
+	}
+	xb->image_pa = image_off; xb->image_size = image_size;
+	xb->mem_base = mem_base; xb->mem_size = img.region.size - mem_base;
+	xb->dram_pa = xnu_dram.pa; xb->dram_size = xnu_dram.size;
+	xb->dt_pa = off_dt; xb->dt_len = adt_size(&a);
+	xb->tsc_hz = fki_counter_frequency();
+	xb->phys_base = img.region.pa;
+	/*
+	 * XNU's boot_args names the image, the device tree and the memory map with 32-bit physical addresses, but the memory
+	 * map's own entries are 64-bit: the region may extend above 4 GiB as long as what those fields name does not. The
+	 * memory map lives in the image (static data), so image and boot data together are the whole low requirement.
+	 */
+	if (img.region.pa + off_dt + 0x40000 > (1ULL << 32)) {
+		logkv("xnu: the image and boot data must be below 4 GiB (boot_args names them with 32 bits); the region is at", img.region.pa);
+		return -12;
+	}
+	a_cpu_entry = macho_sym(&img, "_linux64_cpu_entry");
+	if (a_cpu_entry && ((a_cpu_entry & 3) || !va_in_loaded_segs_prot(&img, a_cpu_entry, 4, 5))) {
+		logs("xnu: ignoring invalid _linux64_cpu_entry symbol: one CPU");
+		a_cpu_entry = 0;
+	}
+	if (cpus > 1 && !a_cpu_entry) { logs("xnu: kernel without linux64_cpu_entry: one CPU"); cpus = 1; }
+	{	/* debug=0x8, DB_KPRT: kprintf output goes to XNU's "serial" (the host's log); xnulinux_cpus: how many CPUs XNU may run on */
+		char base[] = "debug=0x8 xnulinux_cpus=0";
+		unsigned long n = x_strlen(boot_args);
+		base[sizeof(base) - 2] = '0' + cpus;	/* XNU_MAX_CPUS < 10 */
+		if (n && sizeof(base) + 1 + n > sizeof(xb->cmdline)) {
+			logs("xnu: boot_args do not fit XNU's command line");
+			return -22;
+		}
+		x_memcpy(xb->cmdline, base, sizeof(base));
+		if (n) {
+			xb->cmdline[sizeof(base) - 1] = ' ';
+			x_memcpy(xb->cmdline + sizeof(base), boot_args, n + 1);
+		}
+	}
+	logkv("xnu: boot data at XNU physical", off_args);
+	logkv("xnu: XNU memory from XNU physical", mem_base);
+	logkv("xnu: entering linux64_x86_init at", a_init);
+	xnu_fault_tramp_x86 = macho_sym(&img, "_linux64_fault_tramp");
+	xnu_fault_info_x86 = (unsigned long *)macho_sym(&img, "_linux64_fault_info");
+	if (!xnu_fault_tramp_x86 || !va_in_loaded_segs_prot(&img, xnu_fault_tramp_x86, 4, 5) || !xnu_fault_info_x86 ||
+	    !va_in_loaded_segs_prot(&img, (u64_t)xnu_fault_info_x86, 24 * XNU_MAX_CPUS, 3)) {
+		logs("xnu: _linux64_fault_tramp or _linux64_fault_info missing from the kernel, or in the wrong segment");
+		return -2;
+	}
+	{
+		int ferr = fki_fault_register(0xffffff8000000000ULL, 0xffffffc000000000ULL, xnu_fault_x86);
+		if (ferr) {
+			logkv("xnu: the host cannot forward XNU's kernel faults: not starting, err", (u64_t)ferr);
+			return ferr;
+		}
+	}
+	{
+		u64_t a_dbg = macho_sym(&img, "_linux64_dbg");
+		if (a_dbg && ((a_dbg & 7) || !va_in_loaded_segs_prot(&img, a_dbg, LINUX64_NCOUNTERS * sizeof(unsigned long), 1))) {
+			logs("xnu: ignoring invalid _linux64_dbg symbol");
+			a_dbg = 0;
+		}
+		xnu_dbg = (const unsigned long *)a_dbg;
+		int host_cpu = cpus < fki_num_cpus() ? cpus : fki_num_cpus() - 1;
+		if (monitor_cpu == -2)
+			monitor_cpu = host_cpu;
+		if (xnu_dbg && monitor_cpu >= 0)
+			monitor = fki_thread_start(monitor_fn, 0, monitor_cpu, "xnu-monitor");
+	}
+	for (int c = 1; c < cpus; c++) {	/* each secondary CPU's host thread, waiting for XNU to start that CPU */
+		cpu_start_arg[c] = 0;
+		cpu_thread[c] = fki_thread_start(cpu_fn, (void *)(unsigned long)c, c, "xnu-cpu");
+		if (!cpu_thread[c]) {
+			logkv("xnu: cannot make a thread for CPU", (u64_t)c);
+			for (int d = 1; d < c; d++) { cpu_start_arg[d] = 0; fki_thread_wake(cpu_thread[d]); fki_thread_stop(cpu_thread[d]); cpu_thread[d] = 0; }
+			fki_thread_stop(monitor); monitor = 0; xnu_dbg = 0;
+			fki_fault_unregister();
+			return -12;
+		}
+	}
+	if (FB_SIZE && fb_dump)		/* the screen, to a file, on a Linux CPU XNU does not run on */
+		fb_thread = fki_thread_start(fb_fn, 0, cpus < fki_num_cpus() ? cpus : fki_num_cpus() - 1, "xnu-fb");
+	stop_state = STOP_ACTIVE_ONE;
+	cpu_hot[0].in_xnu_state = 1;
+	long r = xnu_world_call(a_init, (u64_t)xb);
+	cpu_hot[0].in_xnu_state = 0;
+	stop_run = 1;		/* the other CPUs end at their next call into the host (kicked out of idle) */
+	stop_commit();
+	for (int c = 1; c < cpus; c++) {
+		for (int t = 0; cpu_running[c] && t < 500; t++) { fki_kick_cpu(c); fki_msleep(10); }
+		if (cpu_running[c]) logkv("xnu: CPU did not leave XNU in 5 s:", (u64_t)c);
+		fki_thread_stop(cpu_thread[c]);
+		cpu_thread[c] = 0;
+	}
+	fki_thread_stop(fb_thread);
+	fb_thread = 0;
+	fki_fault_unregister();
+	fki_thread_stop(monitor);
+	monitor = 0;
+	xnu_dbg = 0;
+	logkv(r ? "xnu: run ended by stage hook, r =" : "xnu: linux64_x86_init returned, r =", (u64_t)r);
+	return 0;
+}
+#endif
+
 static int enter_arm_init(struct boot_args_v2 *ba)
 {
+#if !defined(__aarch64__)
+	/*
+	 * The boot args, the fault trampoline and the page-table window below are the arm64 machine layer's. Hosting XNU
+	 * on x86_64 needs its own LINUX64 machine layer first: say what is missing and stop.
+	 */
+	(void)ba;
+	logs("xnu: hosting XNU on x86_64 needs the x86 LINUX64 machine layer, which this module does not have");
+	return -95;	/* -EOPNOTSUPP */
+#else
 	if (img.filetype == MH_FILESET) {
 		/* kernel collection at its link address: XNU applies the chained fixups itself; nothing slides */
 		if (img.slide) { logs("xnu: a kernel collection must not slide"); return -22; }
@@ -2516,6 +2914,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 	fb_thread = 0;
 	logkv(r ? "xnu: run ended by stage hook, r =" : "xnu: arm_init returned (unexpected), r =", (u64_t)r);
 	return 0;
+#endif
 }
 
 /* M2a: the image in a vmalloc region with synthetic physical addresses. */
@@ -2532,17 +2931,89 @@ static int run_m2a(void)
  * physical addresses, so that the page tables XNU builds can be walked by the hardware.
  */
 #define XNU_WINDOW_BASE (img.vmlow & ~0x1fffffULL)	/* 2 MiB aligned, at or below the image's vmlow */
+#if defined(__aarch64__)
+#define XNU_LINK_MIN 0xffffffe000000000ULL
+/* 2 MiB block: normal WB (AttrIdx 0 in Linux's MAIR), inner shareable, AF, EL1 RWX, UXN; a table descriptor */
+#define XNU_BLOCK_DESC(pa) ((pa) | (1ULL << 54) | (1ULL << 10) | (3ULL << 8) | 1)
+#define XNU_TABLE_DESC(pa) ((pa) | 3)
+#else
+#define XNU_LINK_MIN 0xffffff8000000000ULL
+/* 2 MiB page: present, writable, accessed, dirty, supervisor, executable; a table entry: present, writable, accessed */
+#define XNU_BLOCK_DESC(pa) ((pa) | 0xe3)
+#define XNU_TABLE_DESC(pa) ((pa) | 0x23)
+#endif
+
+#if !defined(__aarch64__)
+/*
+ * XNU finds its per-CPU data by RDPID (cpu_data.h, asm.h): Linux's CPU number, in one fast instruction that AMD CPUs
+ * have from Zen 2 and Intel's from Ice Lake (Goldmont Plus among the small ones). On an older one each RDPID, padded with
+ * a nop for this, becomes the way Linux's own vDSO has there: the limit of the segment __CPUNODE_SEG, whose low 12 bits
+ * are the CPU number. An RDPID left over would be an illegal instruction in Linux, so the image is refused then.
+ */
+static int x86_patch_rdpid(unsigned char *image, u64_t size)
+{
+	static const struct { unsigned char len, from[10], to[10]; } site[] = {
+		/* rdpid %rax; nopl (%rax)		mov $0x7b,%eax; lsl %eax,%eax */
+		{ 8, { 0xf3, 0x48, 0x0f, 0xc7, 0xf8, 0x0f, 0x1f, 0x00 }, { 0xb8, 0x7b, 0, 0, 0, 0x0f, 0x03, 0xc0 } },
+		/* rdpid %r10; nopl 0(%rax,%rax)	mov $0x7b,%r10d; lsl %r10d,%r10d */
+		{ 10, { 0xf3, 0x41, 0x0f, 0xc7, 0xfa, 0x0f, 0x1f, 0x44, 0, 0 }, { 0x41, 0xba, 0x7b, 0, 0, 0, 0x45, 0x0f, 0x03, 0xd2 } },
+	};
+	unsigned int a = 7, b, c = 0, d;
+	u64_t n = 0, left = 0;
+
+	__asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+	if (c & (1u << 22))
+		return 0;
+	for (u64_t i = 0; i + 10 <= size; i++) {
+		unsigned char *p = image + i;
+		unsigned int k, j;
+
+		if (p[0] != 0xf3)
+			continue;
+		for (k = 0; k < sizeof(site) / sizeof(site[0]); k++) {
+			for (j = 0; j < site[k].len && p[j] == site[k].from[j]; j++)
+				;
+			if (j == site[k].len)
+				break;
+		}
+		if (k < sizeof(site) / sizeof(site[0])) {
+			x_memcpy(p, site[k].to, site[k].len);
+			n++;
+		} else if ((p[1] & 0xf0) == 0x40 && p[2] == 0x0f && p[3] == 0xc7 && p[4] >= 0xf8) {
+			logkv("xnu: an RDPID this module cannot rewrite, at image offset", i);
+			left++;
+		}
+	}
+	logkv("xnu: no RDPID in this CPU: per-CPU reads rewritten to LSL", n);
+	return left ? -8 : 0;
+}
+#endif
 
 static int run_m2b(void)
 {
 	u64_t image_size = img.vmhigh - img.vmlow;
-	if (img.vmlow < 0xffffffe000000000ULL) { logs("xnu: unexpected link address"); return -22; }
+	if (img.vmlow < XNU_LINK_MIN) { logs("xnu: unexpected link address"); return -22; }
 	u64_t image_off = img.vmlow - XNU_WINDOW_BASE;
+#if defined(__aarch64__)
 	u64_t want = image_off + image_size + 0x60000 + BOOT_EXTRA + ((u64_t)ram_mb << 20);
 	int err = fki_contig_alloc(want, &img.region);
 	if (err) { logkv("xnu: contiguous allocation failed, err", (u64_t)err); return err; }
-	logkv("xnu: contiguous DRAM at phys", img.region.pa);
-	logkv("xnu: contiguous DRAM size", img.region.size);
+#else
+	/*
+	 * x86_64: XNU's boot_args names the image, the boot data and the memory map with 32-bit physical addresses, so
+	 * they stay below 4 GiB; the memory XNU manages is a region of its own, which may be anywhere (the physical map
+	 * XNU builds covers both, and the memory map's entries are 64 bits).
+	 */
+	u64_t want = image_off + image_size + 0x60000 + BOOT_EXTRA + (64ULL << 20);	/* (rounded up to a power of two) */
+	int err = fki_contig_alloc_max(want, 1ULL << 32, &img.region);
+	if (err) { logkv("xnu: no contiguous memory below 4 GiB for the image and boot data, err", (u64_t)err); return err; }
+	err = fki_contig_alloc((u64_t)ram_mb << 20, &xnu_dram);
+	if (err) { logkv("xnu: no contiguous region for XNU's memory, err", (u64_t)err); return err; }
+	logkv("xnu: XNU memory at phys", xnu_dram.pa);
+	logkv("xnu: XNU memory size", xnu_dram.size);
+#endif
+	logkv("xnu: image and boot data at phys", img.region.pa);
+	logkv("xnu: image and boot data size", img.region.size);
 	if (img.region.pa & 0x1fffff) { logs("xnu: region not 2 MiB aligned"); return -22; }
 
 	err = fki_contig_alloc(4096, &l2page);
@@ -2562,8 +3033,7 @@ static int run_m2b(void)
 	logkv("xnu: bootstrap window base", XNU_WINDOW_BASE);
 	logkv("xnu: bootstrap window bytes", boot_map);
 	for (u64_t o = 0; o < boot_map; o += 0x200000) {
-		/* 2 MiB block: normal WB (AttrIdx 0 in Linux's MAIR), inner shareable, AF, EL1 RWX, UXN */
-		l2[first + (o >> 21)] = (img.region.pa + o) | (1ULL << 54) | (1ULL << 10) | (3ULL << 8) | 1;
+		l2[first + (o >> 21)] = XNU_BLOCK_DESC(img.region.pa + o);
 	}
 	unsigned long long *l1; fki_u64 l1pa;
 	err = fki_window_l1(XNU_WINDOW_BASE, &l1, &l1pa);
@@ -2575,16 +3045,25 @@ static int run_m2b(void)
 	window_slot = &l1[idx];
 	window_l1 = l1;
 	window_owned[idx] = 1;
-	fki_window_set(window_slot, l2page.pa | 3);
+	fki_window_set(window_slot, XNU_TABLE_DESC(l2page.pa));
 	logs("xnu: bootstrap window mapped");
 
 	unsigned char *base = (unsigned char *)XNU_WINDOW_BASE;
 	err = macho_copy(&img, base + image_off);
 	if (err) { logkv("xnu: macho_copy failed, err", (u64_t)err); return err; }
 	img.slide = 0;
+#if !defined(__aarch64__)
+	err = x86_patch_rdpid(base + image_off, image_size);
+	if (err) return err;
+	/* the kernel's own code at its link address first, then its LINUX64 entry */
+	err = probe_xnu_code();
+	if (err) return err;
+	return enter_x86_init();
+#else
 	struct boot_args_v2 *ba = build_boot(base, img.region.pa, img.region.size, image_off, image_size);
 	if (!ba) return -22;
 	return enter_arm_init(ba);
+#endif
 }
 
 /* Pure EL0 host M2b: host manages the high window via fki_kmem_alloc; no contiguous multi-GB RAM needed. */
@@ -2658,6 +3137,7 @@ static void xnu_cleanup(void)
 			if (img.region.va) fki_kmem_free(&img.region);
 		} else {
 			if (img.region.va) fki_contig_free(&img.region);
+			if (xnu_dram.va) fki_contig_free(&xnu_dram);
 			if (l2page.va) fki_contig_free(&l2page);
 		}
 	} else if (img.region.va) {
@@ -2665,6 +3145,8 @@ static void xnu_cleanup(void)
 	}
 	img.region.va = 0;
 	img.region.handle = 0;
+	xnu_dram.va = 0;
+	xnu_dram.handle = 0;
 	l2page.va = 0;
 	l2page.handle = 0;
 	if (blob) { fki_blob_put(blob); blob = 0; }
@@ -2757,10 +3239,12 @@ static int __init xnu_init(void)
 		logkv("xnu: region size", img.region.size);
 	}
 
+#if defined(__aarch64__)
 	fki_random(&xnu_W.xnu_keys, sizeof(xnu_W.xnu_keys));
 	xnu_W.xnu_keys.sctlr_en = ~0ULL;
 	fki_random(&xnu_user_keys, sizeof(xnu_user_keys));
 	xnu_user_keys.sctlr_en = ~0ULL;
+#endif
 
 	err = mode == 1 ? run_m1() : mode == 3 ? (el0_mode ? run_m2b_el0() : run_m2b()) : run_m2a();
 	if (err)

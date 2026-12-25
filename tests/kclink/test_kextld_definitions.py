@@ -141,6 +141,11 @@ class Objects(unittest.TestCase):
         with self.assertRaises(kextld.LinkError):
             kextld.Obj(self.obj(CPU_TYPE_ARM64, 0xc0000002, filetype=2))    # an executable, not an object
 
+    def test_x86_64_links_take_x86_64_objects_only(self):
+        kextld.Obj(self.obj(0x01000007, 3), 'x86_64')
+        with self.assertRaises(kextld.LinkError):
+            kextld.Obj(self.obj(CPU_TYPE_ARM64, 0xc0000002), 'x86_64')
+
 
 if __name__ == '__main__':
     unittest.main()

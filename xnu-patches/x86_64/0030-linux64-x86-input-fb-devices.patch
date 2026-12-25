@@ -1,0 +1,228 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 60d8aa6..2683e0d 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -101,6 +101,7 @@ bsd/dev/dtrace/fasttrap.c		optional config_dtrace
+ ./systrace_args.c			optional config_dtrace
+ 
+ bsd/dev/random/randomdev.c		standard
++bsd/dev/linux64_dev.c		standard
+ 
+ bsd/dev/memdev.c			standard
+ bsd/dev/mem.c				standard
+diff --git a/bsd/dev/linux64_dev.c b/bsd/dev/linux64_dev.c
+new file mode 100644
+index 0000000..1c90d9f
+--- /dev/null
++++ b/bsd/dev/linux64_dev.c
+@@ -0,0 +1,169 @@
++/*
++ * The hosted x86_64 XNU's screen and input as device nodes, for a window system that is not Apple's:
++ *   /dev/fb0       the boot framebuffer: pwrite() pixels (32 bits, BGRA), ioctl for its size and the console's font
++ *   /dev/xnuinput  read() the host's input events, whole 8-byte Linux evdev records {u16 type, u16 code, s32 value}
++ * While /dev/fb0 is open for drawing (FBIO_GRAB) the kernel's text console writes only to the host's log.
++ */
++#if defined(LINUX64) && defined(__x86_64__)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/conf.h>
++#include <sys/errno.h>
++#include <sys/ioctl.h>
++#include <sys/proc.h>
++#include <sys/uio.h>
++#include <sys/vnode.h>
++#include <miscfs/devfs/devfs.h>
++#include <console/video_console.h>
++#include <console/serial_protos.h>
++
++extern struct vc_info vinfo;
++extern unsigned char iso_font[256 * 16];
++extern long linux64_input_read(void *buffer, unsigned long size);
++
++struct xnu_fbinfo {
++	uint32_t width, height, rowbytes, depth;
++};
++#define FBIO_GETINFO _IOR('F', 1, struct xnu_fbinfo)
++#define FBIO_GRAB    _IO('F', 2)
++#define FBIO_RELEASE _IO('F', 3)
++#define FBIO_GETFONT _IOR('F', 4, unsigned char[256 * 16])
++
++static int fb_grabbed;
++
++static size_t
++fb_size(void)
++{
++	return vinfo.v_baseaddr ? (size_t)vinfo.v_rowbytes * vinfo.v_height : 0;
++}
++
++static void
++fb_release(void)
++{
++	if (fb_grabbed) {
++		fb_grabbed = 0;
++		(void)switch_to_video_console();
++	}
++}
++
++static int
++fb_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	return fb_size() ? 0 : ENXIO;
++}
++
++static int
++fb_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	fb_release();
++	return 0;
++}
++
++static int
++fb_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	size_t size = fb_size();
++	off_t off = uio_offset(uio);
++
++	if (off < 0 || (size_t)off >= size) {
++		return uio_resid(uio) ? ENOSPC : 0;
++	}
++	user_ssize_t n = uio_resid(uio);
++	if ((size_t)n > size - (size_t)off) {
++		n = (user_ssize_t)(size - (size_t)off);
++	}
++	return uiomove((char *)vinfo.v_baseaddr + off, (int)n, uio);
++}
++
++static int
++fb_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused struct proc *p)
++{
++	switch (cmd) {
++	case FBIO_GETINFO: {
++		struct xnu_fbinfo *i = (struct xnu_fbinfo *)data;
++		i->width = vinfo.v_width;
++		i->height = vinfo.v_height;
++		i->rowbytes = vinfo.v_rowbytes;
++		i->depth = vinfo.v_depth;
++		return 0;
++	}
++	case FBIO_GRAB:
++		if (!fb_grabbed) {
++			fb_grabbed = 1;
++			(void)switch_to_serial_console();
++		}
++		return 0;
++	case FBIO_RELEASE:
++		fb_release();
++		return 0;
++	case FBIO_GETFONT:
++		memcpy(data, iso_font, sizeof(iso_font));
++		return 0;
++	}
++	return ENOTTY;
++}
++
++static int
++input_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	return 0;
++}
++
++static int
++input_read(__unused dev_t dev, struct uio *uio, int ioflag)
++{
++	char buf[512];
++
++	for (;;) {
++		user_ssize_t want = uio_resid(uio) & ~7;
++		if (want < 8) {
++			return EINVAL;
++		}
++		if (want > (user_ssize_t)sizeof(buf)) {
++			want = sizeof(buf);
++		}
++		long n = linux64_input_read(buf, (unsigned long)want);
++		if (n < 0) {
++			return ENODEV;	/* the host has no input source */
++		}
++		if (n > 0) {
++			return uiomove(buf, (int)n, uio);
++		}
++		if (ioflag & IO_NDELAY) {
++			return EWOULDBLOCK;
++		}
++		struct timespec ts = { .tv_sec = 0, .tv_nsec = 10 * 1000 * 1000 };
++		int e = msleep((caddr_t)&input_open, NULL, PZERO | PCATCH, "xnuinput", &ts);
++		if (e != EWOULDBLOCK) {
++			return e;
++		}
++	}
++}
++
++static const struct cdevsw fb_cdevsw = {
++	.d_open = fb_open, .d_close = fb_close, .d_read = eno_rdwrt, .d_write = fb_write, .d_ioctl = fb_ioctl,
++	.d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select, .d_mmap = eno_mmap, .d_strategy = eno_strat,
++	.d_reserved_1 = eno_getc, .d_reserved_2 = eno_putc,
++};
++static const struct cdevsw input_cdevsw = {
++	.d_open = input_open, .d_close = eno_opcl, .d_read = input_read, .d_write = eno_rdwrt, .d_ioctl = eno_ioctl,
++	.d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select, .d_mmap = eno_mmap, .d_strategy = eno_strat,
++	.d_reserved_1 = eno_getc, .d_reserved_2 = eno_putc,
++};
++
++void linux64_dev_init(void);
++void
++linux64_dev_init(void)
++{
++	int major = cdevsw_add(-1, &fb_cdevsw);
++	if (major < 0) {
++		panic("linux64_dev_init: no major number for fb");
++	}
++	devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "fb0");
++	major = cdevsw_add(-1, &input_cdevsw);
++	if (major < 0) {
++		panic("linux64_dev_init: no major number for xnuinput");
++	}
++	devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "xnuinput");
++}
++#endif /* LINUX64 && __x86_64__ */
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index ffe7ce0..fb55a94 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1004,6 +1004,12 @@ bsd_init(void)
+ 		devfs_kernel_mount(mounthere);
+ 	}
+ #endif /* DEVFS */
++#if defined(LINUX64) && defined(__x86_64__)
++	{	/* the screen and input device nodes: devfs takes nodes only once it is up */
++		extern void linux64_dev_init(void);
++		linux64_dev_init();
++	}
++#endif
+ 
+ #if CONFIG_BASESYSTEMROOT
+ #if CONFIG_IMAGEBOOT
+diff --git a/osfmk/x86_64/linux64.c b/osfmk/x86_64/linux64.c
+index 3aa04ce..9c44e79 100644
+--- a/osfmk/x86_64/linux64.c
++++ b/osfmk/x86_64/linux64.c
+@@ -167,6 +167,19 @@ linux64_net_send(const void *frame, unsigned long length)
+ 	return q.result > 0 ? (long)length : 0;
+ }
+ 
++long linux64_input_read(void *buffer, unsigned long size);
++long
++linux64_input_read(void *buffer, unsigned long size)
++{
++	struct linux64_buf_req q = { .buf = buffer, .len = size, .result = 0 };
++
++	if (linux64_hook == 0) {
++		return -19;
++	}
++	linux64_call2(LINUX64_CALL_INPUT_READ, (unsigned long)&q, 0);
++	return q.result;
++}
++
+ long linux64_net_recv(void *buffer, unsigned long size);
+ long
+ linux64_net_recv(void *buffer, unsigned long size)

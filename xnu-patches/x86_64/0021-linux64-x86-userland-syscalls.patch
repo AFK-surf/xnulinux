@@ -1,0 +1,150 @@
+diff --git a/bsd/dev/i386/systemcalls.c b/bsd/dev/i386/systemcalls.c
+index a352414..1b5e57c 100644
+--- a/bsd/dev/i386/systemcalls.c
++++ b/bsd/dev/i386/systemcalls.c
+@@ -329,6 +329,13 @@ unix_syscall64(x86_saved_state_t *state)
+ 		args_start_at_rdi = TRUE;
+ 		args_in_regs = 6;
+ 	}
++#if defined(LINUX64)
++	if (__improbable(callp->sy_call == (sy_call_t *)nosys)) {	/* LINUX64: log missing UNIX syscalls before SIGSYS */
++		kprintf("linux64: nosys %d from pid %d %s rip 0x%llx rsp 0x%llx\n",
++		    code, proc_pid(p), p->p_comm,
++		    (unsigned long long)regs->isf.rip, (unsigned long long)regs->isf.rsp);
++	}
++#endif
+ 
+ 	if (callp->sy_narg != 0) {
+ 		assert(callp->sy_narg <= 8); /* size of uu_arg */
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index b5633e4..ebb4f0f 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -3768,6 +3768,11 @@ exit_with_mach_exception(
+ 
+ 	printf("[%s: killed] exiting with signal %d, force exiting the process\n",
+ 	    proc_best_name(p), SIGKILL);
++#if defined(LINUX64)
++	kprintf("linux64: [%s] fatal mach exception type %d code 0x%llx subcode 0x%llx reason ns %u code 0x%llx\n",
++	    proc_best_name(p), (int)exception.exception_type, (unsigned long long)exception.mx_code,
++	    (unsigned long long)exception.mx_subcode, reason->osr_namespace, (unsigned long long)reason->osr_code);
++#endif
+ 
+ 	/* consumes reason */
+ 	return exit_with_reason(p, W_EXITCODE(0, SIGKILL), NULL,
+diff --git a/bsd/kern/kern_fork.c b/bsd/kern/kern_fork.c
+index 1d8db27..17a5653 100644
+--- a/bsd/kern/kern_fork.c
++++ b/bsd/kern/kern_fork.c
+@@ -631,6 +631,19 @@ fork(proc_t parent_proc, __unused struct fork_args *uap, int32_t *retval)
+ 	return err;
+ }
+ 
++#if !CONFIG_VFORK
++/*
++ * LINUX64 (xnulinux): vfork, system call 66, which x86_64/arm64 configs leave out (!CONFIG_VFORK) but PureDarwin's
++ * userland (launchctl, etc.) calls. It is a fork: POSIX permits vfork to behave as fork, and libsyscall's vfork
++ * stub reads the same parent/child indicator (%edx / uu_rval[1]) that fork sets.
++ */
++int
++sys_vfork(proc_t parent_proc, __unused struct vfork_args *uap, int32_t *retval)
++{
++	return fork(parent_proc, NULL, retval);
++}
++#endif
++
+ 
+ /*
+  * cloneproc
+diff --git a/bsd/kern/syscalls.master b/bsd/kern/syscalls.master
+index c08a74c..c366306 100644
+--- a/bsd/kern/syscalls.master
++++ b/bsd/kern/syscalls.master
+@@ -120,7 +120,7 @@
+ #if CONFIG_VFORK
+ 66	AUE_VFORK	ALL	{ int vfork(void) NO_SYSCALL_STUB; }
+ #else
+-66	AUE_NULL	ALL	{ int nosys(void); }   { old vfork }
++66	AUE_FORK	ALL	{ int sys_vfork(void); }	{ LINUX64 vfork as fork for userlands that call it such as PureDarwin }
+ #endif
+ 67	AUE_NULL	ALL	{ int oslog_coproc_reg(const char *uuid, const char *file_path, size_t file_path_len) NO_SYSCALL_STUB; }
+ 68	AUE_NULL	ALL	{ int oslog_coproc(void *buff, uint64_t buff_len, uint32_t type, const char *uuid, uint64_t timestamp, uint32_t offset, uint32_t stream_log) NO_SYSCALL_STUB; }
+diff --git a/bsd/pthread/pthread_workqueue.c b/bsd/pthread/pthread_workqueue.c
+index cb27db6..dd0c94f 100644
+--- a/bsd/pthread/pthread_workqueue.c
++++ b/bsd/pthread/pthread_workqueue.c
+@@ -2117,6 +2117,22 @@ workq_open(struct proc *p, __unused struct workq_open_args *uap,
+ 		}
+ 
+ 		wq_max_cooperative_threads = num_cpus;
++#if defined(LINUX64)
++		{
++			/*
++			 * LINUX64 (xnulinux): hosted XNU has one CPU. Allow at least 4 constrained threads per
++			 * QoS bucket so workqueue waiters (dispatch_group_wait) can admit a worker.
++			 */
++			extern unsigned long linux64_hook;
++			if (linux64_hook) {
++				for (int b = 0; b < WORKQ_NUM_QOS_BUCKETS; b++) {
++					if (wq_max_parallelism[b] < 4) {
++						wq_max_parallelism[b] = 4;
++					}
++				}
++			}
++		}
++#endif
+ 
+ 		wq_init_constrained_limit = 0;
+ 	}
+diff --git a/osfmk/i386/bsd_i386.c b/osfmk/i386/bsd_i386.c
+index b306145..018a109 100644
+--- a/osfmk/i386/bsd_i386.c
++++ b/osfmk/i386/bsd_i386.c
+@@ -398,12 +398,24 @@ machdep_syscall64(x86_saved_state_t *state)
+ 		"machdep_syscall64: trapno=%d\n", trapno);
+ 
+ 	if (trapno < 0 || trapno >= machdep_call_count) {
++#if defined(LINUX64)
++		kprintf("linux64: invalid machdep trap %d (rax 0x%llx) rip 0x%llx rsp 0x%llx\n",
++		    trapno, (unsigned long long)regs->rax,
++		    (unsigned long long)regs->isf.rip, (unsigned long long)regs->isf.rsp);
++#endif
+ 		regs->rax = (unsigned int)kern_invalid(NULL);
+ 
+ 		thread_exception_return();
+ 		/* NOTREACHED */
+ 	}
+ 	entry = &machdep_call_table64[trapno];
++#if defined(LINUX64)
++	if (entry->routine.args_0 == kern_invalid) {
++		kprintf("linux64: kern_invalid machdep trap %d (rax 0x%llx) rip 0x%llx rsp 0x%llx\n",
++		    trapno, (unsigned long long)regs->rax,
++		    (unsigned long long)regs->isf.rip, (unsigned long long)regs->isf.rsp);
++	}
++#endif
+ 
+ 	KDBG(MACHDBG_CODE(DBG_MACH_MACHDEP_EXCP_SC_x86, trapno) | DBG_FUNC_START,
+ 	    regs->rdi, regs->rsi, regs->rdx);
+@@ -652,12 +664,22 @@ mach_call_munger64(x86_saved_state_t *state)
+ 	    regs->rdi, regs->rsi, regs->rdx, regs->r10, 0);
+ 
+ 	if (call_number < 0 || call_number >= mach_trap_count) {
++#if defined(LINUX64)
++		kprintf("linux64: invalid mach trap %d (rax 0x%llx) rip 0x%llx rsp 0x%llx\n",
++		    call_number, (unsigned long long)regs->rax,
++		    (unsigned long long)regs->isf.rip, (unsigned long long)regs->isf.rsp);
++#endif
+ 		i386_exception(EXC_SYSCALL, regs->rax, 1);
+ 		/* NOTREACHED */
+ 	}
+ 	mach_call = (mach_call_t)mach_trap_table[call_number].mach_trap_function;
+ 
+ 	if (mach_call == (mach_call_t)kern_invalid) {
++#if defined(LINUX64)
++		kprintf("linux64: kern_invalid mach trap %d (rax 0x%llx) rip 0x%llx rsp 0x%llx\n",
++		    call_number, (unsigned long long)regs->rax,
++		    (unsigned long long)regs->isf.rip, (unsigned long long)regs->isf.rsp);
++#endif
+ 		i386_exception(EXC_SYSCALL, regs->rax, 1);
+ 		/* NOTREACHED */
+ 	}

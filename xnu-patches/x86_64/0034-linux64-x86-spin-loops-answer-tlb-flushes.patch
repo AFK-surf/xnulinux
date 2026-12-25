@@ -1,0 +1,51 @@
+diff --git a/osfmk/kern/lock_rw_old.c b/osfmk/kern/lock_rw_old.c
+index 81e32ec..69f2a49 100644
+--- a/osfmk/kern/lock_rw_old.c
++++ b/osfmk/kern/lock_rw_old.c
+@@ -320,9 +320,14 @@ lck_rw_lock_pause(
+ 	boolean_t       interrupts_enabled)
+ {
+ #if X86_64
++#if defined(LINUX64)
++	(void) interrupts_enabled;      /* hosted, no interrupt reaches a spinning CPU, whether it takes them or not */
++	handle_pending_TLB_flushes();
++#else
+ 	if (!interrupts_enabled) {
+ 		handle_pending_TLB_flushes();
+ 	}
++#endif
+ 	cpu_pause();
+ #else
+ 	(void) interrupts_enabled;
+diff --git a/osfmk/kern/locks.c b/osfmk/kern/locks.c
+index 94a34dc..3d48aab 100644
+--- a/osfmk/kern/locks.c
++++ b/osfmk/kern/locks.c
+@@ -226,9 +226,14 @@ hw_spin_should_keep_spinning(
+ 	uint64_t now;
+ 
+ #if __x86_64__
++#if defined(LINUX64)
++	/* hosted, no interrupt reaches a spinning CPU, whether it takes them or not */
++	handle_pending_TLB_flushes();
++#else
+ 	if (!to.hwst_interruptible) {
+ 		handle_pending_TLB_flushes();
+ 	}
++#endif
+ #endif /* __x86_64__ */
+ 
+ 	if (__improbable(to.hwst_timeout == 0)) {
+diff --git a/osfmk/x86_64/copyio.c b/osfmk/x86_64/copyio.c
+index b2d66ff..fbf917b 100644
+--- a/osfmk/x86_64/copyio.c
++++ b/osfmk/x86_64/copyio.c
+@@ -132,6 +132,8 @@ linux64_pmap_lock_shared(pmap_t pmap, boolean_t *try_locked)
+ 		if (lck_rw_try_lock_shared(&pmap->pmap_rwl)) {
+ 			return TRUE;
+ 		}
++		/* the holder may be waiting for this CPU to flush its TLB, and hosted, no interrupt tells this loop */
++		handle_pending_TLB_flushes();
+ 		cpu_pause();
+ 	}
+ 	kprintf("linux64: copyio: pmap lock still held by another CPU after waiting, EFAULT\n");

@@ -1,0 +1,183 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 2683e0d..baf26a4 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -102,6 +102,7 @@ bsd/dev/dtrace/fasttrap.c		optional config_dtrace
+ 
+ bsd/dev/random/randomdev.c		standard
+ bsd/dev/linux64_dev.c		standard
++bsd/vfs/linux64_firmlink.c		standard
+ 
+ bsd/dev/memdev.c			standard
+ bsd/dev/mem.c				standard
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index 86cd5f7..a7004fd 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1653,6 +1653,10 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+ 		kprintf("linux64: [%s] pid %d exits, status 0x%x%s, reason ns %u code 0x%llx\n", p->p_comm, proc_getpid(p), (unsigned)rv,
+ 		    (rv & 0x7f) != 0 ? " (signal)" : "", exit_reason != OS_REASON_NULL ? exit_reason->osr_namespace : 0,
+ 		    exit_reason != OS_REASON_NULL ? (unsigned long long)exit_reason->osr_code : 0ULL);
++		if ((rv & 0x7f) == SIGABRT && p == current_proc()) {
++			extern void linux64_user_frames(void);
++			linux64_user_frames();
++		}
+ 	}
+ #endif
+ 
+diff --git a/bsd/vfs/linux64_firmlink.c b/bsd/vfs/linux64_firmlink.c
+new file mode 100644
+index 0000000..3d4ea76
+--- /dev/null
++++ b/bsd/vfs/linux64_firmlink.c
+@@ -0,0 +1,71 @@
++/*
++ * Firmlinks on the hosted x86_64 XNU's root. On a Mac, APFS makes the system volume's /private, /Library, /Users and so on one
++ * with the folders of the data volume, by a list on the disk, and every path the kernel reports has the short name. HFS+ has no
++ * such list: the system's startup hands it over, a folder at a time:
++ *   sysctl kern.linux64_firmlink="/private:/System/Volumes/Data/private"
++ * Both have to be folders, the second on another volume or outside of the first.
++ */
++#if defined(LINUX64) && defined(__x86_64__)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <sys/malloc.h>
++#include <sys/namei.h>
++#include <sys/proc.h>
++#include <sys/sysctl.h>
++#include <sys/vnode.h>
++#include <sys/vnode_internal.h>
++#include <kern/kalloc.h>
++
++static int
++linux64_firmlink(char *paths)
++{
++	vfs_context_t ctx = vfs_context_current();
++	vnode_t from = NULLVP, to = NULLVP;
++	char *target = strchr(paths, ':');
++	int error;
++
++	if (target == NULL) {
++		return EINVAL;
++	}
++	*target++ = '\0';
++	/* (what is a firmlink already is found as its target) */
++	if ((error = vnode_lookup(paths, VNODE_LOOKUP_NOFOLLOW, &from, ctx)) == 0 &&
++	    (error = vnode_lookup(target, VNODE_LOOKUP_NOFOLLOW, &to, ctx)) == 0) {
++		if (vnode_vtype(from) != VDIR || vnode_vtype(to) != VDIR) {
++			error = ENOTDIR;
++		} else if (from->v_fmlink != NULLVP || to->v_fmlink != NULLVP) {
++			error = EBUSY;
++		} else if (from == to || vnode_isvroot(from) || vnode_isvroot(to)) {
++			error = EINVAL;
++		} else {
++			error = vnode_setasfirmlink(from, to);
++		}
++	}
++	if (to != NULLVP) {
++		vnode_put(to);
++	}
++	if (from != NULLVP) {
++		vnode_put(from);
++	}
++	return error;
++}
++
++static int
++sysctl_linux64_firmlink SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	char *paths = kalloc_data(2 * MAXPATHLEN, Z_WAITOK | Z_ZERO);
++	int changed = 0;
++	int error = sysctl_io_string(req, paths, 2 * MAXPATHLEN, 0, &changed);
++
++	if (error == 0 && changed) {
++		error = linux64_firmlink(paths);
++	}
++	kfree_data(paths, 2 * MAXPATHLEN);
++	return error;
++}
++/* (root's to write, as every sysctl without CTLFLAG_ANYBODY) */
++SYSCTL_PROC(_kern, OID_AUTO, linux64_firmlink, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_linux64_firmlink, "A",
++    "makes a folder one with another: from:to");
++#endif /* LINUX64 && __x86_64__ */
+diff --git a/bsd/vfs/vfs_lookup.c b/bsd/vfs/vfs_lookup.c
+index b897c9c..274009d 100644
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -1156,6 +1156,20 @@ lookup_handle_found_vnode(struct nameidata *ndp, struct componentname *cnp, int
+ 		lookup_consider_update_cache(ndp->ni_dvp, dp, cnp, nc_generation);
+ 	}
+ 
++#if defined(LINUX64) && CONFIG_FIRMLINKS
++	/*
++	 * A firmlink that the name cache did not know: APFS follows its own, for others (linux64_firmlink.c) it is done here.
++	 */
++	if (dp->v_type == VDIR && dp->v_fmlink != NULLVP && !(cnp->cn_flags & CN_FIRMLINK_NOFOLLOW)) {
++		vnode_t target = NULLVP;
++
++		if (vnode_getfirmlink(dp, &target) == 0) {
++			vnode_put(dp);
++			ndp->ni_vp = dp = target;
++		}
++	}
++#endif
++
+ 	/*
+ 	 * Check to see if the vnode has been mounted on...
+ 	 * if so find the root of the mounted file system.
+diff --git a/osfmk/i386/trap.c b/osfmk/i386/trap.c
+index f033a12..c9a821b 100644
+--- a/osfmk/i386/trap.c
++++ b/osfmk/i386/trap.c
+@@ -1632,6 +1632,28 @@ copy_instruction_stream(thread_t thread, uint64_t rip, int __unused trap_code
+ 	}
+ }
+ 
++#if defined(LINUX64)
++extern void linux64_user_frames(void);
++/* the current thread's user frames, in the log */
++void
++linux64_user_frames(void)
++{
++	uintptr_t frames[24];
++	vm_map_t umap = current_map();
++	vm_map_entry_t first = NULL;
++	vm_map_ilk_lock_shared(umap);
++	(void)vm_map_lookup_or_next(umap, PAGE_SIZE, &first);
++	unsigned long long low = first ? (unsigned long long)first->vme_start : 0;
++	vm_map_ilk_unlock_shared(umap);
++	unsigned int n = backtrace_user(frames, 24, NULL, NULL);
++	kprintf("linux64:   program at 0x%llx, shared cache slide 0x%x, frames:", low, current_task()->task_shared_region_slide);
++	for (unsigned int i = 0; i < n; i++) {
++		kprintf(" 0x%lx", frames[i]);
++	}
++	kprintf("\n");
++}
++#endif
++
+ /*
+  * Handle exceptions for i386.
+  *
+@@ -1662,19 +1684,7 @@ i386_exception(
+ 		    (unsigned long long)subcode, ss ? (unsigned long long)ss->isf.rip : 0ULL, ss ? (unsigned long long)ss->isf.rsp : 0ULL);
+ 		/* who called: the user frames, with where the program and the shared cache are, to look their symbols up */
+ 		if (ss && exc != EXC_SYSCALL && exc != EXC_MACH_SYSCALL) {
+-			uintptr_t frames[24];
+-			vm_map_t umap = current_map();
+-			vm_map_entry_t first = NULL;
+-			vm_map_ilk_lock_shared(umap);
+-			(void)vm_map_lookup_or_next(umap, PAGE_SIZE, &first);
+-			unsigned long long low = first ? (unsigned long long)first->vme_start : 0;
+-			vm_map_ilk_unlock_shared(umap);
+-			unsigned int n = backtrace_user(frames, 24, NULL, NULL);
+-			kprintf("linux64:   program at 0x%llx, shared cache slide 0x%x, frames:", low, current_task()->task_shared_region_slide);
+-			for (unsigned int i = 0; i < n; i++) {
+-				kprintf(" 0x%lx", frames[i]);
+-			}
+-			kprintf("\n");
++			linux64_user_frames();
+ 		}
+ 		if (exc == EXC_BAD_ACCESS) {
+ 			vm_map_t map = current_map();

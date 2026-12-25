@@ -63,6 +63,21 @@ struct fki_utcb_stop {
 	fki_u64 fault_addr, fault_ip, esr;
 };
 
+/* x86_64 Ring 3 register state and stop info (native Ring-0 x86_64 hosts). */
+struct fki_x86_user_regs {
+	fki_u64 rax, rbx, rcx, rdx, rdi, rsi, rbp, rsp;
+	fki_u64 r8, r9, r10, r11, r12, r13, r14, r15;
+	fki_u64 rip, rflags;
+	fki_u64 fs_base, gs_base;
+};
+
+struct fki_x86_user_stop {
+	int kind;		/* FKI_STOP_* */
+	unsigned int trapno;	/* hardware vector (0..255), 0 for SYSCALL */
+	fki_u64 error_code;	/* hardware error code (0 if none) */
+	fki_u64 cr2;		/* faulting address on #PF */
+};
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -92,12 +107,18 @@ int fki_random_wait(void);
  * the hardware walks). va is a kernel linear-map address (RW, not executable). size rounds up to a power of two.
  */
 int fki_contig_alloc(unsigned long size, struct fki_region *r);
+/*
+ * The same, but only a region that ends below `limit` (a physical address): x86's boot data is named by XNU's boot_args
+ * with 32-bit physical addresses, so it must lie below 4 GiB, while the memory XNU manages may be anywhere.
+ */
+int fki_contig_alloc_max(unsigned long size, fki_u64 limit, struct fki_region *r);
 void fki_contig_free(struct fki_region *r);
 /*
  * The top foreign window: the L1 table that Linux's TTBR1 L0 entry for va points to. On a 4K, 4-level (48-bit)
  * TTBR1 host, if the top L0 entry (index 511) is empty, fki_window_l1() asks Linux to allocate and install that
  * PUD/L1 table; Linux owns the table permanently (at most one 4 KiB page) and later loads reuse it. A foreign
- * kernel may own L1 entries Linux leaves empty in that table; fki_window_set installs one (then a full TLB flush).
+ * kernel may own L1 entries Linux leaves empty in that table; fki_window_set installs one (then a full TLB flush: of every CPU,
+ * or of this one only when called with interrupts off, by the foreign kernel from its own context, as its range's only user).
  */
 int fki_window_l1(unsigned long va, unsigned long long **l1_va, fki_u64 *l1_pa);
 void fki_window_set(unsigned long long *slot, fki_u64 desc);
@@ -142,6 +163,12 @@ int fki_utcb_resume(void *utcb, struct fki_utcb_regs *regs, struct fki_utcb_stop
 int fki_utcb_sync_regs(void *utcb, struct fki_utcb_regs *regs);
 int fki_utcb_fpu_read(void *utcb, void *buf, unsigned long len);
 int fki_utcb_fpu_write(void *utcb, const void *buf, unsigned long len);
+/*
+ * Native Ring-0 x86_64 user execution: sync Linux's upper PML4 slots [256..511] into a user PML4,
+ * and run one Ring 3 slice under cr3 (the PML4's address, with 5-level paging too) until a syscall, page fault, exception, or host IRQ.
+ */
+int fki_x86_user_pml4_sync(fki_u64 *pml4);
+int fki_x86_user_run(fki_u64 cr3, struct fki_x86_user_regs *regs, struct fki_x86_user_stop *stop);
 /*
  * Called from inside fki_enter() (preemption and IRQs off): let Linux run (IRQs and preemption on)
  * until the counter reaches deadline or max_ns pass, or fki_kick_cpu() is called for this CPU, then return with them off

@@ -1,0 +1,21 @@
+diff --git a/osfmk/vm/vm_resident.c b/osfmk/vm/vm_resident.c
+index 8bebebb..5fa6e12 100644
+--- a/osfmk/vm/vm_resident.c
++++ b/osfmk/vm/vm_resident.c
+@@ -10953,6 +10953,16 @@ vm_tag_bt(void)
+ 			site = OSKextGetAllocationSiteForCaller(retaddr);
+ 			break;
+ 		}
++#if defined(LINUX64)
++		/*
++		 * Frames of a downward-growing stack ascend. A thread that XNU entered through the host's world switch ends in a
++		 * frame whose saved pointer is its own, and the walk, bounded only by the stack, then never ends (the CPU spins here
++		 * with interrupts off, which a hosted system cannot get out of).
++		 */
++		if (frameptr_next <= frameptr) {
++			break;
++		}
++#endif
+ 		frameptr = frameptr_next;
+ 	}
+ 

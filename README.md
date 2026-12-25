@@ -7,8 +7,16 @@ module (`xnu.ko`) inside an unmodified arm64 Linux kernel. The hosted XNU drives
 processes run natively next to Linux processes on the same CPUs, with no hypervisor between them. Linux lends XNU its
 memory, timers, files, network and GPU through a small interface module (`fki.ko`).
 
-With a stock Ubuntu kernel, `insmod xnu.ko` boots a macOS 27 system disk made by Apple's own installer to the
+On arm64, with a stock Ubuntu kernel, `insmod xnu.ko` boots a macOS 27 system disk made by Apple's own installer to the
 desktop: loginwindow, WindowServer, Dock, Finder, Safari and Chrome.
+
+An x86_64 port is under way: on an x86_64 Linux host, `xnu.ko` boots a kernel collection with kexts built from source
+(corecrypto, AMFI, pthread) through `kernel_bootstrap` and BSD's startup, mounts the root, and runs Darwin's own userland at
+Ring 3 -- in the VM test that is PureDarwin's x86_64 root, which boots to `zsh` with networking and a small desktop of this
+repository's, on Intel and AMD CPU models, with nothing of Apple's. With the kexts and the recovery system of a macOS 26
+installer of your own, macOS Recovery runs too (`scripts/x86-macos.sh`): its windows, Terminal, Disk Utility and web browser,
+with keyboard, pointer and network. So does the full system's desktop, from the same package: Finder, the Dock, Safari, System
+Settings, in root's session, as the login does not run. Status, build and limits: `docs/x86_64-port.md`.
 
 ![macOS and Linux userspace side by side](docs/images/macos-and-linux.jpg)
 

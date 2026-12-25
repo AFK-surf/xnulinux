@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# The x86_64 port on the machine the job gets, an AMD or an Intel one (the first step says which): XNU and its kexts built from
+# source as docs/x86_64-port.md says, then, in a KVM guest that sees the machine's own CPU, FKI's probe (Ring 3 included) and
+# XNU booted to its first user program (on two emulated CPUs too) and, on three CPUs, PureDarwin's userland to its shell with some work
+# to do. The build fetches what its scripts fetch onto the runner and keeps none of it: no artifact, no cache.
+name: x86_64
+on:
+  push:
+    paths:
+      - .github/workflows/x86_64.yml
+      - fki-ko/**
+      - xnu-ko/**
+      - xnu-patches/x86_64/**
+      - xnu-patches/include/**
+      - kexts/**
+      - scripts/x86-*.sh
+      - scripts/puredarwin-root.sh
+      - scripts/mk-puredarwin-disk.sh
+      - scripts/kclink/**
+  pull_request:
+    paths:
+      - .github/workflows/x86_64.yml
+      - fki-ko/**
+      - xnu-ko/**
+      - xnu-patches/x86_64/**
+      - xnu-patches/include/**
+      - kexts/**
+      - scripts/x86-*.sh
+      - scripts/puredarwin-root.sh
+      - scripts/mk-puredarwin-disk.sh
+      - scripts/kclink/**
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+defaults:
+  run:
+    shell: bash
+jobs:
+  boot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      SUDO: sudo
+    steps:
+      - uses: actions/checkout@v4
+      - name: The machine
+        run: |
+          grep -m3 -E 'vendor_id|model name|cpu family' /proc/cpuinfo; uname -r; nproc; free -g | sed -n 2p; df -h /
+          ls -l /dev/kvm; sudo chmod 666 /dev/kvm; sudo cp "/boot/vmlinuz-$(uname -r)" "$RUNNER_TEMP/vmlinuz"; sudo chmod a+r "$RUNNER_TEMP/vmlinuz"
+          echo "VMLINUZ=$RUNNER_TEMP/vmlinuz" >> "$GITHUB_ENV"
+      - name: Tools
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+          echo 'deb http://apt.llvm.org/noble/ llvm-toolchain-noble-21 main' | sudo tee /etc/apt/sources.list.d/llvm21.list >/dev/null
+          sudo apt-get update -q
+          sudo apt-get install -y -q build-essential autoconf automake libtool pkg-config git python3 python3-mako python3-yaml \
+            python3-packaging meson ninja-build cmake bison flex m4 unifdef tcsh pax libbsd-dev libmd-dev uuid-dev libssl-dev \
+            zlib1g-dev cpio xz-utils zstd ccache llvm-21 clang-21 lld-21 7zip qemu-system-x86 busybox-static gdisk hfsprogs \
+            "linux-headers-$(uname -r)"
+      - name: fki's probe
+        run: bash fki-ko/test/x86probe/run.sh "$RUNNER_TEMP/probe"
+      - name: XNU
+        run: |
+          bash scripts/x86-xnu-build.sh "$HOME/w" > "$RUNNER_TEMP/xnu.log" 2>&1 || { grep -m20 'error:' "$RUNNER_TEMP/xnu.log"; tail -60 "$RUNNER_TEMP/xnu.log"; exit 1; }
+          bash scripts/x86-kc-build.sh "$HOME/w" > "$RUNNER_TEMP/kc.log" 2>&1 || { tail -60 "$RUNNER_TEMP/kc.log"; exit 1; }
+          ls -l "$HOME/w/out/kc-x86.bin"
+      - name: XNU to its first user program, one CPU
+        run: bash xnu-ko/test/x86world/run-vm.sh "$RUNNER_TEMP/vm1" "$HOME/w/out/kc-x86.bin" | tail -40
+      - name: The same on emulated CPUs, one without RDPID and one with 5-level page tables
+        run: |
+          export QEMU_ACCEL=tcg,thread=multi RUN_SECONDS=600
+          for cpu in Haswell-noTSX max,la57=on; do
+            QEMU_CPU=$cpu bash xnu-ko/test/x86world/run-vm.sh "$RUNNER_TEMP/tcg" "$HOME/w/out/kc-x86.bin" | tail -15
+          done
+      - name: PureDarwin's userland on three CPUs
+        run: |
+          sudo modprobe hfsplus || { sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" && sudo modprobe hfsplus; }
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o pd.img.zst https://github.com/PureDarwin/PureDarwin/releases/download/v2026.12.1/puredarwin-minimal-2026.12.1.20261218.1115.111aea1-x86_64.img.zst
+          echo "2b23dce03ad16b9f996794ace231c2479b38ab3ae8132afd11ae186a243e6c94  pd.img.zst" | sha256sum -c
+          zstd -qd pd.img.zst
+          bash "$GITHUB_WORKSPACE/scripts/puredarwin-root.sh" pd.img root.tar.gz
+          bash "$GITHUB_WORKSPACE/scripts/mk-puredarwin-disk.sh" root.tar.gz pd-hfs.img
+          export DISK=$RUNNER_TEMP/pd-hfs.img XNU_CPUS=3 XNU_MODARGS=monitor_cpu=-1 RUN_SECONDS=300 CONSOLE_DELAY=25	# a runner is about 8 times slower than a PC
+          export CONSOLE_INPUT='i=0; while [ $i -lt 20 ]; do i=$((i+1)); ls -lR /usr /System > /dev/null & ls -lR / > /dev/null; wait; done; echo loops-$i-done\n'
+          bash "$GITHUB_WORKSPACE/xnu-ko/test/x86world/run-vm.sh" "$RUNNER_TEMP/pd" "$HOME/w/out/kc-x86.bin" > "$RUNNER_TEMP/pd.log" 2>&1 || { tail -60 "$RUNNER_TEMP/pd.log"; exit 1; }
+          grep -a 'exits, status\|XNU panic\|loops-' "$RUNNER_TEMP/pd/guest.log" | tail -20
+          grep loops-20-done "$RUNNER_TEMP/pd/guest.log"

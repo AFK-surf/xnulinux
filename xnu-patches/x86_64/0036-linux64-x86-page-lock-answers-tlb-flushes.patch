@@ -1,0 +1,44 @@
+diff --git a/osfmk/i386/bit_routines.h b/osfmk/i386/bit_routines.h
+index f3b279a..2668118 100644
+--- a/osfmk/i386/bit_routines.h
++++ b/osfmk/i386/bit_routines.h
+@@ -71,6 +71,31 @@
+  *	General bit-lock routines.
+  */
+ 
++#if defined(LINUX64)
++#include <i386/machine_cpu.h>
++/*
++ * Hosted by xnu.ko: the holder of a physical page's lock may wait for this CPU to flush its TLB, and no interrupt comes while
++ * it spins: cpu_pause() answers.
++ */
++static inline void
++linux64_bit_lock(int bit, void *l)
++{
++	volatile int *word = (volatile int *)l;
++	bool held;
++
++	for (;;) {
++		__asm__ volatile ("lock; btsl %2, %1" : "=@ccc"(held), "+m"(*word) : "r"(bit) : "memory");
++		if (!held) {
++			return;
++		}
++		do {
++			cpu_pause();
++			__asm__ volatile ("btl %2, %1" : "=@ccc"(held) : "m"(*word), "r"(bit) : "memory");
++		} while (held);
++	}
++}
++#define bit_lock(bit, l)        linux64_bit_lock((int)(bit), (l))
++#else
+ #define	bit_lock(bit,l)							\
+ 	__asm__ volatile("	jmp	1f	\n			\
+ 		 	0:	btl	%0, %1	\n			\
+@@ -81,6 +106,7 @@
+ 								:	\
+ 			"r" (bit), "m" (*(volatile int *)(l))	:	\
+ 			"memory");
++#endif
+ 
+ #define	bit_unlock(bit,l)						\
+ 	__asm__ volatile("	lock		\n			\

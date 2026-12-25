@@ -1,0 +1,564 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 2467b24..0c3492b 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5361,7 +5361,12 @@ bad:
+ 			error = task_set_conclave_mem_limit_internal(new_task, px_sa.psa_conclave_mem_limit);
+ 		}
+ 
+-#if CONFIG_PROC_RESOURCE_LIMITS
++#if CONFIG_PROC_RESOURCE_LIMITS && !(defined(LINUX64) && defined(__x86_64__))
++		/*
++		 * Hosted on x86_64 the limits in the attributes are not taken: the PureDarwin launchd's spawn attributes carry
++		 * soft 32740 / hard 8 file descriptors in every spawn (they do not follow this kernel's layout), and a process with
++		 * 9 descriptors was killed at the hard limit.
++		 */
+ 		if (imgp->ip_px_sa != NULL && (px_sa.psa_port_soft_limit > 0 || px_sa.psa_port_hard_limit > 0)) {
+ 			task_set_port_space_limits(new_task, (uint32_t)px_sa.psa_port_soft_limit,
+ 			    (uint32_t)px_sa.psa_port_hard_limit);
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+index 6ebeff1..2889fdf 100644
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -2371,6 +2371,71 @@ public:
+ OSDefineMetaClassAndStructors(IOPanicPlatform, IOPlatformExpert);
+ 
+ #if defined(LINUX64)
++/*
++ * The CPUs, which AppleACPIPlatform and its CPU driver read from the ACPI tables and register on a Mac: here the host
++ * gives their number in the boot-arg xnulinux_cpus (xnu.ko's cpus parameter). XNU CPU n is Linux CPU n; all are registered
++ * first and then started in order, as the ACPI driver does. Four CPUs and a bit: a host CPU number must differ from the
++ * others' in the low four bits (LINUX64_CPU_SLOT), which xnu.ko enforces.
++ */
++extern "C" void linux64_cpu_signal(int cpu);
++
++/* The IOCPU XNU's machine layer calls (PE_cpu_machine_init and the rest) for each registered CPU: the host's CPUs */
++class Linux64CPU : public IOCPU
++{
++	OSDeclareDefaultStructors(Linux64CPU);
++
++public:
++	void
++	setNumber(UInt32 n)
++	{
++		setCPUNumber(n);
++	}
++	void initCPU(bool boot) APPLE_KEXT_OVERRIDE
++	{
++		setCPUState(kIOCPUStateRunning);
++		(void)boot;
++	}
++	void quiesceCPU(void) APPLE_KEXT_OVERRIDE {}
++	void haltCPU(void) APPLE_KEXT_OVERRIDE { setCPUState(kIOCPUStateStopped); }
++	kern_return_t startCPU(vm_offset_t, vm_offset_t) APPLE_KEXT_OVERRIDE { return KERN_SUCCESS; }	/* intel_startCPU asks the host */
++	void signalCPU(IOCPU * target) APPLE_KEXT_OVERRIDE { linux64_cpu_signal((int)target->getCPUNumber()); }
++	const OSSymbol * getCPUName(void) APPLE_KEXT_OVERRIDE { return OSSymbol::withCStringNoCopy("xnulinux CPU"); }
++};
++
++OSDefineMetaClassAndStructors(Linux64CPU, IOCPU);
++
++static void
++linux64_register_cpus(void)
++{
++	uint32_t n = 1;
++
++	/* xnu.ko's cpus parameter: the host's CPUs XNU may run on (boot-arg xnulinux_cpus) */
++	if (!PE_parse_boot_argn("xnulinux_cpus", &n, sizeof(n)) || n < 1) {
++		n = 1;
++	}
++	Linux64CPU * objs[16] = {};
++	if (n > 16) {
++		n = 16;
++	}
++	ml_set_max_cpus(n);
++	for (unsigned i = 0; i < n; i++) {
++		objs[i] = OSTypeAlloc(Linux64CPU);
++		if (objs[i] == NULL || !objs[i]->init()) {
++			panic("linux64: no IOCPU for CPU %u", i);
++		}
++		objs[i]->setNumber(i);
++	}
++	for (unsigned start = 0; start < 2; start++) {
++		for (unsigned i = 0; i < n; i++) {
++			processor_t proc;
++			if (ml_processor_register((cpu_id_t)objs[i], i, &proc, i == 0, start) != KERN_SUCCESS) {
++				IOLog("linux64: CPU %u %s failed\n", i, start ? "start" : "registration");
++			}
++		}
++	}
++	IOLog("linux64: %u CPU(s) registered\n", n);
++}
++
+ /*
+  * hw.machine, hw.model, hw.target and hw.product of a hosted system: a Mac's platform driver reads them from the firmware's
+  * tables, and there is none here, so the names say what runs (userland asks for them at startup and a failure is EINVAL).
+@@ -2430,8 +2495,7 @@ IOPanicPlatform::start(IOService * provider)
+ 		return false;
+ 	}
+ 	registerService();
+-	/* the CPU count, which AppleACPIPlatform reports from the ACPI tables on a Mac: the host runs XNU on one CPU */
+-	ml_set_max_cpus(1);
++	linux64_register_cpus();
+ 	return true;
+ #endif
+ 	panic("Unable to find driver for this platform: \"%s\".",
+diff --git a/osfmk/i386/cpu_threads.c b/osfmk/i386/cpu_threads.c
+index e2494e9..f1f26fa 100644
+--- a/osfmk/i386/cpu_threads.c
++++ b/osfmk/i386/cpu_threads.c
+@@ -1029,6 +1029,15 @@ x86_validate_topology(void)
+ 		debug_topology_print();
+ 	}
+ 
++#if defined(LINUX64)
++	/*
++	 * The topology CPUID describes is the host's whole package; a hosted XNU runs on as many of its CPUs as xnu.ko gives it
++	 * (and a guest or a hybrid CPU's CPUID need not agree with them), so what is registered is not the package: nothing to
++	 * check here.
++	 */
++	return;
++#endif
++
+ 	/*
+ 	 * Called after processors are registered but before non-boot processors
+ 	 * are started:
+diff --git a/osfmk/i386/i386_init.c b/osfmk/i386/i386_init.c
+index e124c38..7b8c62d 100644
+--- a/osfmk/i386/i386_init.c
++++ b/osfmk/i386/i386_init.c
+@@ -1054,21 +1054,26 @@ do_init_slave(boolean_t fast_restart)
+ 	postcode(I386_INIT_SLAVE);
+ 
+ 	if (!fast_restart) {
++#if !defined(LINUX64)
+ 		/* Ensure that caching and write-through are enabled */
+ 		set_cr0(get_cr0() & ~(CR0_NW | CR0_CD));
++#endif
+ 
+ 		DBG("i386_init_slave() CPU%d: phys (%d) active.\n",
+ 		    get_cpu_number(), get_cpu_phys_number());
+ 
+ 		assert(!ml_get_interrupts_enabled());
+ 
++#if !defined(LINUX64)
+ 		cpu_syscall_init(current_cpu_datap());
++#endif
+ 		pmap_cpu_init();
+ 
+-#if CONFIG_MCA
++#if CONFIG_MCA && !defined(LINUX64)	/* the machine-check banks are Linux's */
+ 		mca_cpu_init();
+ #endif
+ 
++#if !defined(LINUX64)	/* the local APIC, MTRRs, microcode, LBRs and the PAT are Linux's */
+ 		LAPIC_INIT();
+ 		/*
+ 		 * Note that the true argument here does not necessarily mean we're
+@@ -1081,9 +1086,11 @@ do_init_slave(boolean_t fast_restart)
+ 		lapic_configure(true);
+ 		LAPIC_DUMP();
+ 		LAPIC_CPU_MAP_DUMP();
++#endif
+ 
+ 		init_fpu();
+ 
++#if !defined(LINUX64)
+ #if CONFIG_MTRR
+ 		mtrr_update_cpu();
+ #endif
+@@ -1092,6 +1099,7 @@ do_init_slave(boolean_t fast_restart)
+ 
+ 		/* Enable LBRs on non-boot CPUs */
+ 		i386_lbr_init(cpuid_info(), false);
++#endif
+ #if CONFIG_CPU_COUNTERS
+ 		cpc_cpu_transition(CPC_CPU_EARLY_INIT, current_cpu_datap());
+ #endif /* CONFIG_CPU_COUNTERS */
+@@ -1104,7 +1112,7 @@ do_init_slave(boolean_t fast_restart)
+ 	vmx_resume(FALSE);
+ #endif
+ 
+-#if CONFIG_MTRR
++#if CONFIG_MTRR && !defined(LINUX64)
+ 	if (!fast_restart) {
+ 		pat_init();
+ 	}
+@@ -1281,3 +1289,17 @@ idt64_remap(void)
+ 		master_idt64[i].offset64 = DBLMAP(master_idt64[i].offset64);
+ 	}
+ }
++
++#if defined(LINUX64)
++/*
++ * Where a secondary CPU starts, hosted (LINUX64_CALL_CPU_START): on the host's thread for that Linux CPU, in XNU's world,
++ * with Linux's page tables, descriptor tables and local APIC in place. What pstart and the slave boot code do on hardware
++ * is the host's; the rest of do_init_slave is as on hardware.
++ */
++void linux64_cpu_entry(cpu_data_t *cdp) __attribute__((noreturn));
++void
++linux64_cpu_entry(cpu_data_t *cdp __unused)
++{
++	do_init_slave(FALSE);
++}
++#endif
+diff --git a/osfmk/i386/lapic_native.c b/osfmk/i386/lapic_native.c
+index 186f466..8e5b5d5 100644
+--- a/osfmk/i386/lapic_native.c
++++ b/osfmk/i386/lapic_native.c
+@@ -1030,11 +1030,23 @@ lapic_smm_restore(void)
+ 	ml_set_interrupts_enabled(state);
+ }
+ 
++#if defined(LINUX64)
++extern void linux64_cpu_signal(int cpu);
++#endif
++
+ void
+ lapic_send_ipi(int cpu, int vector)
+ {
+ 	boolean_t       state;
+ 
++#if defined(LINUX64)
++	/* hosted: the APIC is Linux's. The event is already in the target's cpu_signals; the host makes that CPU look. */
++	(void)vector;
++	linux64_cpu_signal(cpu);
++	(void)state;
++	return;
++#endif
++
+ 	if (vector < lapic_interrupt_base) {
+ 		vector += lapic_interrupt_base;
+ 	}
+@@ -1057,6 +1069,10 @@ lapic_send_ipi(int cpu, int vector)
+ void
+ lapic_send_nmi(int cpu)
+ {
++#if defined(LINUX64)
++	linux64_cpu_signal(cpu);	/* hosted: an NMI is the same kick; the target takes its cpu_signals */
++	return;
++#endif
+ 	if (!is_x2apic) {
+ 		if (LAPIC_READ_ICR() & LAPIC_ICR_DS_PENDING) {
+ 			uint64_t now = mach_absolute_time();
+diff --git a/osfmk/i386/machine_routines.c b/osfmk/i386/machine_routines.c
+index f0f54bd..1d13dbd 100644
+--- a/osfmk/i386/machine_routines.c
++++ b/osfmk/i386/machine_routines.c
+@@ -1433,6 +1433,13 @@ ml_get_booter_memory_size(void)
+ void
+ machine_lockdown(void)
+ {
++#if defined(LINUX64)
++	/*
++	 * Hosted, the CPUs are registered from IOKit (IOPanicPlatform), after this point, and that writes the "late" read-only
++	 * data (processor_count and the rest), which hardware's ACPI CPU driver does before. Leave it writable.
++	 */
++	return;
++#endif
+ 	x86_64_protect_data_const();
+ }
+ 
+diff --git a/osfmk/i386/mp.c b/osfmk/i386/mp.c
+index 7969a77..3891ee9 100644
+--- a/osfmk/i386/mp.c
++++ b/osfmk/i386/mp.c
+@@ -185,6 +185,10 @@ char            mp_slave_stack[PAGE_SIZE] __attribute__((aligned(PAGE_SIZE))); /
+ /* PAL-related routines */
+ boolean_t i386_smp_init(int nmi_vector, i386_intr_func_t nmi_handler,
+     int ipi_vector, i386_intr_func_t ipi_handler);
++#if defined(LINUX64)
++extern unsigned long linux64_hook;
++extern void linux64_start_cpu(int slot_num);
++#endif
+ void i386_start_cpu(int lapic_id, int cpu_num);
+ void i386_send_NMI(int cpu);
+ void NMIPI_enable(boolean_t);
+@@ -437,6 +441,20 @@ intel_startCPU(
+ 
+ 	DBGLOG_CPU_INIT(slot_num);
+ 
++#if defined(LINUX64)
++	if (linux64_hook) {
++		/*
++		 * Hosted: no INIT/SIPI and no real-mode trampoline. XNU CPU n is Linux CPU n; the host runs linux64_cpu_entry on
++		 * that CPU's thread (xnu.ko made it before XNU ran), and the CPU says it is up by setting cpu_running (cpu_init).
++		 */
++		if (slot_num == get_cpu_number()) {
++			return KERN_SUCCESS;
++		}
++		linux64_start_cpu(slot_num);
++		return KERN_SUCCESS;
++	}
++#endif
++
+ 	DBG("intel_startCPU(%d) lapic_id=%d\n", slot_num, lapic);
+ 	DBG("IdlePTD(%p): 0x%x\n", &IdlePTD, (int) (uintptr_t)IdlePTD);
+ 
+diff --git a/osfmk/i386/mp_desc.c b/osfmk/i386/mp_desc.c
+index 98660e5..aa1513a 100644
+--- a/osfmk/i386/mp_desc.c
++++ b/osfmk/i386/mp_desc.c
+@@ -655,8 +655,13 @@ cpu_data_alloc(boolean_t is_boot_cpu)
+ 			 * serially, as invoked by the platform driver.
+ 			 * Create trampoline alias of LDT region.
+ 			 */
++#if defined(LINUX64)
++			/* hosted: no trampoline double map (the descriptor tables are Linux's, see dblmap) */
++			(void)sldtoffset;
++#else
+ 			sldtoffset = dyn_dblmap(ldtalloc, ldtallocsz);
+ 			ldt_alias_offset = sldtoffset;
++#endif
+ 		}
+ 	}
+ 	cdp->cpu_ldtp = &dyn_ldts[cnum].pcldts[0];
+diff --git a/osfmk/i386/vmx/vmx_cpu.c b/osfmk/i386/vmx/vmx_cpu.c
+index f9cf568..9ad84ca 100644
+--- a/osfmk/i386/vmx/vmx_cpu.c
++++ b/osfmk/i386/vmx/vmx_cpu.c
+@@ -96,6 +96,9 @@ vmx_enable(void)
+ {
+ 	uint64_t msr_image;
+ 
++#if defined(LINUX64)
++	return;	/* hosted: CR4.VMXE and the feature-control MSR are Linux's (KVM's) */
++#endif
+ 	if (!vmx_is_available()) {
+ 		return;
+ 	}
+@@ -297,6 +300,11 @@ host_vmxon(boolean_t exclusive)
+ {
+ 	int error;
+ 
++#if defined(LINUX64)
++	/* hosted: CR4.VMXE is Linux's (KVM's); XNU does not use VMX */
++	(void)exclusive;
++	return VMX_UNSUPPORTED;
++#endif
+ 	assert(0 == get_preemption_level());
+ 
+ 	if (!vmx_globally_available()) {
+@@ -333,6 +341,9 @@ host_vmxon(boolean_t exclusive)
+ void
+ host_vmxoff()
+ {
++#if defined(LINUX64)
++	return;
++#endif
+ 	assert(0 == get_preemption_level());
+ 
+ 	lck_mtx_lock(&vmx_lck_mtx);
+diff --git a/osfmk/x86_64/copyio.c b/osfmk/x86_64/copyio.c
+index 8fe6918..b2d66ff 100644
+--- a/osfmk/x86_64/copyio.c
++++ b/osfmk/x86_64/copyio.c
+@@ -124,7 +124,18 @@ linux64_pmap_lock_shared(pmap_t pmap, boolean_t *try_locked)
+ 		return TRUE;
+ 	}
+ 	*try_locked = TRUE;
+-	return lck_rw_try_lock_shared(&pmap->pmap_rwl);
++	/*
++	 * Another CPU holds the pmap lock for a moment (a writer is short: PTE updates): wait for it by trying again. Not
++	 * for ever: a holder preempted on this very CPU could not run to release it.
++	 */
++	for (unsigned i = 0; i < (1U << 22); i++) {
++		if (lck_rw_try_lock_shared(&pmap->pmap_rwl)) {
++			return TRUE;
++		}
++		cpu_pause();
++	}
++	kprintf("linux64: copyio: pmap lock still held by another CPU after waiting, EFAULT\n");
++	return FALSE;
+ }
+ 
+ static void
+diff --git a/osfmk/x86_64/linux64.c b/osfmk/x86_64/linux64.c
+index b6e115f..7ca4e1a 100644
+--- a/osfmk/x86_64/linux64.c
++++ b/osfmk/x86_64/linux64.c
+@@ -81,6 +81,74 @@ linux64_call2(enum linux64_call call, unsigned long a1, unsigned long a2)
+ }
+ 
+ static void linux64_putc_flush_quiet(void);
++#include <i386/machine_cpu.h>
++#include <i386/mp.h>
++#include <i386/bit_routines.h>
++#include <kern/ast.h>
++extern int cpu_signal_handler(x86_saved_state_t *regs);
++
++/*
++ * Inter-processor signals, hosted. XNU's own protocol keeps each event in the target's cpu_signals; what the local APIC does on
++ * hardware (an interrupt that makes the target look) is the host's kick: the target is woken from its idle call, or taken out
++ * of Ring 3, and runs cpu_signal_handler where it takes interrupts again (linux64_ipi_take).
++ */
++void
++linux64_cpu_signal(int cpu)
++{
++	cpu_data_t *target = cpu_datap(cpu);
++
++	if (target != NULL && linux64_hook != 0) {
++		linux64_call2(LINUX64_CALL_IPI, target->cpu_phys_number, 0);
++	}
++}
++
++static boolean_t linux64_in_ipi[MAX_CPUS];
++
++void
++linux64_ipi_take(void)
++{
++	cpu_data_t *cdp = current_cpu_datap();
++	int cpu = cdp->cpu_number;
++
++	if (__probable(cdp->cpu_signals == 0) || (unsigned)cpu >= MAX_CPUS || linux64_in_ipi[cpu]) {
++		return;
++	}
++	linux64_in_ipi[cpu] = TRUE;	/* the handler's own interrupt enabling does not take another one inside it */
++	do {
++		/* with no interrupted frame the handler only polls cross-calls and TLB flushes; the rest need no frame */
++		(void)cpu_signal_handler(NULL);
++		if (i_bit(MP_AST, &cdp->cpu_signals)) {
++			i_bit_clear(MP_AST, &cdp->cpu_signals);
++			ast_check(cpu_to_processor(cpu));
++		}
++		if (i_bit(MP_MAINTENANCE, &cdp->cpu_signals)) {
++			i_bit_clear(MP_MAINTENANCE, &cdp->cpu_signals);
++			maintenance_ack_ipi(cpu);
++		}
++	} while (cdp->cpu_signals != 0);
++	linux64_in_ipi[cpu] = FALSE;
++}
++
++/* intel_startCPU, hosted: the host enters linux64_cpu_entry on Linux CPU n (XNU CPU n); wait for cpu_init to say it is up */
++void
++linux64_start_cpu(int slot_num)
++{
++	cpu_data_t *cdp = cpu_datap(slot_num);
++	uint64_t start = mach_absolute_time(), last = start, now;
++
++	linux64_call2(LINUX64_CALL_CPU_START, cdp->cpu_phys_number, (unsigned long)cdp);
++	while (!*(volatile boolean_t *)&cdp->cpu_running) {
++		now = mach_absolute_time();
++		if (now - start > 20ULL * NSEC_PER_SEC) {
++			panic("linux64: XNU CPU %d (Linux CPU %u) did not start in 20 s", slot_num, cdp->cpu_phys_number);
++		}
++		if (now - last > NSEC_PER_MSEC) {	/* this CPU is held by XNU: let Linux take its interrupts now and then */
++			last = now;
++			linux64_call2(LINUX64_CALL_PREEMPTED, 1, 0);
++		}
++		cpu_pause();
++	}
++}
+ 
+ /* The console's next input byte from the host, -1 when none waits (the serial keyboard thread polls this). */
+ int
+@@ -179,17 +247,43 @@ say_kv(const char *key, unsigned long v)
+ static char linux64_putc_line[256];
+ static unsigned linux64_putc_n;
+ static unsigned linux64_putc_seen;
++static volatile int linux64_putc_owner;	/* 0, or the owning CPU's number + 1 (a CPU that prints from inside a print keeps it) */
++
++/* With preemption disabled: the line buffer is shared by every CPU. Returns whether this call took it (and must drop it). */
++static boolean_t
++linux64_putc_lock(void)
++{
++	int me = cpu_number() + 1;
++
++	if (linux64_putc_owner == me) {
++		return FALSE;
++	}
++	while (__sync_val_compare_and_swap(&linux64_putc_owner, 0, me) != 0) {
++		cpu_pause();
++	}
++	return TRUE;
++}
++
++static void
++linux64_putc_unlock(boolean_t took)
++{
++	if (took) {
++		__sync_lock_release(&linux64_putc_owner);
++	}
++}
+ 
+ void
+ linux64_putc(char c)
+ {
+ 	disable_preemption();
++	boolean_t took = linux64_putc_lock();
+ 	linux64_putc_line[linux64_putc_n++] = c;
+ 	if (c == '\n' || linux64_putc_n == sizeof(linux64_putc_line) - 1) {
+ 		linux64_putc_line[linux64_putc_n] = 0;
+ 		linux64_putc_n = 0;
+ 		linux64_call2(LINUX64_CALL_KPRINTF, (unsigned long)linux64_putc_line, 0);
+ 	}
++	linux64_putc_unlock(took);
+ 	enable_preemption();
+ }
+ 
+@@ -201,12 +295,14 @@ static void
+ linux64_putc_flush_quiet(void)
+ {
+ 	disable_preemption();
++	boolean_t took = linux64_putc_lock();
+ 	if (linux64_putc_n != 0 && linux64_putc_n == linux64_putc_seen) {
+ 		linux64_putc_line[linux64_putc_n] = 0;
+ 		linux64_putc_n = 0;
+ 		linux64_call2(LINUX64_CALL_KPRINTF, (unsigned long)linux64_putc_line, 0);
+ 	}
+ 	linux64_putc_seen = linux64_putc_n;
++	linux64_putc_unlock(took);
+ 	enable_preemption();
+ }
+ 
+@@ -408,6 +504,7 @@ linux64_intr_enable_poll(cpu_data_t *cdp)
+ 	int cpu = cdp->cpu_number;
+ 	uint64_t now = mach_absolute_time();
+ 
++	linux64_ipi_take();
+ 	if ((unsigned)cpu < MAX_CPUS && now - linux64_last_kyield[cpu] > 2000000ULL) {
+ 		linux64_last_kyield[cpu] = now;
+ 		if (get_preemption_level() == 0) {
+@@ -424,7 +521,6 @@ linux64_intr_enable_poll(cpu_data_t *cdp)
+ void
+ linux64_idle(void)
+ {
+-	static volatile unsigned int no_ipi;	/* x86 has no IPIs yet: nothing to wake the idle CPU early */
+ 	uint64_t deadline = x86_lcpu()->rtcDeadline, now = mach_absolute_time();
+ 	unsigned long ns;
+ 	int cpu;
+@@ -438,8 +534,9 @@ linux64_idle(void)
+ 		ns = (unsigned long)(deadline - now);
+ 	}
+ 	linux64_count(LINUX64_CTR_HOST_IDLE);
+-	linux64_call2(LINUX64_CALL_IDLE, ns, (unsigned long)&no_ipi);
++	linux64_call2(LINUX64_CALL_IDLE, ns, (unsigned long)&current_cpu_datap()->cpu_signals);	/* a signal wakes it early */
+ 	cpu = cpu_number();
++	linux64_ipi_take();
+ 	if ((unsigned)cpu < MAX_CPUS) {
+ 		linux64_last_kyield[cpu] = mach_absolute_time();
+ 	}
+@@ -608,6 +705,7 @@ enter_user:
+ 			linux64_call2(LINUX64_CALL_PREEMPTED, 0, 0);
+ 		}
+ 
++		linux64_ipi_take();
+ 		linux64_timer_poll(pcb->iss);
+ 
+ 		/*
+@@ -975,8 +1073,14 @@ linux64_x86_init(void *arg)
+ 		say_kv("thread_bootstrap: the boot CPU's thread", (unsigned long)current_thread_volatile());
+ 		processor_bootstrap();
+ 		say("linux64: processor_bootstrap returned\n");
+-		/* the host runs XNU on one CPU (xnu.ko binds CPU 0): the firmware's count, which ACPI gives on hardware */
+-		max_cpus_from_firmware = 1;
++		/* the firmware's CPU count, which ACPI gives on hardware: xnu.ko's cpus parameter, in the boot-args (default one) */
++		{
++			uint32_t n = 1;
++			if (!PE_parse_boot_argn("xnulinux_cpus", &n, sizeof(n)) || n < 1 || n > 16) {
++				n = 1;
++			}
++			max_cpus_from_firmware = n;
++		}
+ 		say("linux64: machine_startup...\n");
+ 		machine_startup();
+ 	}
