@@ -50,6 +50,10 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
   Chrome then falls back to software for everything. Without one Dawn logs "Failed to find vendor id" and goes on.
 - NVIDIA's shader compiler (580.178.04) ends the host's render worker on one comparison of metal2vulkan's flat-grid
   kernels (ANGLE's index conversion); `patches/metal2vulkan/0007` asks the same question another way.
+- On a wide-gamut display WindowServer's framebuffers are two-plane 10-bit surfaces (`b3a8`, formats 550 and 551), four
+  bytes a texel in the color plane. A copy sized shorter is refused whole, and the screen stays black but for the cursor.
+  QuartzCore builds its compute pipelines with `newComputePipelineStateWithDescriptor:error:` and ends WindowServer when it
+  answers nil (`scripts/test-render-ci.sh` has both).
 - WindowServer's framebuffers are protected surfaces (`IOSurfaceProtectionOptions`) while protected video plays:
   `IOSurfaceLock` succeeds and `IOSurfaceGetBaseAddress` is NULL. The device draws into such a surface through the
   bridge's user client, which maps its pages into the process (`kexts/XnuDrm`, method 5).
