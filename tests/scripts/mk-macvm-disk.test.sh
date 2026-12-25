@@ -223,12 +223,13 @@ check "the user is set up on the Data volume from the system volume's template, 
   "^sudo -n python3 tools/hosted/gui-user.py $ST/data $ST/sys/System/Library/User Template\$"
 check 'the old keybag is gone, and the app of $APPS (taken beside the caller'"'"'s W, not the staging directory) is installed' eval \
   '[ ! -e "$T/vols/data/private/var/keybags/old.kb" ] && [ "$(cat "$T/vols/data/Applications/Example.app/marker")" = "an app" ]'
-check 'the console shell job, the other jobs, the disabled daemons, the keyboard type and sysctl.conf are on the disk' python3 - "$T/vols/data" <<'EOF'
+check 'the console shell job, the other jobs, the disabled daemons, the keyboard type, the OpenGL preference and sysctl.conf are on the disk' python3 - "$T/vols/data" <<'EOF'
 import plistlib, sys
 D = sys.argv[1]
 load = lambda p: plistlib.load(open(f'{D}/{p}', 'rb'))
 shell = load('Library/LaunchDaemons/xnulinux.shell.plist')
 assert shell['Label'] == 'xnulinux.shell' and shell['ProgramArguments'] == ['/bin/bash', '-i'] and shell['StandardInPath'] == '/dev/console', shell
+assert shell['ExitTimeOut'] == 1, shell
 for p, label in (('Library/LaunchDaemons/xnulinux.awake.plist', 'xnulinux.awake'), ('Library/LaunchDaemons/xnulinux.preboot.plist', 'xnulinux.preboot'),
                  ('Library/LaunchAgents/xnulinux.nosaver.plist', 'xnulinux.nosaver')):
     assert load(p)['Label'] == label, p
@@ -236,6 +237,9 @@ dis = load('private/var/db/com.apple.xpc.launchd/disabled.plist')
 assert dis.get('com.apple.watchdogd') is True and dis.get('com.apple.bluetoothd') is True, dis
 assert 'com.apple.WindowServer' not in dis and 'com.apple.loginwindow' not in dis, dis
 assert load('Library/Preferences/com.apple.keyboardtype.plist') == {'keyboardtype': {'22529-4617-0': 40}}
+assert load('Library/Preferences/com.apple.opengl.plist') == {'acceleratedSWRast': True}
+assert load('Library/Preferences/org.mozilla.firefox.plist') == {
+    'EnterprisePoliciesEnabled': True, 'Preferences': {'gfx.webrender.software': {'Value': True, 'Status': 'default'}}}
 assert open(f'{D}/private/etc/sysctl.conf').read() == 'kern.memorystatus_highwater_enabled=0\n'
 EOF
 

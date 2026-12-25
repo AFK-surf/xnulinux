@@ -5,7 +5,8 @@
 // built on a macOS host with Apple's own tools (scripts/mk-macvm-disk.sh). IOStorageFamily's IOBlockStorageDriver takes
 // this device, publishes its media, the GUID partition scheme finds the container partition and APFS mounts its volumes,
 // as on a Mac's internal SSD. I/O goes through the host: xnu.ko disk=, LINUX64_CALL_DISK_RW and _SIZE in
-// bsd/kern/linux64_host.c, done synchronously through a bounce buffer (the host reads and writes the file in Linux context).
+// bsd/kern/linux64_host.c, done synchronously through a bounce buffer (the host reads and writes the file in Linux context);
+// as many callers at a time as there are buffers.
 // A write returns once it is in Linux's page cache; a flush (doSynchronize: DKIOCSYNCHRONIZE, which F_FULLFSYNC and the file
 // systems' barriers come down to) has the host fsync the file, LINUX64_CALL_DISK_SYNC.
 // IOBlockStorageDevice.h declares some of its virtual methods (doLockUnlockMedia, reportLockability,
@@ -31,19 +32,23 @@ extern "C" long linux64_disk_sync(void);
 namespace {
 constexpr UInt64 kBlockSize = 512;          // the partition table's LBA size as the host tools wrote it
 constexpr IOByteCount kBounce = 1024 * 1024; // the largest piece one upcall moves
+constexpr unsigned kBounces = 4;             // as many as the host has threads for (xnu.ko, DISK_THREADS)
 }
 
 class XnuDisk : public IOBlockStorageDevice {
     OSDeclareDefaultStructors(XnuDisk)
     UInt64 fBlocks = 0, fBlockSize = kBlockSize;
-    IOLock *fLock = nullptr;
-    uint8_t *fBounce = nullptr;
+    IOLock *fLock = nullptr;                 // over fFree
+    uint8_t *fBounce[kBounces] = {};
+    unsigned fFree = 0;                      // a bit for each buffer nobody has
     char fVendor[8] = "Apple", fProduct[24] = "xnulinux Disk", fRevision[8] = "1.0", fInfo[4] = "";
 
 public:
     bool start(IOService *provider) override;
     static void publishAfterBSD(void *self, wait_result_t);
     void free() override;
+    unsigned takeBounce();
+    void giveBounce(unsigned index);
     IOReturn doEjectMedia() override { return kIOReturnUnsupported; }
     IOReturn doFormatMedia(UInt64) override { return kIOReturnUnsupported; }
     UInt32 doGetFormatCapacities(UInt64 *capacities, UInt32 max) const override
@@ -83,23 +88,30 @@ bool XnuDisk::start(IOService *provider)
     if (bytes < 2 * 4096 || !IOBlockStorageDevice::start(provider))
         return false;
     fLock = IOLockAlloc();
-    fBounce = (uint8_t *)IOMallocData(kBounce);
-    if (!fLock || !fBounce)
+    if (!fLock)
         return false;
+    for (unsigned i = 0; i < kBounces; i++) {
+        fBounce[i] = (uint8_t *)IOMallocData(kBounce);
+        if (!fBounce[i])
+            return false;
+        fFree |= 1U << i;
+    }
     // ... or 4096, when the GPT header (LBA 1) is at byte 4096 and not at 512
-    if (linux64_disk_rw(0, fBounce, 8, 4096) == 8 && !memcmp(fBounce, "EFI PART", 8) &&
-        !(linux64_disk_rw(0, fBounce, 8, 512) == 8 && !memcmp(fBounce, "EFI PART", 8)))
+    if (linux64_disk_rw(0, fBounce[0], 8, 4096) == 8 && !memcmp(fBounce[0], "EFI PART", 8) &&
+        !(linux64_disk_rw(0, fBounce[0], 8, 512) == 8 && !memcmp(fBounce[0], "EFI PART", 8)))
         fBlockSize = 4096;
     fBlocks = bytes / fBlockSize;
     // an internal disk, as the Mac's own: APFS and the system treat the container on it as the boot disk's
     OSDictionary *protocol = OSDictionary::withCapacity(2);
     OSDictionary *device = OSDictionary::withCapacity(2);
     if (protocol && device) {
-        OSString *virt = OSString::withCString(kIOPropertyPhysicalInterconnectTypeVirtual);
+        // Not "Virtual Interface": that is a disk image's, and apfs_boot_util mounts no VM volume when the root is on one,
+        // so there was no swap file and memory pressure killed processes. On this disk it makes the volume when it has none.
+        OSString *interconnect = OSString::withCString(kIOPropertyPhysicalInterconnectTypePCIExpress);
         OSString *internal = OSString::withCString(kIOPropertyInternalKey);
         OSString *product = OSString::withCString(fProduct);
         OSString *vendor = OSString::withCString(fVendor);
-        protocol->setObject(kIOPropertyPhysicalInterconnectTypeKey, virt);
+        protocol->setObject(kIOPropertyPhysicalInterconnectTypeKey, interconnect);
         protocol->setObject(kIOPropertyPhysicalInterconnectLocationKey, internal);
         device->setObject(kIOPropertyProductNameKey, product);
         device->setObject(kIOPropertyVendorNameKey, vendor);
@@ -114,7 +126,7 @@ bool XnuDisk::start(IOService *provider)
         OSSafeReleaseNULL(chosen);
         setProperty(kIOPropertyProtocolCharacteristicsKey, protocol);
         setProperty(kIOPropertyDeviceCharacteristicsKey, device);
-        OSSafeReleaseNULL(virt);
+        OSSafeReleaseNULL(interconnect);
         OSSafeReleaseNULL(internal);
         OSSafeReleaseNULL(product);
         OSSafeReleaseNULL(vendor);
@@ -156,11 +168,31 @@ void XnuDisk::publishAfterBSD(void *arg, wait_result_t)
 
 void XnuDisk::free()
 {
-    if (fBounce)
-        IOFreeData(fBounce, kBounce);
+    for (unsigned i = 0; i < kBounces; i++)
+        if (fBounce[i])
+            IOFreeData(fBounce[i], kBounce);
     if (fLock)
         IOLockFree(fLock);
     IOBlockStorageDevice::free();
+}
+
+unsigned XnuDisk::takeBounce()
+{
+    IOLockLock(fLock);
+    while (!fFree)
+        IOLockSleep(fLock, &fFree, THREAD_UNINT);
+    unsigned index = __builtin_ctz(fFree);
+    fFree &= ~(1U << index);
+    IOLockUnlock(fLock);
+    return index;
+}
+
+void XnuDisk::giveBounce(unsigned index)
+{
+    IOLockLock(fLock);
+    fFree |= 1U << index;
+    IOLockWakeup(fLock, &fFree, true);
+    IOLockUnlock(fLock);
 }
 
 IOReturn XnuDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 nblks, IOStorageAttributes *,
@@ -172,35 +204,36 @@ IOReturn XnuDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UIn
     IOByteCount total = nblks * fBlockSize, done = 0;
     IOReturn status = buffer->prepare();
     if (status == kIOReturnSuccess) {
-        IOLockLock(fLock);
+        unsigned index = takeBounce();
+        uint8_t *bounce = fBounce[index];
         while (done < total) {
             IOByteCount piece = total - done < kBounce ? total - done : kBounce;
-            if (write && buffer->readBytes(done, fBounce, piece) != piece) {
+            if (write && buffer->readBytes(done, bounce, piece) != piece) {
                 status = kIOReturnIOError;
                 break;
             }
-            long moved = linux64_disk_rw(write, fBounce, piece, block * fBlockSize + done);
+            long moved = linux64_disk_rw(write, bounce, piece, block * fBlockSize + done);
             if (moved != (long)piece) {
                 IOLog("XnuDisk: %s of %llu bytes at block %llu failed (%ld)\n", write ? "write" : "read", (UInt64)piece,
                       block + done / fBlockSize, moved);
                 status = kIOReturnIOError;
                 break;
             }
-            if (!write && buffer->writeBytes(done, fBounce, piece) != piece) {
+            if (!write && buffer->writeBytes(done, bounce, piece) != piece) {
                 status = kIOReturnIOError;
                 break;
             }
             done += piece;
         }
-        IOLockUnlock(fLock);
+        giveBounce(index);
         buffer->complete();
     }
     IOStorage::complete(completion, status, status == kIOReturnSuccess ? total : done);
     return kIOReturnSuccess;
 }
 
-// The whole file to stable storage, whatever range was asked (an fsync has no smaller unit). No lock: the bounce buffer is
-// not used, and reads and writes may go on meanwhile.
+// The whole file to stable storage, whatever range was asked (an fsync has no smaller unit). Reads and writes may go on
+// meanwhile.
 IOReturn XnuDisk::doSynchronize(UInt64, UInt64, IOStorageSynchronizeOptions)
 {
     long status = linux64_disk_sync();

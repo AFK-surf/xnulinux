@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 //! C ABI bridge over `metal2vulkan` and `metal2vulkan-runtime` for xnulinux CPU Metal.
 
-use metal2vulkan::bind::SamplerDescriptor;
+use metal2vulkan::bind::{ArgumentDescriptor, SamplerDescriptor};
 use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues};
 use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
 use metal2vulkan::metal::{
@@ -34,6 +34,11 @@ use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::OnceLock;
 use std::time::Duration;
+
+mod indirect;
+mod patches;
+mod reflection;
+mod stage_in;
 
 thread_local! {
     static LAST_ERR: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -220,6 +225,7 @@ pub struct Xm2vRenderPipelineDesc {
     pub alpha_to_coverage: bool,
     pub alpha_to_one: bool,
     pub rasterization_enabled: bool,
+    pub support_indirect_command_buffers: bool,
     pub input_primitive_topology: u64,
     pub vertex_linked_functions: *const *mut Function,
     pub vertex_linked_function_count: u32,
@@ -233,6 +239,8 @@ pub struct Xm2vRenderPipelineDesc {
     pub vertex_attribute_count: u32,
     pub vertex_layouts: *const Xm2vVertexLayout,
     pub vertex_layout_count: u32,
+    /// Null for a pipeline whose vertex function is not a post-tessellation one
+    pub tessellation: *const patches::Xm2vTessellation,
 }
 
 /// One attachment of a render pass: its texture, what it resolves into, and its actions.
@@ -1274,6 +1282,46 @@ pub extern "C" fn xm2v_function_new_argument_encoder(
 
 /* ---- Argument Encoder ---- */
 
+#[repr(C)]
+pub struct Xm2vArgument {
+    pub data_type: u64,
+    pub access: u64,
+    pub texture_type: u64,
+    pub index: u32,
+    pub array_length: u32,
+    pub constant_block_alignment: u32,
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_device_new_argument_encoder(
+    dev: *const Device,
+    args: *const Xm2vArgument,
+    count: usize,
+) -> *mut ArgumentEncoder {
+    guard(std::ptr::null_mut(), || {
+        let args = if count == 0 || args.is_null() {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(args, count) }
+        };
+        let args = args
+            .iter()
+            .map(|a| {
+                let mut d = ArgumentDescriptor::new(raw_enum(a.data_type, "data type")?, a.index);
+                d.array_length = a.array_length;
+                d.access = raw_enum(a.access, "access")?;
+                d.texture_type = raw_enum(a.texture_type, "texture type")?;
+                d.constant_block_alignment = a.constant_block_alignment;
+                Ok(d)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let enc = get(dev)?
+            .new_argument_encoder_with_arguments(&args)
+            .map_err(|e| format!("new_argument_encoder_with_arguments: {e:?}"))?;
+        Ok(boxed(enc))
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn xm2v_argument_encoder_release(enc: *mut ArgumentEncoder) {
     release(enc);
@@ -1447,6 +1495,8 @@ pub extern "C" fn xm2v_compute_pipeline_new_with_linked(
     linked_count: u32,
     private_fns: *const *mut Function,
     private_count: u32,
+    support_indirect_command_buffers: bool,
+    stage_input: *const stage_in::Xm2vStageInput,
 ) -> *mut ComputePipelineState {
     guard(std::ptr::null_mut(), || {
         let dev = get(dev)?;
@@ -1457,7 +1507,11 @@ pub extern "C" fn xm2v_compute_pipeline_new_with_linked(
         } else {
             f.function_descriptor().with_linked(linked)
         };
-        let cpd = ComputePipelineDescriptor::new(StageSource::Function(fd));
+        let mut cpd = ComputePipelineDescriptor::new(StageSource::Function(fd));
+        cpd.support_indirect_command_buffers = support_indirect_command_buffers;
+        if !stage_input.is_null() {
+            cpd.stage_input = Some(stage_in::descriptor(get(stage_input)?)?);
+        }
         let pso = dev
             .new_compute_pipeline_state(&cpd, &PipelineOptions::default())
             .map_err(|e| format!("compute pipeline: {e:?}"))?;
@@ -1553,6 +1607,10 @@ pub extern "C" fn xm2v_render_pipeline_new(
         rpd.alpha_to_coverage = d.alpha_to_coverage;
         rpd.alpha_to_one = d.alpha_to_one;
         rpd.rasterization_enabled = d.rasterization_enabled;
+        rpd.support_indirect_command_buffers = d.support_indirect_command_buffers;
+        if !d.tessellation.is_null() {
+            rpd.tessellation = Some(patches::descriptor(get(d.tessellation)?)?);
+        }
         rpd.input_primitive_topology =
             raw_enum::<PrimitiveTopologyClass>(d.input_primitive_topology, "PrimitiveTopologyClass")?;
         if (d.vertex_attribute_count > 0 && !d.vertex_attributes.is_null())
@@ -1955,6 +2013,23 @@ pub extern "C" fn xm2v_compute_encoder_set_sampler(
         get_mut(enc)?
             .set_sampler_state(s, index)
             .map_err(|e| format!("set_sampler_state: {e:?}"))?;
+        Ok(true)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn xm2v_compute_encoder_set_sampler_lod(
+    enc: *mut ComputeCommandEncoder,
+    samp: *mut SamplerState,
+    lod_min: f32,
+    lod_max: f32,
+    index: u32,
+) -> bool {
+    guard(false, || {
+        let s = if samp.is_null() { None } else { Some(get(samp)?) };
+        get_mut(enc)?
+            .set_sampler_state_with_lod_clamps(s, lod_min, lod_max, index)
+            .map_err(|e| format!("set_sampler_state_with_lod_clamps: {e:?}"))?;
         Ok(true)
     })
 }

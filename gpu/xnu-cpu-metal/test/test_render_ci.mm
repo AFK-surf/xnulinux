@@ -16,6 +16,10 @@
 
 @interface NSObject (XnuCpuMetalPlugin)
 - (id)initWithAcceleratorPort:(unsigned)port;
+// Not in Metal's headers; CoreAnimation calls the first
+- (id)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor error:(NSError **)error;
+- (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                            completionHandler:(void (^)(id<MTLComputePipelineState>, NSError *))handler;
 @end
 
 static int run_render_pass_test(id<MTLDevice> dev, NSString *triMetallibPath) {
@@ -36,6 +40,7 @@ static int run_render_pass_test(id<MTLDevice> dev, NSString *triMetallibPath) {
     MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
     rpd.vertexFunction = vfn;
     rpd.fragmentFunction = ffn;
+    rpd.vertexDescriptor.layouts[0].stride = 16; // no attribute names it: Metal takes no notice of it
     rpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
     id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:rpd error:&err];
     if (!pso) {
@@ -665,6 +670,598 @@ static int run_browser_pass_test(id<MTLDevice> dev, NSString *triMetallibPath) {
     return failed ? 1 : 0;
 }
 
+// [[barycentric_coord]]: the device says it has it (Blender and other programs ask first), and the weights are right
+static int run_barycentric_test(id<MTLDevice> dev, NSString *metallibPath) {
+    printf("\n=== Barycentric coordinates ===\n");
+    if (!dev.supportsShaderBarycentricCoordinates) { printf("Barycentric: the device says no\n"); return 1; }
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:metallibPath] error:&err];
+    MTLRenderPipelineDescriptor *rpd = [[MTLRenderPipelineDescriptor alloc] init];
+    rpd.vertexFunction = [lib newFunctionWithName:@"full_vertex"];
+    rpd.fragmentFunction = [lib newFunctionWithName:@"full_fragment_barycentric"];
+    rpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Float;
+    id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:rpd error:&err];
+    if (!pso) { printf("Barycentric: no pipeline: %s\n", err.localizedDescription.UTF8String); return 1; }
+
+    const NSUInteger N = 64;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float
+                                                                                  width:N height:N mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget;
+    td.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> target = [dev newTextureWithDescriptor:td];
+    id<MTLBuffer> readback = [dev newBufferWithLength:N * N * 16 options:MTLResourceStorageModeShared];
+    if (!target || !readback) { printf("Barycentric: no texture or buffer\n"); return 1; }
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = target;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+    id<MTLRenderCommandEncoder> renc = [cb renderCommandEncoderWithDescriptor:pass];
+    [renc setRenderPipelineState:pso];
+    [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [renc endEncoding];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    [blit copyFromTexture:target sourceSlice:0 sourceLevel:0
+             sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(N, N, 1)
+                 toBuffer:readback destinationOffset:0 destinationBytesPerRow:N * 16 destinationBytesPerImage:N * N * 16];
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+
+    const float *px = (const float *)readback.contents;
+    float worst = 0;
+    for (NSUInteger y = 0; y < N; y++) {
+        for (NSUInteger x = 0; x < N; x++) {
+            float b1 = (x + 0.5f) / (2 * N), b2 = (N - y - 0.5f) / (2 * N), want[3] = {1 - b1 - b2, b1, b2};
+            for (int i = 0; i < 3; i++) worst = fmaxf(worst, fabsf(px[(y * N + x) * 4 + i] - want[i]));
+        }
+    }
+    bool ok = cb.status == MTLCommandBufferStatusCompleted && worst < 1e-4f;
+    printf("Barycentric verdict: %s (status %lu, largest difference %g)\n", ok ? "PASS" : "FAIL", (unsigned long)cb.status, worst);
+    return ok ? 0 : 1;
+}
+
+// A shader argument that is a reference to an array of structs (`const constant Item (&items)[]`), as Blender's are
+static int run_array_reference_test(id<MTLDevice> dev, NSString *metallibPath) {
+    printf("\n=== References to arrays of structs ===\n");
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:metallibPath] error:&err];
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"array_reference"] error:&err];
+    if (!pso) { printf("Array reference: no pipeline: %s\n", err.localizedDescription.UTF8String); return 1; }
+    struct Item { int32_t position[4]; float color[4]; int32_t size[2], offset; uint32_t flags; } items[4] = {};
+    for (uint32_t i = 0; i < 4; i++) { items[i].color[1] = 10.0f * i; items[i].flags = i + 1; }
+    id<MTLBuffer> in = [dev newBufferWithBytes:items length:sizeof(items) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> out = [dev newBufferWithLength:4 * sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:in offset:0 atIndex:0];
+    [enc setBuffer:in offset:0 atIndex:1];
+    [enc setBuffer:out offset:0 atIndex:2];
+    [enc dispatchThreads:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    const float *got = (const float *)out.contents;
+    bool ok = cb.status == MTLCommandBufferStatusCompleted;
+    for (uint32_t i = 0; i < 4; i++) ok = ok && got[i] == 11.0f * i + 1;
+    printf("Array reference verdict: %s (%g %g %g %g)\n", ok ? "PASS" : "FAIL", got[0], got[1], got[2], got[3]);
+    return ok ? 0 : 1;
+}
+
+// Textures bound to the function, their samplers in an argument buffer, as Blender's EEVEE has them.
+// The buffer's layout comes from the function, or from a list of arguments as WebKit's WebGPU makes it.
+static int run_argument_sampler_test(id<MTLDevice> dev, NSString *metallibPath, bool listed) {
+    printf("\n=== Bound textures through an argument buffer's samplers (%s layout) ===\n", listed ? "listed" : "the function's");
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:metallibPath] error:&err];
+    id<MTLFunction> fn = [lib newFunctionWithName:@"argument_samplers"];
+    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+    if (!pso) { printf("Argument samplers: no pipeline: %s\n", err.localizedDescription.UTF8String); return 1; }
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:2 height:1 mipmapped:NO];
+    id<MTLTexture> textures[2];
+    for (int i = 0; i < 2; i++) {
+        const float texels[2] = {10.0f * i + 1, 10.0f * i + 3};
+        textures[i] = [dev newTextureWithDescriptor:td];
+        [textures[i] replaceRegion:MTLRegionMake2D(0, 0, 2, 1) mipmapLevel:0 withBytes:texels bytesPerRow:sizeof(texels)];
+    }
+    id<MTLArgumentEncoder> args = [fn newArgumentEncoderWithBufferIndex:0];
+    if (listed) {
+        NSMutableArray *list = [NSMutableArray array];
+        for (NSUInteger i = 0; i < 3; i++) {
+            MTLArgumentDescriptor *a = [MTLArgumentDescriptor argumentDescriptor];
+            a.dataType = MTLDataTypeSampler;
+            a.index = i;
+            [list addObject:a];
+        }
+        id<MTLArgumentEncoder> encoder = [dev newArgumentEncoderWithArguments:list];
+        if (!encoder || encoder.encodedLength != args.encodedLength) {
+            printf("Argument samplers verdict: FAIL (%lu bytes, wanted %lu)\n", (unsigned long)encoder.encodedLength, (unsigned long)args.encodedLength);
+            return 1;
+        }
+        args = encoder;
+    }
+    id<MTLBuffer> table = [dev newBufferWithLength:args.encodedLength options:MTLResourceStorageModeShared];
+    [args setArgumentBuffer:table offset:0];
+    NSMutableArray *samplers = [NSMutableArray array];
+    for (int i = 0; i < 3; i++) {
+        MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+        sd.supportArgumentBuffers = YES;
+        sd.minFilter = sd.magFilter = i == 1 ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+        sd.sAddressMode = i == 2 ? MTLSamplerAddressModeRepeat : MTLSamplerAddressModeClampToEdge;
+        [samplers addObject:[dev newSamplerStateWithDescriptor:sd]];
+        [args setSamplerState:samplers[i] atIndex:i];
+    }
+    id<MTLBuffer> out = [dev newBufferWithLength:4 * sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:pso];
+    [enc setTexture:textures[0] atIndex:0];
+    [enc setTexture:textures[1] atIndex:1];
+    [enc setBuffer:table offset:0 atIndex:0];
+    [enc setBuffer:out offset:0 atIndex:1];
+    [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    const float *got = (const float *)out.contents;
+    bool ok = cb.status == MTLCommandBufferStatusCompleted && got[0] == 1 && got[1] == 2 && got[2] == 1 && got[3] == 11;
+    printf("Argument samplers verdict: %s (%g %g %g %g)\n", ok ? "PASS" : "FAIL", got[0], got[1], got[2], got[3]);
+    return ok ? 0 : 1;
+}
+
+// Commands of an indirect command buffer: the CPU writes one, a kernel another, a blit resets the first.
+// WebKit draws WebGPU's render bundles so.
+static int run_indirect_commands_test(id<MTLDevice> dev, NSString *metallibPath) {
+    printf("\n=== Indirect command buffers ===\n");
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:metallibPath] error:&err];
+    id<MTLCommandQueue> queue = [dev newCommandQueue];
+    MTLRenderPipelineDescriptor *rpd = [MTLRenderPipelineDescriptor new];
+    rpd.vertexFunction = [lib newFunctionWithName:@"given_vertex"];
+    rpd.fragmentFunction = [lib newFunctionWithName:@"tri_fragment"];
+    rpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    rpd.supportIndirectCommandBuffers = YES;
+    id<MTLRenderPipelineState> draw = [dev newRenderPipelineStateWithDescriptor:rpd error:&err];
+    id<MTLFunction> encode = [lib newFunctionWithName:@"encode_draw"];
+    id<MTLComputePipelineState> encodePso = [dev newComputePipelineStateWithFunction:encode error:&err];
+    MTLComputePipelineDescriptor *cpd = [MTLComputePipelineDescriptor new];
+    cpd.computeFunction = [lib newFunctionWithName:@"indirect_fill"];
+    cpd.supportIndirectCommandBuffers = YES;
+    id<MTLComputePipelineState> fill = [dev newComputePipelineStateWithDescriptor:cpd options:MTLPipelineOptionNone reflection:nil error:&err];
+    if (!draw || !encodePso || !fill) { printf("Indirect commands: no pipeline: %s\n", err.localizedDescription.UTF8String); return 1; }
+
+    // Two triangles, one over the left half of the target and one over the right
+    const float corners[6][4] = {{-3, -1, 0, 1}, {0, -1, 0, 1}, {0, 5, 0, 1}, {3, -1, 0, 1}, {0, -1, 0, 1}, {0, 5, 0, 1}};
+    const uint16_t indices[3] = {0, 1, 2};
+    id<MTLBuffer> vertices = [dev newBufferWithBytes:corners length:sizeof(corners) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> index = [dev newBufferWithBytes:indices length:sizeof(indices) options:MTLResourceStorageModeShared];
+    MTLIndirectCommandBufferDescriptor *d = [MTLIndirectCommandBufferDescriptor new];
+    d.commandTypes = MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed;
+    d.inheritPipelineState = NO;
+    d.inheritBuffers = NO;
+    d.maxVertexBufferBindCount = 1;
+    id<MTLIndirectCommandBuffer> icb = [dev newIndirectCommandBufferWithDescriptor:d maxCommandCount:2 options:MTLResourceStorageModeShared];
+    if (icb.size != 2) { printf("Indirect commands verdict: FAIL (no buffer)\n"); return 1; }
+    id<MTLIndirectRenderCommand> first = [icb indirectRenderCommandAtIndex:0];
+    [first setRenderPipelineState:draw];
+    [first setVertexBuffer:vertices offset:0 atIndex:0];
+    [first drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 indexType:MTLIndexTypeUInt16 indexBuffer:index
+               indexBufferOffset:0 instanceCount:1 baseVertex:0 baseInstance:0];
+    [[icb indirectRenderCommandAtIndex:1] setRenderPipelineState:draw];
+    id<MTLArgumentEncoder> args = [encode newArgumentEncoderWithBufferIndex:0];
+    id<MTLBuffer> table = [dev newBufferWithLength:args.encodedLength options:MTLResourceStorageModeShared];
+    [args setArgumentBuffer:table offset:0];
+    [args setIndirectCommandBuffer:icb atIndex:0];
+
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:8 height:8 mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget;
+    int seen[2] = {0, 0};
+    for (int pass = 0; pass < 2; pass++) {
+        id<MTLTexture> target = [dev newTextureWithDescriptor:td];
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        if (pass == 0) {
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:encodePso];
+            [enc setBuffer:table offset:0 atIndex:0];
+            [enc setBuffer:vertices offset:3 * sizeof(corners[0]) atIndex:1];
+            [enc useResource:icb usage:MTLResourceUsageWrite];
+            [enc dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            [enc endEncoding];
+        } else {
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit resetCommandsInBuffer:icb withRange:NSMakeRange(0, 1)];
+            [blit endEncoding];
+        }
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = target;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        [enc useResource:vertices usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+        [enc useResource:index usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+        [enc executeCommandsInBuffer:icb withRange:NSMakeRange(0, 2)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        uint8_t px[8 * 8 * 4];
+        [target getBytes:px bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+        seen[pass] = (px[4 * 32 + 4 * 1] ? 1 : 0) | (px[4 * 32 + 4 * 6] ? 2 : 0);
+    }
+
+    d = [MTLIndirectCommandBufferDescriptor new];
+    d.commandTypes = MTLIndirectCommandTypeConcurrentDispatchThreads;
+    d.inheritPipelineState = NO;
+    d.inheritBuffers = NO;
+    d.maxKernelBufferBindCount = 2;
+    icb = [dev newIndirectCommandBufferWithDescriptor:d maxCommandCount:2 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> out = [dev newBufferWithLength:512 options:MTLResourceStorageModeShared];
+    const uint32_t start[2] = {100, 200}; // the second at an offset
+    id<MTLBuffer> values = [dev newBufferWithLength:512 options:MTLResourceStorageModeShared];
+    for (int i = 0; i < 2; i++) {
+        memcpy((uint8_t *)values.contents + 256 * i, &start[i], 4);
+        id<MTLIndirectComputeCommand> c = [icb indirectComputeCommandAtIndex:i];
+        [c setComputePipelineState:fill];
+        [c setKernelBuffer:out offset:256 * i atIndex:0];
+        [c setKernelBuffer:values offset:256 * i atIndex:1];
+        [c concurrentDispatchThreads:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
+    }
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc useResource:out usage:MTLResourceUsageWrite];
+    [enc useResource:values usage:MTLResourceUsageRead];
+    [enc executeCommandsInBuffer:icb withRange:NSMakeRange(0, 2)];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    const uint32_t *got = (const uint32_t *)out.contents;
+    bool ok = seen[0] == 3 && seen[1] == 2 && got[0] == 100 && got[3] == 103 && got[64] == 200 && got[67] == 203;
+    printf("Indirect commands verdict: %s (halves drawn %d, then %d; %u %u %u %u)\n", ok ? "PASS" : "FAIL", seen[0], seen[1],
+           got[0], got[3], got[64], got[67]);
+    return ok ? 0 : 1;
+}
+
+// A pipeline says what its functions bind. Blender binds nothing else.
+static int run_reflection_test(id<MTLDevice> dev, NSString *metallibPath) {
+    printf("\n=== Reflection ===\n");
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:metallibPath] error:&err];
+    NSMutableString *got = [NSMutableString string];
+    void (^tell)(NSString *, NSArray *) = ^(NSString *stage, NSArray<id<MTLBinding>> *bindings) {
+        for (id<MTLBinding> b in bindings) {
+            [got appendFormat:@"%@ %@ %lu@%lu access %lu%s%s", stage, b.name, (unsigned long)b.type, (unsigned long)b.index,
+                              (unsigned long)b.access, b.isUsed ? "" : " unused", b.isArgument ? "" : " descriptor"];
+            if ([b conformsToProtocol:@protocol(MTLBufferBinding)]) {
+                id<MTLBufferBinding> m = (id<MTLBufferBinding>)b;
+                [got appendFormat:@" size %lu align %lu", (unsigned long)m.bufferDataSize, (unsigned long)m.bufferAlignment];
+                for (MTLStructMember *e in m.bufferStructType.members)
+                    [got appendFormat:@" %@+%lu:%lu", e.name, (unsigned long)e.offset, (unsigned long)e.dataType];
+            }
+            if ([b conformsToProtocol:@protocol(MTLTextureBinding)])
+                [got appendFormat:@" texture %lu", (unsigned long)((id<MTLTextureBinding>)b).textureType];
+            [got appendString:@"\n"];
+        }
+    };
+    MTLComputePipelineReflection *cr = nil;
+    MTLRenderPipelineReflection *rr = nil, *none = nil;
+    [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"array_reference"]
+                                     options:MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo reflection:&cr error:&err];
+    tell(@"kernel", cr.bindings);
+    MTLRenderPipelineDescriptor *rpd = [MTLRenderPipelineDescriptor new];
+    rpd.vertexFunction = [lib newFunctionWithName:@"tri_vertex"];
+    rpd.fragmentFunction = [lib newFunctionWithName:@"tri_fragment_texture"];
+    rpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    [dev newRenderPipelineStateWithDescriptor:rpd options:MTLPipelineOptionBindingInfo reflection:&rr error:&err];
+    tell(@"vertex", rr.vertexBindings);
+    tell(@"fragment", rr.fragmentBindings);
+    [dev newRenderPipelineStateWithDescriptor:rpd options:MTLPipelineOptionNone reflection:&none error:&err];
+    NSString *item = @"position+0:%d color+16:%d size+32:%d offset+40:%d flags+44:%d";
+    item = [NSString stringWithFormat:item, (int)MTLDataTypeInt4, (int)MTLDataTypeFloat4, (int)MTLDataTypeInt2, (int)MTLDataTypeInt,
+                                            (int)MTLDataTypeUInt];
+    NSString *want = [NSString stringWithFormat:@"kernel items 0@0 access 0 size 48 align 16 %@\nkernel four 0@1 access 0 size 48 align 16 %@\n"
+                                                 "kernel out 0@2 access 1 size 4 align 4\n"
+                                                 "fragment t 2@0 access 0 texture 2\nfragment s 3@0 access 0\n", item, item];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    bool ok = [got isEqualToString:want] && !none && cr.arguments.count == 3 && cr.arguments[0].isActive &&
+              [cr.arguments[2] isKindOfClass:[MTLArgument class]] && rr.fragmentArguments.count == 2;
+#pragma clang diagnostic pop
+    printf("%sReflection verdict: %s\n", got.UTF8String, ok ? "PASS" : "FAIL");
+    if (!ok) printf("wanted:\n%s", want.UTF8String);
+    return ok ? 0 : 1;
+}
+
+// A function says what it takes: programs look up a shader's constants to give them their values
+static int run_function_test(id<MTLDevice> dev, NSString *metallibPath) {
+    printf("\n=== What functions take ===\n");
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:metallibPath] error:&err];
+    NSMutableString *got = [NSMutableString string];
+    NSDictionary<NSString *, MTLFunctionConstant *> *constants = [lib newFunctionWithName:@"constant_fill"].functionConstantsDictionary;
+    for (NSString *name in [constants.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        MTLFunctionConstant *c = constants[name];
+        [got appendFormat:@"%@ %@ type %lu index %lu required %d\n", name, c.name, (unsigned long)c.type, (unsigned long)c.index, c.required];
+    }
+    for (NSString *name in @[ @"attribute_vertex", @"patch_vertex", @"tri_vertex" ]) {
+        id<MTLFunction> f = [lib newFunctionWithName:name];
+        [got appendFormat:@"%@ %d %d", name, f.vertexAttributes != nil, f.stageInputAttributes != nil];
+        for (MTLVertexAttribute *a in f.vertexAttributes)
+            [got appendFormat:@" %@ %lu type %lu active %d patch %d point %d", a.name, (unsigned long)a.attributeIndex,
+                              (unsigned long)a.attributeType, a.isActive, a.isPatchData, a.isPatchControlPointData];
+        [got appendString:@"\n"];
+    }
+    // The constant by the index its description gives
+    MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
+    uint32_t first = 50;
+    bool backwards = true;
+    [values setConstantValue:&first type:constants[@"first_value"].type atIndex:constants[@"first_value"].index];
+    [values setConstantValue:&backwards type:constants[@"backwards"].type atIndex:constants[@"backwards"].index];
+    id<MTLFunction> fill = [lib newFunctionWithName:@"constant_fill" constantValues:values error:&err];
+    id<MTLComputePipelineState> pso = fill ? [dev newComputePipelineStateWithFunction:fill error:&err] : nil;
+    id<MTLBuffer> out = [dev newBufferWithLength:4 * 4 options:MTLResourceStorageModeShared];
+    if (pso) {
+        id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:out offset:0 atIndex:0];
+        [enc dispatchThreads:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+    }
+    const uint32_t *v = (const uint32_t *)out.contents;
+    [got appendFormat:@"left %lu, filled %u %u\n", (unsigned long)fill.functionConstantsDictionary.count, v[0], v[3]];
+    NSString *want = [NSString stringWithFormat:@"backwards backwards type %d index 5 required 0\nfirst_value first_value type %d index 3 required 1\n"
+                                                 "attribute_vertex 1 1 p 0 type %d active 1 patch 0 point 0\n"
+                                                 "patch_vertex 1 1 p 0 type %d active 1 patch 0 point 1\ntri_vertex 0 0\nleft 0, filled 50 47\n",
+                                                (int)MTLDataTypeBool, (int)MTLDataTypeUInt, (int)MTLDataTypeFloat2, (int)MTLDataTypeFloat2];
+    bool ok = [got isEqualToString:want];
+    printf("%sFunction verdict: %s\n", got.UTF8String, ok ? "PASS" : "FAIL");
+    if (!ok) printf("wanted:\n%s", want.UTF8String);
+    return ok ? 0 : 1;
+}
+
+// A kernel that has its data fetched for it, as SceneKit's animation does: a point for each thread and a tag for all, from
+// element 2 on, with the stride in the pipeline or given by the encoder
+static int run_stage_in_test(id<MTLDevice> dev, NSString *metallibPath) {
+    printf("\n=== Attributes of a kernel ===\n");
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:metallibPath] error:&err];
+    struct { uint16_t skipped[2]; float x, y; uint32_t rest; } points[6];
+    for (int i = 0; i < 6; i++) points[i] = {{0xffff, 0xffff}, 10.0f + i, 20.0f + i, 0xffffffff};
+    const uint32_t tag = 7;
+    bool ok = true;
+    for (int dynamic = 0; dynamic < 2; dynamic++) {
+        MTLComputePipelineDescriptor *cpd = [MTLComputePipelineDescriptor new];
+        cpd.computeFunction = [lib newFunctionWithName:@"fetch"];
+        MTLStageInputOutputDescriptor *in = [MTLStageInputOutputDescriptor stageInputOutputDescriptor];
+        in.attributes[0].format = MTLAttributeFormatFloat2;
+        in.attributes[0].offset = 4;
+        in.attributes[0].bufferIndex = 2;
+        in.attributes[1].format = MTLAttributeFormatUInt;
+        in.attributes[1].bufferIndex = 3;
+        in.layouts[2].stride = dynamic ? MTLBufferLayoutStrideDynamic : sizeof points[0];
+        in.layouts[2].stepFunction = MTLStepFunctionThreadPositionInGridX;
+        in.layouts[2].stepRate = 1;
+        in.layouts[3].stepFunction = MTLStepFunctionConstant; // its stride stays 0
+        in.layouts[3].stepRate = 0;
+        cpd.stageInputDescriptor = in;
+        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithDescriptor:cpd options:MTLPipelineOptionNone reflection:nil error:&err];
+        id<MTLBuffer> out = [dev newBufferWithLength:4 * 16 options:MTLResourceStorageModeShared];
+        if (pso) {
+            id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:pso];
+            id<MTLBuffer> from = [dev newBufferWithBytes:points length:sizeof points options:MTLResourceStorageModeShared];
+            if (dynamic) [enc setBuffer:from offset:0 attributeStride:sizeof points[0] atIndex:2];
+            else [enc setBuffer:from offset:0 atIndex:2];
+            [enc setBytes:&tag length:sizeof tag atIndex:3];
+            [enc setBuffer:out offset:0 atIndex:5];
+            [enc setStageInRegion:MTLRegionMake1D(2, 4)];
+            [enc dispatchThreads:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+        }
+        const float *v = (const float *)out.contents;
+        printf("%s stride:", dynamic ? "encoder's" : "pipeline's");
+        for (int i = 0; i < 4; i++) {
+            printf(" %g %g %g %g,", v[4 * i], v[4 * i + 1], v[4 * i + 2], v[4 * i + 3]);
+            ok = ok && v[4 * i] == 12 + i && v[4 * i + 1] == 22 + i && v[4 * i + 2] == 7 && v[4 * i + 3] == i;
+        }
+        printf(" %s\n", pso ? "" : err.localizedDescription.UTF8String);
+    }
+    printf("Kernel attributes verdict: %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+// A line that comes from behind the camera: an end of it is a million pixels away
+static int run_long_line_test(id<MTLDevice> dev, NSString *metallibPath) {
+    printf("\n=== Lines from behind the camera ===\n");
+    const NSUInteger W = 1024, H = 512;
+    const float lines[3][8] = {{265.96f, 408.0f, -107.236f, -107.125f, -227.027f, -69.458f, 653.123f, 653.158f},
+                               {76.399f, 280.623f, -705.667f, -705.496f, -216.415f, 28.509f, 561.95f, 561.994f},
+                               {-181.152f, 356.477f, -328.753f, -328.62f, 2.927f, -353.738f, 430.376f, 430.433f}};
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:metallibPath] error:&err];
+    MTLRenderPipelineDescriptor *rpd = [MTLRenderPipelineDescriptor new];
+    rpd.vertexFunction = [lib newFunctionWithName:@"given_vertex"];
+    rpd.fragmentFunction = [lib newFunctionWithName:@"tri_fragment"];
+    rpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:rpd error:&err];
+    if (!pso) { printf("Lines: no pipeline: %s\n", err.localizedDescription.UTF8String); return 1; }
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:W height:H mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget;
+    id<MTLTexture> target = [dev newTextureWithDescriptor:td];
+    id<MTLBuffer> out = [dev newBufferWithLength:W * H * 4 options:MTLResourceStorageModeShared];
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    bool ok = true;
+    for (const float *v : lines) {
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = target;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> renc = [cb renderCommandEncoderWithDescriptor:pass];
+        [renc setRenderPipelineState:pso];
+        [renc setVertexBytes:v length:8 * sizeof(float) atIndex:0];
+        [renc drawPrimitives:MTLPrimitiveTypeLine vertexStart:0 vertexCount:2];
+        [renc endEncoding];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit copyFromTexture:target sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, H, 1)
+                     toBuffer:out destinationOffset:0 destinationBytesPerRow:W * 4 destinationBytesPerImage:W * H * 4];
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        // both ends' projections lie on the line through the visible part, also the one behind the camera
+        double x0 = (v[0] / v[3] + 1) * W / 2, y0 = (1 - v[1] / v[3]) * H / 2, x1 = (v[4] / v[7] + 1) * W / 2, y1 = (1 - v[5] / v[7]) * H / 2;
+        long painted = 0, off = 0;
+        for (NSUInteger y = 0; y < H; y++)
+            for (NSUInteger x = 0; x < W; x++) {
+                if (!((const uint8_t *)out.contents)[(y * W + x) * 4]) continue;
+                painted++;
+                off += fabs((x + 0.5 - x0) * (y1 - y0) - (y + 0.5 - y0) * (x1 - x0)) > 1.5 * hypot(x1 - x0, y1 - y0);
+            }
+        printf("  %ld pixels, %ld of them off the line\n", painted, off);
+        ok = ok && cb.status == MTLCommandBufferStatusCompleted && painted > 100 && !off;
+    }
+    printf("Lines verdict: %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+// One pipeline of the test library, for an 8-bit color target
+static id<MTLRenderPipelineState> color_pipeline(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *vertex, NSString *fragment,
+                                                 MTLVertexDescriptor *vertices) {
+    NSError *err = nil;
+    MTLRenderPipelineDescriptor *rpd = [MTLRenderPipelineDescriptor new];
+    rpd.vertexFunction = [lib newFunctionWithName:vertex];
+    rpd.fragmentFunction = [lib newFunctionWithName:fragment];
+    rpd.vertexDescriptor = vertices;
+    rpd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    id<MTLRenderPipelineState> pso = [dev newRenderPipelineStateWithDescriptor:rpd error:&err];
+    if (!pso) printf("no pipeline of %s: %s\n", vertex.UTF8String, err.localizedDescription.UTF8String);
+    return pso;
+}
+
+static MTLRenderPassDescriptor *cleared(id<MTLTexture> target) {
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = target;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    return rp;
+}
+
+static id<MTLTexture> small_target(id<MTLDevice> dev) {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO];
+    td.usage = MTLTextureUsageRenderTarget;
+    return [dev newTextureWithDescriptor:td];
+}
+
+static uint32_t pixel(id<MTLTexture> target, NSUInteger x, NSUInteger y) {
+    uint32_t value = 0;
+    [target getBytes:&value bytesPerRow:64 fromRegion:MTLRegionMake2D(x, y, 1, 1) mipmapLevel:0];
+    return value;
+}
+
+static int run_parallel_encoder_test(id<MTLDevice> dev, NSString *metallibPath) {
+    printf("\n=== Parallel render encoder ===\n");
+    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:metallibPath] error:nil];
+    id<MTLRenderPipelineState> green = color_pipeline(dev, lib, @"full_vertex", @"tri_fragment_green", nil);
+    id<MTLRenderPipelineState> white = color_pipeline(dev, lib, @"given_vertex", @"tri_fragment", nil);
+    if (!green || !white) { printf("Parallel encoder verdict: FAIL\n"); return 1; }
+    id<MTLTexture> target = small_target(dev);
+    id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+    id<MTLParallelRenderCommandEncoder> parallel = [cb parallelRenderCommandEncoderWithDescriptor:cleared(target)];
+    id<MTLRenderCommandEncoder> first = [parallel renderCommandEncoder], second = [parallel renderCommandEncoder];
+    // The second one, encoded before the first and on another thread: white over the upper half
+    dispatch_sync(dispatch_queue_create("second", NULL), ^{
+        float corners[3][4] = {{-5, 0, 0, 1}, {5, 0, 0, 1}, {0, 10, 0, 1}};
+        [second setRenderPipelineState:white];
+        [second setVertexBytes:corners length:sizeof(corners) atIndex:0];
+        memset(corners, 0, sizeof(corners));
+        [second drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        [second endEncoding];
+    });
+    // The first one: green over the left half, by a scissor that ends with it
+    [first setRenderPipelineState:green];
+    [first setScissorRect:(MTLScissorRect){0, 0, 8, 16}];
+    [first drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [first endEncoding];
+    [parallel endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    uint32_t got[4] = {pixel(target, 3, 3), pixel(target, 12, 3), pixel(target, 3, 12), pixel(target, 12, 12)};
+    BOOL ok = got[0] == 0xffffffff && got[1] == 0xffffffff && got[2] == 0xff00ff00 && (got[3] & 0xffffff) == 0;
+    printf("Parallel encoder verdict: %s (%08x %08x %08x %08x)\n", ok ? "PASS" : "FAIL", got[0], got[1], got[2], got[3]);
+    return !ok;
+}
+
+// Each of these gives a compute pipeline
+static int run_pipeline_calls_test(id<MTLDevice> dev, NSString *metallibPath) {
+    printf("\n=== Calls that make a compute pipeline ===\n");
+    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:metallibPath] error:nil];
+    id<MTLFunction> function = [lib newFunctionWithName:@"fill_index"];
+    MTLComputePipelineDescriptor *cpd = [MTLComputePipelineDescriptor new];
+    cpd.computeFunction = function;
+    __block int made = 0;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    void (^count)(id<MTLComputePipelineState>, NSError *) = ^(id<MTLComputePipelineState> pso, NSError *error) {
+        if (pso && !error) made++;
+        dispatch_semaphore_signal(done);
+    };
+    count([dev newComputePipelineStateWithFunction:function error:nil], nil);
+    count([dev newComputePipelineStateWithDescriptor:cpd options:MTLPipelineOptionNone reflection:nil error:nil], nil);
+    count([(NSObject *)dev newComputePipelineStateWithDescriptor:cpd error:nil], nil);
+    [dev newComputePipelineStateWithFunction:function completionHandler:count];
+    [(NSObject *)dev newComputePipelineStateWithDescriptor:cpd completionHandler:count];
+    int answered = 0;
+    while (answered < 5 && !dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC))) answered++;
+    printf("Pipeline calls verdict: %s (%d of 5)\n", made == 5 ? "PASS" : "FAIL", made);
+    return made != 5;
+}
+
+static int run_patches_test(id<MTLDevice> dev, NSString *metallibPath) {
+    printf("\n=== Tessellation, and a stride set by the encoder ===\n");
+    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:metallibPath] error:nil];
+    MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+    vd.attributes[0].format = MTLVertexFormatFloat2;
+    vd.layouts[0].stride = 8;
+    vd.layouts[0].stepFunction = MTLVertexStepFunctionPerPatchControlPoint;
+    id<MTLRenderPipelineState> patch = color_pipeline(dev, lib, @"patch_vertex", @"tri_fragment", vd);
+    vd = [MTLVertexDescriptor vertexDescriptor];
+    vd.attributes[0].format = MTLVertexFormatFloat2;
+    vd.layouts[0].stride = MTLBufferLayoutStrideDynamic;
+    id<MTLRenderPipelineState> strided = color_pipeline(dev, lib, @"attribute_vertex", @"tri_fragment", vd);
+    if (!patch || !strided) { printf("Patches verdict: FAIL\n"); return 1; }
+    const __fp16 factors[6] = {4, 4, 4, 4, 4, 4};
+    id<MTLBuffer> factorBuffer = [dev newBufferWithBytes:factors length:sizeof(factors) options:MTLResourceStorageModeShared];
+    const float corners[4][2] = {{-1, 0}, {1, 0}, {1, 1}, {-1, 1}};
+    // The left half, with a stride of 16, between vertices that would cover the right one
+    const float spaced[6][2] = {{-3, -1}, {3, -1}, {0, -1}, {0, 5}, {0, 5}, {0, -1}};
+    id<MTLTexture> bent = small_target(dev), left = small_target(dev);
+    id<MTLCommandBuffer> cb = [[dev newCommandQueue] commandBuffer];
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:cleared(bent)];
+    [enc setRenderPipelineState:patch];
+    [enc setVertexBytes:corners length:sizeof(corners) atIndex:0];
+    [enc setTessellationFactorBuffer:factorBuffer offset:0 instanceStride:0];
+    [enc drawPatches:4 patchStart:0 patchCount:1 patchIndexBuffer:nil patchIndexBufferOffset:0 instanceCount:1 baseInstance:0];
+    [enc endEncoding];
+    enc = [cb renderCommandEncoderWithDescriptor:cleared(left)];
+    [enc setRenderPipelineState:strided];
+    [enc setVertexBytes:spaced length:sizeof(spaced) attributeStride:16 atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    // Above the edge, in its bend, beside the bend, below it
+    BOOL drawn[4] = {pixel(bent, 8, 4) == ~0u, pixel(bent, 8, 10) == ~0u, pixel(bent, 0, 10) == ~0u, pixel(bent, 8, 14) == ~0u};
+    BOOL halves[2] = {pixel(left, 4, 8) == ~0u, pixel(left, 12, 8) == ~0u};
+    BOOL ok = drawn[0] && drawn[1] && !drawn[2] && !drawn[3] && halves[0] && !halves[1];
+    printf("Patches verdict: %s (patch %d %d %d %d, stride %d %d)\n", ok ? "PASS" : "FAIL", drawn[0], drawn[1], drawn[2],
+           drawn[3], halves[0], halves[1]);
+    return !ok;
+}
+
 int main(int argc, const char **argv) {
     @autoreleasepool {
         if (argc < 3) {
@@ -705,8 +1302,21 @@ int main(int argc, const char **argv) {
         printf("Loaded device: %s\n", dev.name.UTF8String);
         int rc1 = run_render_pass_test(dev, [NSString stringWithUTF8String:argv[2]]);
         int rc3 = run_browser_pass_test(dev, [NSString stringWithUTF8String:argv[2]]);
+        int rc4 = run_barycentric_test(dev, [NSString stringWithUTF8String:argv[2]]);
+        int rc5 = run_array_reference_test(dev, [NSString stringWithUTF8String:argv[2]]);
+        int rc6 = run_reflection_test(dev, [NSString stringWithUTF8String:argv[2]]);
+        int rc7 = run_long_line_test(dev, [NSString stringWithUTF8String:argv[2]]);
+        int rc8 = run_argument_sampler_test(dev, [NSString stringWithUTF8String:argv[2]], false);
+        int rc9 = run_argument_sampler_test(dev, [NSString stringWithUTF8String:argv[2]], true);
+        int rc10 = run_indirect_commands_test(dev, [NSString stringWithUTF8String:argv[2]]);
+        int rc11 = run_parallel_encoder_test(dev, [NSString stringWithUTF8String:argv[2]]);
+        int rc12 = run_patches_test(dev, [NSString stringWithUTF8String:argv[2]]);
+        int rc13 = run_pipeline_calls_test(dev, [NSString stringWithUTF8String:argv[2]]);
+        int rc14 = run_function_test(dev, [NSString stringWithUTF8String:argv[2]]);
+        int rc15 = run_stage_in_test(dev, [NSString stringWithUTF8String:argv[2]]);
         // (the comparison with the Mac's own GPU is not this device's business under the sandbox)
         int rc2 = noWrite ? 0 : run_coreimage_blur_test(dev);
-        return (rc1 == 0 && rc2 == 0 && rc3 == 0) ? 0 : 1;
+        return (rc1 == 0 && rc2 == 0 && rc3 == 0 && rc4 == 0 && rc5 == 0 && rc6 == 0 && rc7 == 0 && rc8 == 0 && rc9 == 0 && rc10 == 0 && rc11 == 0 &&
+                rc12 == 0 && rc13 == 0 && rc14 == 0 && rc15 == 0) ? 0 : 1;
     }
 }

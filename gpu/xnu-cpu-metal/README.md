@@ -58,3 +58,42 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
 - A GLSL sampler array indexed by a loop's variable is, in ANGLE's Metal shader, an array of texture and sampler
   addresses read at a run-time index. `patches/metal2vulkan/0008` keeps the two members' addresses apart there (each
   access is at its member's offset modulo the element's size), so a texture is still one of the textures.
+- A program with an LLVM of its own (Blender's `liboslexec.dylib`) gets it into every other LLVM of its process whose C++
+  symbols are exported: they are weak definitions, and dyld takes the first library's. So `libvulkan_lvp.dylib` exports
+  `vk_icd*` alone, and a Metal source is compiled in Metal's service (`_MTLDevice`'s own `newLibraryWithSource:`).
+- A shader argument can be a reference to an array of structs (`const constant T (&t)[]`, which Blender's shaders bind
+  their storage buffers as): its declared size is one element's. `patches/metal2vulkan/0009` takes it.
+- A texture bound to the function can be sampled through a sampler of an argument buffer (Blender's EEVEE keeps its 20
+  samplers in one). `patches/metal2vulkan/0010` joins the texture's own binding with that
+  sampler. Without it the light pass has no pipeline and the picture is black.
+- WebKit's WebGPU makes each bind group's layout from a list of arguments (`newArgumentEncoderWithArguments:`), not from
+  a function. Metal's own `_MTLDevice` answers nil there, and every pipeline that binds something then fails.
+- WebKit draws WebGPU's render bundles through indirect command buffers, which its shaders write as well. Without
+  `newIndirectCommandBufferWithDescriptor:maxCommandCount:options:` the page loses its device. The bridge gives
+  metal2vulkan's (`src/xnu-m2v-bridge/src/indirect.rs`), for draws, indexed draws and compute dispatches.
+- A pass of metal2vulkan has one encoder. The encoders of a parallel one (`parallelRenderCommandEncoderWithDescriptor:`)
+  keep their calls, and `endEncoding` makes them in the order Metal documents: the one in which the encoders were made.
+- CoreAnimation makes its compute pipelines with `newComputePipelineStateWithDescriptor:error:`, which is not in Metal's
+  headers. `_MTLDevice`'s own answers nil, and CoreAnimation then aborts the window server: the first notification or
+  panel that adapts to the brightness behind it (`compute_average_luma`) ended the session.
+- SceneKit's skinning, morphing and deformers are kernels with `[[stage_in]]`, whose attributes the pipeline fetches
+  (`MTLComputePipelineDescriptor.stageInputDescriptor`, `XnuCpuMetalStageIn.h`).
+- A method the plugin does not have answers 0 and is logged to stderr ("stubbed CLASS METHOD"). Without that the program
+  ends with an unrecognized selector. Not there: mesh and tile shaders, ray tracing, sparse textures, residency sets.
+- A program can bind only what the pipeline's reflection lists (Blender does), and draws nothing without one.
+  metal2vulkan knows what each function binds; the bridge gives it as JSON whose keys are the names of Metal's
+  properties, and `XnuCpuMetalReflection.h` sets them on objects of Metal's classes. A function's constants and vertex
+  attributes come the same way.
+- A vertex descriptor without attributes is none, whatever layouts it has (`-[MTLVertexDescriptor
+  newSerializedDescriptor]` answers nil): Blender sets one for a shader that reads its vertices from a buffer.
+- llvmpipe does not clip lines to the viewport. One from behind the camera ends up to a million pixels away, where its
+  32-bit edge steps overflow and fill blocks beside the line (Blender's floor grid). `patches/mesa/0005` clips lines at
+  four times the viewport.
+- CoreAnimation's color conversion shaders become functions of up to 100000 LLVM instructions. With LLVM's defaults the
+  window server needs up to 25 s for each on a Cortex-A78, and the screen stands still. `patches/mesa/0006` sets three
+  LLVM options that make it a third without slower shaders.
+- OpenGL does not come through this device: macOS's renderer on Metal (`AppleMetalOpenGLRenderer`) wants a GPU of Apple,
+  AMD, NVIDIA or Intel and hands it shaders in a form only their compilers read. What is left is Apple's software
+  renderer, which does not count as accelerated, so an app that asks for that (VLC, for its video) got no context.
+  `scripts/mk-macvm-disk.sh` sets the renderer's preference to count (`com.apple.opengl`, `acceleratedSWRast`).
+  Firefox would then draw its window with it, too slowly to start in time; a policy keeps it on its own software renderer.

@@ -17,12 +17,17 @@ export PKG_CONFIG_PATH="/opt/homebrew/lib/pkgconfig:/opt/homebrew/share/pkgconfi
 mkdir -p "$ROOT/build/static-libs"
 ln -sf /opt/homebrew/opt/zstd/lib/libzstd.a "$ROOT/build/static-libs/libzstd.a"
 
+# The driver exports its entry points alone. LLVM's C++ templates and inline functions are weak definitions, and where the
+# driver exports them, dyld binds its uses of them to the first library of the process that has them: another LLVM, in a
+# program that has one (Blender's liboslexec.dylib).
+EXPORTS='-Wl,-exported_symbol,_vk_icd*'
+
 if [ ! -f "$BUILD_DIR/build.ninja" ]; then
   meson setup "$BUILD_DIR" "$MESA_SRC" \
     --prefix="$PREFIX" \
     --buildtype=release \
-    -Dc_link_args="-L$ROOT/build/static-libs" \
-    -Dcpp_link_args="-L$ROOT/build/static-libs" \
+    -Dc_link_args="-L$ROOT/build/static-libs $EXPORTS" \
+    -Dcpp_link_args="-L$ROOT/build/static-libs $EXPORTS" \
     -Dplatforms= \
     -Dgallium-drivers=llvmpipe \
     -Dvulkan-drivers=swrast \

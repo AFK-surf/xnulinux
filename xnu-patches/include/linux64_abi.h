@@ -43,6 +43,10 @@ enum linux64_call {
 	LINUX64_CALL_ICACHE_FLUSH   = 229,	/* EL0 host: a1 = va, a2 = size: cross-CPU icache flush */
 	LINUX64_CALL_USER_PAC_OP    = 230,	/* EL0 host: a1 = struct linux64_user_pac_req: user JOP key sign/auth */
 	LINUX64_CALL_UTCB_RUN       = 231,	/* EL0 host: run user context */
+	LINUX64_CALL_USER_PAC_INSN  = 232,	/* a1 = struct linux64_user_pac_insn: rewritten EL0 instruction */
+	LINUX64_CALL_USER_PAC_PAGE  = 233,	/* a1 = struct linux64_user_pac_page: prepare executable shadow */
+	LINUX64_CALL_USER_PAC_FORGET = 234,	/* a1 = unmapped executable shadow page */
+	LINUX64_CALL_USER_PAC_UNDEF = 235,	/* a1 = user instruction state, a2 = faulting opcode */
 	LINUX64_CALL_IDLE           = 810,	/* a1 = nanoseconds to XNU's next timer (0: one is due), a2 = this CPU's pending-IPI word
 					 * (the host does not sleep while it is set); the host runs Linux meanwhile */
 	LINUX64_CALL_PREEMPTED      = 811,	/* a host interrupt is pending: let Linux handle it; a1 = 1 from the kernel, 0 from EL0 */
@@ -59,6 +63,7 @@ enum linux64_call {
 					 * negative errno into *a1 */
 	LINUX64_CALL_CHAN           = 824,	/* a1 = struct linux64_chan_req: one of the byte channels to the host's processes */
 	LINUX64_CALL_SHM            = 825,	/* a1 = struct linux64_shm_req: memory of XNU's for the host's processes to map */
+	LINUX64_CALL_DISK_START     = 826,	/* a1 = struct linux64_disk_io: DISK_RW or DISK_SYNC in a thread of the host's */
 	LINUX64_CALL_HOSTCALL       = 830,	/* a1 = struct linux64_hostcall_req: a message to a Linux service and its reply */
 	LINUX64_CALL_CPU_START      = 840,	/* a1 = a CPU's MPIDR, a2 = its cpu_data_t: the host enters linux64_cpu_entry(a2) there */
 	LINUX64_CALL_IPI            = 841,	/* a1 = the target CPU's MPIDR: its linux64_ipi_pending slot is set; make it look */
@@ -89,6 +94,8 @@ enum linux64_call {
 
 /* EL0 host capability bits exported to XNU via linux64_el0_caps. */
 #define LINUX64_EL0_CAP_EXEC_ONLY (1U << 0)	/* host supports execute-only (--x) user mappings */
+#define LINUX64_EL0_CAP_SOFT_PAC (1U << 2)	/* hosted user text needs software PAC */
+#define LINUX64_SOFT_PAC_BRK 0x6ac0
 #define LINUX64_EL0_CAP_XO_COMPAT (1U << 1)	/* opt-in: relax --x to r-x when host lacks EXEC_ONLY */
 
 /* High-window overwrite transaction ops (LINUX64_CALL_KMAP_TXN, passed in linux64_map_req.prot). */
@@ -160,6 +167,24 @@ struct linux64_user_pac_req {
 	__UINT32_TYPE__ reserved;
 };
 
+#define LINUX64_PAC_USER_LOAD 1
+
+struct linux64_user_pac_insn {
+	__UINT64_TYPE__ x[31];
+	__UINT64_TYPE__ sp, pc, rop_pid, jop_pid;
+	const void *shadow;
+	__UINT32_TYPE__ disable_jop;
+	__INT32_TYPE__ err;
+	__UINT64_TYPE__ load_address;
+	__UINT32_TYPE__ load_rt, load_rn, load_writeback;
+};
+
+struct linux64_user_pac_page {
+	const void *source;
+	void *shadow, *original;
+	__INT32_TYPE__ count;
+};
+
 /* A buffer: bytes to send or room to receive into. */
 struct linux64_buf_req {
 	void *buf;
@@ -174,6 +199,21 @@ struct linux64_rw_req {
 	__UINT64_TYPE__ len;
 	void *buf;
 	__INT64_TYPE__ result;
+};
+
+/*
+ * An I/O on the system disk that does not hold XNU's CPU: LINUX64_CALL_DISK_START gives it to a thread of the host's and
+ * returns (started: LINUX64_DISK_STARTED). The host then writes rw.result, sets done, its last access to this and to
+ * rw.buf, and raises LINUX64_EVENT_DISK. That event also says that a thread is free, for who found all of them busy.
+ */
+#define LINUX64_DISK_NONE	0	/* the host has no such threads: nothing was done */
+#define LINUX64_DISK_STARTED	1
+#define LINUX64_DISK_BUSY	2	/* nothing was done */
+struct linux64_disk_io {
+	struct linux64_rw_req rw;	/* sync: only its result (0 or a negative errno) */
+	__UINT32_TYPE__ sync;	/* 1: LINUX64_CALL_DISK_SYNC, 0: LINUX64_CALL_DISK_RW */
+	__UINT32_TYPE__ started;
+	__UINT32_TYPE__ done;
 };
 
 /* A host call: request and reply in XNU memory. result: the reply's length or -errno. */
@@ -240,6 +280,7 @@ struct linux64_shm_req {
  * behind it.
  */
 #define LINUX64_EVENT_CHAN(n) (1U << (n))
+#define LINUX64_EVENT_DISK (1U << 31)	/* a struct linux64_disk_io is done; set with the pending word of the CPU that started it */
 
 struct linux64_assert_info {
 	const char *file;

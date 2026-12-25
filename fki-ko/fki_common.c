@@ -533,6 +533,32 @@ long fki_file_sync(void *file)
 }
 EXPORT_SYMBOL(fki_file_sync);
 
+long fki_file_pread(void *file, void *buf, unsigned long len, fki_u64 off)
+{
+	unsigned long done = 0;
+
+	if (!file)
+		return -EBADF;
+	while (done < len) {
+		loff_t pos = off + done;
+		ssize_t r = kernel_read(file, (char *)buf + done, len - done, &pos);
+
+		if (r < 0)
+			return done ? (long)done : r;
+		if (!r)
+			break;
+		done += r;
+	}
+	return (long)done;
+}
+EXPORT_SYMBOL(fki_file_pread);
+
+long fki_file_fsync(void *file)
+{
+	return file ? vfs_fsync(file, 0) : -EBADF;
+}
+EXPORT_SYMBOL(fki_file_fsync);
+
 long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off)
 {
 	loff_t pos = off;

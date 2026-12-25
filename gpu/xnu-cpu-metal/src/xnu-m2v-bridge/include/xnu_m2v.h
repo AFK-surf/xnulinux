@@ -29,6 +29,9 @@ typedef struct Xm2vSharedEvent Xm2vSharedEvent;
 typedef struct Xm2vSharedEventHandle Xm2vSharedEventHandle;
 typedef struct Xm2vFence Xm2vFence;
 typedef struct Xm2vArgumentEncoder Xm2vArgumentEncoder;
+typedef struct Xm2vIndirect Xm2vIndirect;
+typedef struct Xm2vIndirectRenderCommand Xm2vIndirectRenderCommand;
+typedef struct Xm2vIndirectComputeCommand Xm2vIndirectComputeCommand;
 
 typedef void (*Xm2vDeallocatorFn)(void *ptr, uint64_t length, void *ctx);
 typedef void (*Xm2vSharedEventNotifyFn)(void *ctx, uint64_t value);
@@ -76,6 +79,26 @@ typedef struct Xm2vVertexLayout {
     bool dynamic_stride;
 } Xm2vVertexLayout;
 
+// MTLStageInputOutputDescriptor: format and step_function are MTLAttributeFormat and MTLStepFunction here.
+typedef struct Xm2vStageInput {
+    const Xm2vVertexAttribute *attributes;
+    uint32_t attribute_count;
+    const Xm2vVertexLayout *layouts;
+    uint32_t layout_count;
+    uint64_t index_type;
+    uint32_t index_buffer_index;
+} Xm2vStageInput;
+
+typedef struct Xm2vTessellation {
+    uint64_t max_factor;
+    uint64_t partition_mode;
+    uint64_t factor_format;
+    uint64_t factor_step_function;
+    uint64_t output_winding_order;
+    uint64_t control_point_index_type;
+    bool factor_scale_enabled;
+} Xm2vTessellation;
+
 typedef struct Xm2vRenderPipelineDesc {
     Xm2vFunction *vertex_function;
     Xm2vFunction *fragment_function;
@@ -87,6 +110,7 @@ typedef struct Xm2vRenderPipelineDesc {
     bool alpha_to_coverage;
     bool alpha_to_one;
     bool rasterization_enabled;
+    bool support_indirect_command_buffers;
     uint64_t input_primitive_topology;
     Xm2vFunction *const *vertex_linked_functions;
     uint32_t vertex_linked_function_count;
@@ -100,6 +124,7 @@ typedef struct Xm2vRenderPipelineDesc {
     uint32_t vertex_attribute_count;
     const Xm2vVertexLayout *vertex_layouts;
     uint32_t vertex_layout_count;
+    const Xm2vTessellation *tessellation;   // null for a pipeline whose vertex function is not a post-tessellation one
 } Xm2vRenderPipelineDesc;
 
 /* One attachment of a render pass: its texture, what it resolves into, and its actions */
@@ -271,6 +296,16 @@ uint32_t xm2v_function_type(const Xm2vFunction *fn);
 Xm2vArgumentEncoder *xm2v_function_new_argument_encoder(Xm2vFunction *fn, uint32_t buffer_index);
 
 /* Argument Encoder */
+typedef struct Xm2vArgument { /* MTLArgumentDescriptor */
+    uint64_t data_type;
+    uint64_t access;
+    uint64_t texture_type;
+    uint32_t index;
+    uint32_t array_length;
+    uint32_t constant_block_alignment;
+} Xm2vArgument;
+
+Xm2vArgumentEncoder *xm2v_device_new_argument_encoder(const Xm2vDevice *dev, const Xm2vArgument *args, size_t count);
 void xm2v_argument_encoder_release(Xm2vArgumentEncoder *enc);
 uint64_t xm2v_argument_encoder_encoded_length(const Xm2vArgumentEncoder *enc);
 uint64_t xm2v_argument_encoder_alignment(const Xm2vArgumentEncoder *enc);
@@ -284,12 +319,74 @@ bool xm2v_argument_encoder_set_render_pipeline(const Xm2vArgumentEncoder *enc, X
 void *xm2v_argument_encoder_constant_data(const Xm2vArgumentEncoder *enc, uint32_t index);
 Xm2vArgumentEncoder *xm2v_argument_encoder_new_nested(const Xm2vArgumentEncoder *enc, uint32_t index);
 
+/* Indirect command buffers */
+typedef struct Xm2vSize { uint64_t width, height, depth; } Xm2vSize;
+typedef struct Xm2vIndirectDesc {
+    uint64_t command_types;
+    uint32_t max_vertex_buffers;
+    uint32_t max_fragment_buffers;
+    uint32_t max_kernel_buffers;
+    uint32_t max_kernel_threadgroup_memory;
+    bool inherit_pipeline_state;
+    bool inherit_buffers;
+    bool dynamic_stride;
+} Xm2vIndirectDesc;
+
+Xm2vIndirect *xm2v_indirect_new(const Xm2vDevice *dev, const Xm2vIndirectDesc *desc, uint64_t count, uint64_t options);
+void xm2v_indirect_release(Xm2vIndirect *icb);
+uint64_t xm2v_indirect_size(const Xm2vIndirect *icb);
+uint64_t xm2v_indirect_allocated_size(const Xm2vIndirect *icb);
+uint64_t xm2v_indirect_gpu_resource_id(const Xm2vIndirect *icb);
+bool xm2v_indirect_reset(const Xm2vIndirect *icb, uint64_t location, uint64_t length);
+Xm2vIndirectRenderCommand *xm2v_indirect_render_command(const Xm2vIndirect *icb, uint64_t index);
+void xm2v_indirect_render_command_release(Xm2vIndirectRenderCommand *c);
+bool xm2v_indirect_render_set_pipeline(const Xm2vIndirectRenderCommand *c, const Xm2vRenderPipeline *pso);
+bool xm2v_indirect_render_set_vertex_buffer(const Xm2vIndirectRenderCommand *c, const Xm2vBuffer *buf, uint64_t offset, uint32_t index);
+bool xm2v_indirect_render_set_vertex_buffer_stride(const Xm2vIndirectRenderCommand *c, const Xm2vBuffer *buf,
+                                                   uint64_t offset, uint64_t stride, uint32_t index);
+bool xm2v_indirect_render_set_fragment_buffer(const Xm2vIndirectRenderCommand *c, const Xm2vBuffer *buf, uint64_t offset, uint32_t index);
+bool xm2v_indirect_render_draw(const Xm2vIndirectRenderCommand *c, uint64_t prim, uint64_t vertex_start,
+                               uint64_t vertex_count, uint64_t instance_count, uint64_t base_instance);
+bool xm2v_indirect_render_draw_indexed(const Xm2vIndirectRenderCommand *c, uint64_t prim, uint64_t index_count,
+                                       uint64_t index_type, const Xm2vBuffer *index_buf, uint64_t index_offset, uint64_t instance_count, int64_t base_vertex, uint64_t base_instance);
+bool xm2v_indirect_render_set_barrier(const Xm2vIndirectRenderCommand *c, bool on);
+bool xm2v_indirect_render_reset(const Xm2vIndirectRenderCommand *c);
+Xm2vIndirectComputeCommand *xm2v_indirect_compute_command(const Xm2vIndirect *icb, uint64_t index);
+void xm2v_indirect_compute_command_release(Xm2vIndirectComputeCommand *c);
+bool xm2v_indirect_compute_set_pipeline(const Xm2vIndirectComputeCommand *c, const Xm2vComputePipeline *pso);
+bool xm2v_indirect_compute_set_buffer(const Xm2vIndirectComputeCommand *c, const Xm2vBuffer *buf, uint64_t offset, uint32_t index);
+bool xm2v_indirect_compute_set_buffer_stride(const Xm2vIndirectComputeCommand *c, const Xm2vBuffer *buf,
+                                             uint64_t offset, uint64_t stride, uint32_t index);
+bool xm2v_indirect_compute_set_threadgroup_memory(const Xm2vIndirectComputeCommand *c, uint32_t length, uint32_t index);
+bool xm2v_indirect_compute_set_stage_in_region(const Xm2vIndirectComputeCommand *c, uint64_t x, uint64_t y, uint64_t z, Xm2vSize size);
+bool xm2v_indirect_compute_dispatch(const Xm2vIndirectComputeCommand *c, bool threads, Xm2vSize grid, Xm2vSize group);
+bool xm2v_indirect_compute_set_barrier(const Xm2vIndirectComputeCommand *c, bool on);
+bool xm2v_indirect_compute_reset(const Xm2vIndirectComputeCommand *c);
+bool xm2v_render_encoder_execute(Xm2vRenderEncoder *enc, const Xm2vIndirect *icb, uint64_t location, uint64_t length);
+bool xm2v_render_encoder_execute_indirect(Xm2vRenderEncoder *enc, const Xm2vIndirect *icb, const Xm2vBuffer *ranges, uint64_t offset);
+bool xm2v_render_encoder_use_indirect(Xm2vRenderEncoder *enc, const Xm2vIndirect *icb, uint64_t usage, uint64_t stages);
+bool xm2v_compute_encoder_execute(Xm2vComputeEncoder *enc, const Xm2vIndirect *icb, uint64_t location, uint64_t length);
+bool xm2v_compute_encoder_execute_indirect(Xm2vComputeEncoder *enc, const Xm2vIndirect *icb, const Xm2vBuffer *ranges, uint64_t offset);
+bool xm2v_compute_encoder_use_indirect(Xm2vComputeEncoder *enc, const Xm2vIndirect *icb, uint64_t usage);
+bool xm2v_blit_encoder_reset_indirect(Xm2vBlitEncoder *enc, const Xm2vIndirect *icb, uint64_t location, uint64_t length);
+bool xm2v_blit_encoder_copy_indirect(Xm2vBlitEncoder *enc, const Xm2vIndirect *source, uint64_t location,
+                                     uint64_t length, const Xm2vIndirect *destination, uint64_t index);
+bool xm2v_argument_encoder_set_indirect(const Xm2vArgumentEncoder *enc, const Xm2vIndirect *icb, uint32_t index);
+
 /* Pipelines & States */
 Xm2vComputePipeline *xm2v_compute_pipeline_new(Xm2vDevice *dev, Xm2vFunction *fn);
 Xm2vComputePipeline *xm2v_compute_pipeline_new_with_linked(Xm2vDevice *dev, Xm2vFunction *fn,
                                                            Xm2vFunction *const *linked_fns, uint32_t linked_count,
-                                                           Xm2vFunction *const *private_fns, uint32_t private_count);
+                                                           Xm2vFunction *const *private_fns, uint32_t private_count,
+                                                           bool support_indirect_command_buffers,
+                                                           const Xm2vStageInput *stage_input);
 void xm2v_compute_pipeline_release(Xm2vComputePipeline *pso);
+/* What the functions bind or a function takes, as JSON whose keys are Metal's property names (src/reflection.rs); NULL where it is not known.
+ * The caller gives it back to xm2v_string_release. */
+char *xm2v_compute_pipeline_reflection(const Xm2vComputePipeline *pso);
+char *xm2v_render_pipeline_reflection(const Xm2vRenderPipeline *pso);
+char *xm2v_function_reflection(const Xm2vFunction *fn);
+void xm2v_string_release(char *s);
 uint64_t xm2v_compute_pipeline_max_threads(const Xm2vComputePipeline *pso);
 uint64_t xm2v_compute_pipeline_thread_width(const Xm2vComputePipeline *pso);
 uint64_t xm2v_compute_pipeline_static_tg_mem(const Xm2vComputePipeline *pso);
@@ -328,6 +425,7 @@ bool xm2v_compute_encoder_set_buffer(Xm2vComputeEncoder *enc, Xm2vBuffer *buf, u
 bool xm2v_compute_encoder_set_bytes(Xm2vComputeEncoder *enc, const void *bytes, size_t len, uint32_t index);
 bool xm2v_compute_encoder_set_texture(Xm2vComputeEncoder *enc, Xm2vTexture *tex, uint32_t index);
 bool xm2v_compute_encoder_set_sampler(Xm2vComputeEncoder *enc, Xm2vSampler *samp, uint32_t index);
+bool xm2v_compute_encoder_set_sampler_lod(Xm2vComputeEncoder *enc, Xm2vSampler *samp, float lod_min, float lod_max, uint32_t index);
 bool xm2v_compute_encoder_set_threadgroup_memory_length(Xm2vComputeEncoder *enc, uint32_t length, uint32_t index);
 bool xm2v_compute_encoder_use_buffer(Xm2vComputeEncoder *enc, Xm2vBuffer *buf, uint64_t usage);
 bool xm2v_compute_encoder_use_texture(Xm2vComputeEncoder *enc, Xm2vTexture *tex, uint64_t usage);
@@ -339,6 +437,12 @@ bool xm2v_compute_encoder_dispatch_threadgroups_indirect(Xm2vComputeEncoder *enc
 bool xm2v_compute_encoder_dispatch_threads(Xm2vComputeEncoder *enc,
                                            uint64_t gx, uint64_t gy, uint64_t gz,
                                            uint64_t tx, uint64_t ty, uint64_t tz);
+bool xm2v_compute_encoder_set_stage_in_region(Xm2vComputeEncoder *enc, uint64_t x, uint64_t y, uint64_t z, Xm2vSize size);
+bool xm2v_compute_encoder_set_stage_in_region_indirect(Xm2vComputeEncoder *enc, const Xm2vBuffer *buffer, uint64_t offset);
+bool xm2v_compute_encoder_set_buffer_stride(Xm2vComputeEncoder *enc, const Xm2vBuffer *buffer, uint64_t offset,
+                                            uint64_t stride, uint32_t index);
+bool xm2v_compute_encoder_set_bytes_stride(Xm2vComputeEncoder *enc, const void *bytes, size_t len, uint64_t stride,
+                                           uint32_t index);
 bool xm2v_compute_encoder_update_fence(Xm2vComputeEncoder *enc, Xm2vFence *fence);
 bool xm2v_compute_encoder_wait_fence(Xm2vComputeEncoder *enc, Xm2vFence *fence);
 bool xm2v_compute_encoder_end(Xm2vComputeEncoder *enc);
@@ -355,6 +459,28 @@ bool xm2v_render_encoder_set_stencil_reference_values(Xm2vRenderEncoder *enc, ui
 bool xm2v_render_encoder_set_blend_color(Xm2vRenderEncoder *enc, float r, float g, float b, float a);
 bool xm2v_render_encoder_set_vertex_buffer(Xm2vRenderEncoder *enc, Xm2vBuffer *buf, uint64_t offset, uint32_t index);
 bool xm2v_render_encoder_set_vertex_bytes(Xm2vRenderEncoder *enc, const void *bytes, size_t len, uint32_t index);
+bool xm2v_render_encoder_set_vertex_buffer_stride(Xm2vRenderEncoder *enc, const Xm2vBuffer *buffer, uint64_t offset,
+                                                  uint64_t stride, uint32_t index);
+bool xm2v_render_encoder_set_vertex_bytes_stride(Xm2vRenderEncoder *enc, const void *bytes, size_t len, uint64_t stride,
+                                                 uint32_t index);
+
+// Tessellation. xm2v_function_patch_control_point_count() is -1 for a function without one.
+uint64_t xm2v_function_patch_type(const Xm2vFunction *function);
+int64_t xm2v_function_patch_control_point_count(const Xm2vFunction *function);
+bool xm2v_render_encoder_set_tessellation_factor_buffer(Xm2vRenderEncoder *enc, const Xm2vBuffer *buffer, uint64_t offset,
+                                                        uint64_t instance_stride);
+bool xm2v_render_encoder_set_tessellation_factor_scale(Xm2vRenderEncoder *enc, float scale);
+// With control_point_indices they are drawIndexedPatches:, without drawPatches:.
+bool xm2v_render_encoder_draw_patches(Xm2vRenderEncoder *enc, uint64_t control_points, uint64_t start, uint64_t count,
+                                      const Xm2vBuffer *patch_indices, uint64_t patch_indices_offset,
+                                      const Xm2vBuffer *control_point_indices, uint64_t control_point_indices_offset,
+                                      uint64_t instances, uint64_t base_instance);
+bool xm2v_render_encoder_draw_patches_indirect(Xm2vRenderEncoder *enc, uint64_t control_points,
+                                               const Xm2vBuffer *patch_indices, uint64_t patch_indices_offset,
+                                               const Xm2vBuffer *control_point_indices,
+                                               uint64_t control_point_indices_offset, const Xm2vBuffer *indirect,
+                                               uint64_t indirect_offset);
+
 bool xm2v_render_encoder_set_vertex_texture(Xm2vRenderEncoder *enc, Xm2vTexture *tex, uint32_t index);
 bool xm2v_render_encoder_set_vertex_sampler(Xm2vRenderEncoder *enc, Xm2vSampler *samp, uint32_t index);
 bool xm2v_render_encoder_set_vertex_sampler_lod(Xm2vRenderEncoder *enc, Xm2vSampler *samp, float lod_min, float lod_max, uint32_t index);

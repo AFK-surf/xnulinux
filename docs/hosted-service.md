@@ -33,10 +33,11 @@ None of it is Apple's, and every artifact comes with its source.
 | on Mac hosts | `scripts/krun-vm.sh`, `install-krun-agent.sh`, krunkit (Apache-2.0) | | the Linux VM with virtio-gpu Venus; a launchd agent keeps it running |
 
 The host Linux is a stock arm64 distribution kernel (Ubuntu 24.04 is tested). It must use 4 KiB pages and 48-bit virtual
-addresses (`arm64.nolva` on a kernel that would use `FEAT_LPA2`). The CPU needs PAC (`FEAT_PAuth`), and Linux must run
-at EL1, not as a bare-metal VHE kernel at EL2 (`kvm-arm.mode=nvhe` on a DGX Spark). `fki.ko` refuses to load at EL2 or
-without PAC. The module rejects active 52-bit addressing (`TCR_EL1.DS`) or stage 1 permission indirection
-(`TCR2_EL1.PIE`). It reads `TCR2_EL1` only on CPUs that implement it.
+addresses (`arm64.nolva` on a kernel that would use `FEAT_LPA2`). Linux must run at EL1, not as a bare-metal VHE kernel
+at EL2 (`kvm-arm.mode=nvhe` on a DGX Spark). The default mode requires hardware PAC (`FEAT_PAuth`), and `fki.ko` refuses
+to load at EL2 or, outside software PAC mode, without PAC. Experimental software PAC (`soft_pac=1`,
+[`software-pac.md`](software-pac.md)) is opt-in on hosts without it. The module rejects active 52-bit addressing
+(`TCR_EL1.DS`) or stage 1 permission indirection (`TCR2_EL1.PIE`). It reads `TCR2_EL1` only on CPUs that implement it.
 
 ### 2.2 The kernel kit
 
@@ -145,7 +146,8 @@ Apple's installer (`tart` or another Virtualization.framework installer).
    `xnu.ko`.
 4. **macOS updates.** The user's disk and kernel collection must come from the builds the kit supports. When we
    ship a kit for a new macOS build, the user reruns step 1 (`link.sh` with the new kit) and step 2. Until then,
-   macOS's Software Update must stay off: an updated disk will not match the kernel collection. If the disk's build is
+   nothing may be installed with macOS's Software Update: an updated disk will not match the kernel collection.
+   `scripts/mk-macvm-disk.sh` turns the automatic installation off. If the disk's build is
    older than the kernelcache's, set `AMFI_PLATFORM` (default 27, the 27.3 disk's; `scripts/kc-amfi-platform.py`; 26 for a 27.0.1 disk) when running
    `link.sh`.
 

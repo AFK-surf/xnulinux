@@ -13,11 +13,17 @@ memory the two share. No packet and no kernel is between them.
 ## Setting it up
 
 In the hosted system (with its command line developer tools), build the device, put it where coreaudiod looks for
-plug-ins and start coreaudiod again:
+plug-ins and start coreaudiod, which `scripts/mk-macvm-disk.sh` disables:
 
     tools/hosted/xnu-sound/build-darwin.sh
     sudo cp -R tools/hosted/xnu-sound/XnuAudio.driver /Library/Audio/Plug-Ins/HAL/
-    sudo launchctl kickstart -k system/com.apple.audio.coreaudiod
+    sudo cp tools/hosted/xnu-sound/xnulinux.btaudio.plist /Library/LaunchDaemons/
+    sudo launchctl bootstrap system /Library/LaunchDaemons/xnulinux.btaudio.plist
+    sudo launchctl enable system/com.apple.audio.coreaudiod
+    sudo launchctl bootstrap system /System/Library/LaunchDaemons/com.apple.audio.coreaudiod.plist
+
+The launch daemon stands in for a service of bluetoothd's, which is disabled as well: without it coreaudiod and launchd take
+more than one CPU looking for the service.
 
 On the host, with the hosted system running, pipe the player into any program that plays raw frames, PipeWire's here:
 

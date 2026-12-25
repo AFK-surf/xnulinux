@@ -1,0 +1,30 @@
+Upstream: Mesa 26.3.1 (https://archive.mesa3d.org/mesa-26.3.1.tar.xz)
+Upstream-License: MIT
+Patch-License: MIT (provided under the same license as upstream)
+Subject: gallivm: compile large shaders in a third of the time
+
+CoreAnimation's color conversion shaders become functions of up to 100000 LLVM instructions in 4500 blocks. One took 17 to
+25 s on a Cortex-A78, 60% of it in the register allocator, and macOS's window server compiles five of them at a login with
+an empty shader cache: the screen stood still for almost two minutes. The allocator tries to grow regions around a split
+with a budget of 10000 per function; at 100 the same functions compile in half the time. Without the machine passes that
+move code out of loops (machine LICM) and into later blocks (machine sinking) as well it is a third, with 1% more or less
+code and fewer spill loads. The window server's compile time of a login went from 125 to 51 s, the longest function's from
+25 to 9 s. Fill rate tests of three shaders do not show a difference.
+
+--- a/src/gallium/auxiliary/gallivm/lp_bld_misc.cpp
++++ b/src/gallium/auxiliary/gallivm/lp_bld_misc.cpp
+@@ -112,6 +112,14 @@
+    llvm::InitializeNativeTargetAsmPrinter();
+ 
+    llvm::InitializeNativeTargetDisassembler();
++
++   /* The register allocator's time in functions of thousands of blocks. */
++   const char *const compile_time_options[] = {
++      "llvmpipe", "-grow-region-complexity-budget=100",
++      "-disable-machine-licm", "-disable-machine-sink",
++   };
++   LLVMParseCommandLineOptions(ARRAY_SIZE(compile_time_options), compile_time_options, NULL);
++
+ #if MESA_DEBUG
+    {
+       char *env_llc_options = os_get_option_dup("GALLIVM_LLC_OPTIONS");

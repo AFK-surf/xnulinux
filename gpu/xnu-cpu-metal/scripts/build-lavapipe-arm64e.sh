@@ -15,6 +15,11 @@ export OBJCXX=/usr/bin/clang++
 export PATH="$ROOT/build/pyvenv/bin:$ROOT/build/vk-deps/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:$LLVM_BIN"
 export PKG_CONFIG_PATH="/opt/homebrew/lib/pkgconfig:/opt/homebrew/share/pkgconfig"
 
+# The driver exports its entry points alone. LLVM's C++ templates and inline functions are weak definitions, and where the
+# driver exports them, dyld binds its uses of them to the first library of the process that has them: another LLVM, in a
+# program that has one (Blender's liboslexec.dylib).
+EXPORTS='-Wl,-exported_symbol,_vk_icd*'
+
 if [ ! -f "$BUILD_DIR/build.ninja" ]; then
   meson setup "$BUILD_DIR" "$MESA_SRC" \
     --prefix="$PREFIX" \
@@ -23,8 +28,8 @@ if [ ! -f "$BUILD_DIR/build.ninja" ]; then
     -Dcpp_args="-arch arm64e" \
     -Dobjc_args="-arch arm64e" \
     -Dobjcpp_args="-arch arm64e" \
-    -Dc_link_args="-arch arm64e" \
-    -Dcpp_link_args="-arch arm64e" \
+    -Dc_link_args="-arch arm64e $EXPORTS" \
+    -Dcpp_link_args="-arch arm64e $EXPORTS" \
     -Dobjc_link_args="-arch arm64e" \
     -Dobjcpp_link_args="-arch arm64e" \
     -Dplatforms= \
