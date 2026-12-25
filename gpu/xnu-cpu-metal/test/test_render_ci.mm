@@ -16,6 +16,10 @@
 
 @interface NSObject (XnuCpuMetalPlugin)
 - (id)initWithAcceleratorPort:(unsigned)port;
+// Not in Metal's headers; CoreAnimation calls the first
+- (id)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor error:(NSError **)error;
+- (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
+                            completionHandler:(void (^)(id<MTLComputePipelineState>, NSError *))handler;
 @end
 
 static int run_render_pass_test(id<MTLDevice> dev, NSString *triMetallibPath) {
@@ -1088,6 +1092,30 @@ static int run_parallel_encoder_test(id<MTLDevice> dev, NSString *metallibPath) 
     return !ok;
 }
 
+// Each of these gives a compute pipeline
+static int run_pipeline_calls_test(id<MTLDevice> dev, NSString *metallibPath) {
+    printf("\n=== Calls that make a compute pipeline ===\n");
+    id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:metallibPath] error:nil];
+    id<MTLFunction> function = [lib newFunctionWithName:@"fill_index"];
+    MTLComputePipelineDescriptor *cpd = [MTLComputePipelineDescriptor new];
+    cpd.computeFunction = function;
+    __block int made = 0;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    void (^count)(id<MTLComputePipelineState>, NSError *) = ^(id<MTLComputePipelineState> pso, NSError *error) {
+        if (pso && !error) made++;
+        dispatch_semaphore_signal(done);
+    };
+    count([dev newComputePipelineStateWithFunction:function error:nil], nil);
+    count([dev newComputePipelineStateWithDescriptor:cpd options:MTLPipelineOptionNone reflection:nil error:nil], nil);
+    count([(NSObject *)dev newComputePipelineStateWithDescriptor:cpd error:nil], nil);
+    [dev newComputePipelineStateWithFunction:function completionHandler:count];
+    [(NSObject *)dev newComputePipelineStateWithDescriptor:cpd completionHandler:count];
+    int answered = 0;
+    while (answered < 5 && !dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC))) answered++;
+    printf("Pipeline calls verdict: %s (%d of 5)\n", made == 5 ? "PASS" : "FAIL", made);
+    return made != 5;
+}
+
 static int run_patches_test(id<MTLDevice> dev, NSString *metallibPath) {
     printf("\n=== Tessellation, and a stride set by the encoder ===\n");
     id<MTLLibrary> lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:metallibPath] error:nil];
@@ -1179,9 +1207,10 @@ int main(int argc, const char **argv) {
         int rc10 = run_indirect_commands_test(dev, [NSString stringWithUTF8String:argv[2]]);
         int rc11 = run_parallel_encoder_test(dev, [NSString stringWithUTF8String:argv[2]]);
         int rc12 = run_patches_test(dev, [NSString stringWithUTF8String:argv[2]]);
+        int rc13 = run_pipeline_calls_test(dev, [NSString stringWithUTF8String:argv[2]]);
         // (the comparison with the Mac's own GPU is not this device's business under the sandbox)
         int rc2 = noWrite ? 0 : run_coreimage_blur_test(dev);
         return (rc1 == 0 && rc2 == 0 && rc3 == 0 && rc4 == 0 && rc5 == 0 && rc6 == 0 && rc7 == 0 && rc8 == 0 && rc9 == 0 && rc10 == 0 && rc11 == 0 &&
-                rc12 == 0) ? 0 : 1;
+                rc12 == 0 && rc13 == 0) ? 0 : 1;
     }
 }
