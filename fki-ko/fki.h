@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
 /*
- * Foreign kernel interface (FKI), version 6.
+ * Foreign kernel interface (FKI), version 7.
  *
  * The only interface between Linux and a foreign-kernel module. It is
  * semantic and shaped like a hypervisor interface: plain integer types and
@@ -10,7 +10,7 @@
 #ifndef _LINUX_FKI_H
 #define _LINUX_FKI_H
 
-#define FKI_VERSION 6
+#define FKI_VERSION 7
 
 #ifndef __KERNEL__
 #include <stdint.h>
@@ -174,6 +174,8 @@ void fki_kick_cpu(int cpu);
  * fn should loop on !fki_thread_should_stop() and sleep with fki_msleep().
  */
 void *fki_thread_start(int (*fn)(void *), void *arg, int cpu, const char *name);
+/* The same on the CPUs that are not the foreign kernel's (outside cpu_list), or on any when there is none. */
+void *fki_thread_start_host(int (*fn)(void *), void *arg, const char *name);
 void fki_thread_stop(void *thread);
 int fki_thread_should_stop(void);
 /*
@@ -216,8 +218,10 @@ long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 of
  */
 long fki_file_sync(void *file);
 void fki_file_close(void *file);
-/* Write to a host file from ordinary Linux context (a host thread, not inside fki_enter()); bytes written or -errno. */
+/* Read, write, or fsync a host file from ordinary Linux context (a host thread, not inside fki_enter()). */
+long fki_file_pread(void *file, void *buf, unsigned long len, fki_u64 off);
 long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off);
+long fki_file_fsync(void *file);
 /*
  * A host call (from inside fki_enter()): len bytes at req to the Linux service reading /dev/xnu-hostcall, its reply into
  * reply (at most max bytes). Returns the reply's length or a negative errno (-ETIMEDOUT: no service answered).
@@ -289,6 +293,8 @@ void fki_shm_withdraw(void);
  * behind it.
  */
 #define FKI_EVENT_CHAN(n) (1U << (n))
+#define FKI_EVENT_DISK    (1U << 2)
+void fki_event_raise(unsigned int events);
 unsigned int fki_events(void);
 #ifdef __cplusplus
 }

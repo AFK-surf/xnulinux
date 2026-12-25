@@ -111,6 +111,8 @@ void fki_regs_set_reg(void *regs, unsigned int n, unsigned long v) {}
 /* no helper thread runs, no network or host calls in a test; the rest as fki_arm64.c answers for an EL0 host's calls */
 static unsigned int host_woken_mask;
 void *fki_thread_start(int (*fn)(void *), void *arg, int cpu, const char *name) { return (void *)(unsigned long)(cpu + 1); }	/* made, and never run */
+static int host_threads;	/* those on the CPUs that are not XNU's */
+void *fki_thread_start_host(int (*fn)(void *), void *arg, const char *name) { host_threads++; return (void *)(unsigned long)(host_cpus + 1); }
 void fki_thread_stop(void *thread) {}
 static int host_turns;	/* the turns a helper's loop makes when a case runs it itself */
 int fki_thread_should_stop(void) { return host_turns-- <= 0; }
@@ -138,12 +140,25 @@ long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 of
 	memcpy(buf, (const char *)host_in + off, len);
 	return (long)len;
 }
+static unsigned char host_disk_buf[4096];
 long fki_file_sync(void *file) { host_syncs++; return host_sync; }
 static unsigned char *host_out; static unsigned long host_out_len;	/* what was written to a host file, when a case keeps it */
+long fki_file_fsync(void *file) { host_syncs++; return host_sync; }
+static long host_disk_err;	/* what a host thread's read of the disk fails with */
+long fki_file_pread(void *file, void *buf, unsigned long len, fki_u64 off)
+{
+	if (host_disk_err) return host_disk_err;
+	if (!file || off + len > sizeof(host_disk_buf)) return -5;
+	memcpy(buf, host_disk_buf + off, len);
+	return (long)len;
+}
 long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off)
 {
-	if (!host_out || off > host_out_len || len > host_out_len - off) return -9;
-	memcpy(host_out + off, buf, len);
+	unsigned char *to = host_out ? host_out : host_disk_buf;
+	unsigned long max = host_out ? host_out_len : sizeof(host_disk_buf);
+
+	if (!file || off > max || len > max - off) return -9;
+	memcpy(to + off, buf, len);
 	return (long)len;
 }
 void fki_file_close(void *file) {}
@@ -243,6 +258,7 @@ unsigned int fki_chan_state(unsigned int n, unsigned long *in, unsigned long *ou
 	if (c->dev && !c->hup && !c->dev_hup) *out = sizeof(c->out) - c->out_len;
 	return (c->dev ? FKI_CHAN_OPEN : 0) | (c->hup ? FKI_CHAN_HUP : 0);
 }
+void fki_event_raise(unsigned int e) { host_events |= e; }
 unsigned int fki_events(void) { unsigned int e = host_events; host_events = 0; return e; }
 static int contig_ok, contig_frees;
 static unsigned long long *win_l1_ret;
@@ -1127,6 +1143,136 @@ static int not_synced(void)
 }
 static int c_disk_sync_none(void) { small(); return insmod(0, not_synced); }
 
+/*
+ * Asynchronous host disk ops (LINUX64_CALL_DISK_SUBMIT / _COMPLETE): write, read, sync, -EIO propagation, -EAGAIN
+ * before completion and when all slots are busy, invalid arguments, and FKI_EVENT_DISK delivery into linux64_host_events.
+ */
+static int disk_async_bad;
+static void disk_async_in_run(void)
+{
+	volatile unsigned int *events = (void *)(region.va + EVENTS), *pending = (void *)(region.va + PENDING);
+	char msg[] = "xnulinux-async", rbuf[32];
+	struct linux64_disk_op q;
+	unsigned int slots[DISK_ASYNC_SLOTS];
+	int bad = 0;
+
+	memset(host_disk_buf, 0, sizeof(host_disk_buf));
+	memset(rbuf, 0, sizeof(rbuf));
+
+	/* Submit a write, observe -EAGAIN while pending, step worker, verify event + completion. */
+	q = (struct linux64_disk_op){ .op = LINUX64_DISK_OP_WRITE, .off = 64, .len = 14, .buf = msg, .result = 1 };
+	xnu_hook(LINUX64_CALL_DISK_SUBMIT, (unsigned long)&q, 0);
+	CK(q.result == 0 && q.slot < DISK_ASYNC_SLOTS, "async write submit: %lld slot %u", (long long)q.result, q.slot);
+	unsigned int wslot = q.slot;
+	q = (struct linux64_disk_op){ .slot = wslot, .result = 1 };
+	xnu_hook(LINUX64_CALL_DISK_COMPLETE, (unsigned long)&q, 0);
+	CK(q.result == -11, "complete before worker ran: %lld, not -EAGAIN", (long long)q.result);
+	CK(dk_worker_step() == 1, "worker did not run pending write");
+	CK((host_events & FKI_EVENT_DISK) != 0, "worker did not raise FKI_EVENT_DISK");
+	xnu_hook(LINUX64_CALL_IDLE, 0, 0);
+	CK((*events & LINUX64_EVENT_DISK) != 0 && pending[0] == 1, "disk event not posted: events %#x pending %u", *events, pending[0]);
+	*events = 0; pending[0] = 0;
+	q = (struct linux64_disk_op){ .slot = wslot, .result = 1 };
+	xnu_hook(LINUX64_CALL_DISK_COMPLETE, (unsigned long)&q, 0);
+	CK(q.result == 14, "async write result: %lld, not 14", (long long)q.result);
+
+	/* Read back the bytes through the async path. */
+	q = (struct linux64_disk_op){ .op = LINUX64_DISK_OP_READ, .off = 64, .len = 14, .buf = rbuf, .result = 1 };
+	xnu_hook(LINUX64_CALL_DISK_SUBMIT, (unsigned long)&q, 0);
+	CK(q.result == 0, "async read submit: %lld", (long long)q.result);
+	unsigned int rslot = q.slot;
+	CK(dk_worker_step() == 1, "worker did not run pending read");
+	q = (struct linux64_disk_op){ .slot = rslot, .len = 14, .buf = rbuf, .result = 1 };
+	xnu_hook(LINUX64_CALL_DISK_COMPLETE, (unsigned long)&q, 0);
+	CK(q.result == 14 && !memcmp(rbuf, msg, 14), "async readback: %lld '%.*s'", (long long)q.result, 14, rbuf);
+
+	/* A read that fails with -EAGAIN on the host has ended: -EIO, and its slot is free. */
+	q = (struct linux64_disk_op){ .op = LINUX64_DISK_OP_READ, .off = 64, .len = 14, .buf = rbuf, .result = 1 };
+	xnu_hook(LINUX64_CALL_DISK_SUBMIT, (unsigned long)&q, 0);
+	host_disk_err = -11;
+	CK(q.result == 0 && dk_worker_step() == 1, "async failing read submit/step failed");
+	host_disk_err = 0;
+	xnu_hook(LINUX64_CALL_DISK_COMPLETE, (unsigned long)&q, 0);
+	CK(q.result == -5, "a read that failed with -EAGAIN: %lld, not -EIO", (long long)q.result);
+	xnu_hook(LINUX64_CALL_DISK_COMPLETE, (unsigned long)&q, 0);
+	CK(q.result == -22, "the failed read's slot, reaped again: %lld, not -EINVAL", (long long)q.result);
+
+	/* Sync success and -EIO propagation. */
+	host_sync = 0; host_syncs = 0;
+	q = (struct linux64_disk_op){ .op = LINUX64_DISK_OP_SYNC, .result = 1 };
+	xnu_hook(LINUX64_CALL_DISK_SUBMIT, (unsigned long)&q, 0);
+	CK(q.result == 0 && dk_worker_step() == 1, "async sync submit/step failed");
+	q = (struct linux64_disk_op){ .slot = q.slot, .result = 1 };
+	xnu_hook(LINUX64_CALL_DISK_COMPLETE, (unsigned long)&q, 0);
+	CK(q.result == 0 && host_syncs == 1, "async sync result %lld syncs %d", (long long)q.result, host_syncs);
+	host_sync = -5;
+	q = (struct linux64_disk_op){ .op = LINUX64_DISK_OP_SYNC, .result = 1 };
+	xnu_hook(LINUX64_CALL_DISK_SUBMIT, (unsigned long)&q, 0);
+	CK(q.result == 0 && dk_worker_step() == 1, "async sync error submit/step failed");
+	q = (struct linux64_disk_op){ .slot = q.slot, .result = 1 };
+	xnu_hook(LINUX64_CALL_DISK_COMPLETE, (unsigned long)&q, 0);
+	CK(q.result == -5 && host_syncs == 2, "async sync -EIO result %lld syncs %d", (long long)q.result, host_syncs);
+	host_sync = 0;
+
+	/* Fill all slots -> next submit returns -EAGAIN, then drain all. */
+	for (unsigned i = 0; i < DISK_ASYNC_SLOTS; i++) {
+		q = (struct linux64_disk_op){ .op = LINUX64_DISK_OP_SYNC, .result = 1 };
+		xnu_hook(LINUX64_CALL_DISK_SUBMIT, (unsigned long)&q, 0);
+		CK(q.result == 0, "fill slot %u: %lld", i, (long long)q.result);
+		slots[i] = q.slot;
+	}
+	q = (struct linux64_disk_op){ .op = LINUX64_DISK_OP_SYNC, .result = 1 };
+	xnu_hook(LINUX64_CALL_DISK_SUBMIT, (unsigned long)&q, 0);
+	CK(q.result == -11, "submit when full: %lld, not -EAGAIN", (long long)q.result);
+	for (unsigned i = 0; i < DISK_ASYNC_SLOTS; i++) {
+		CK(dk_worker_step() == 1, "drain step %u", i);
+		q = (struct linux64_disk_op){ .slot = slots[i], .result = 1 };
+		xnu_hook(LINUX64_CALL_DISK_COMPLETE, (unsigned long)&q, 0);
+		CK(q.result == 0, "drain complete %u: %lld", i, (long long)q.result);
+	}
+
+	/* Invalid op, oversized length, invalid slot. */
+	q = (struct linux64_disk_op){ .op = 99, .result = 0 };
+	xnu_hook(LINUX64_CALL_DISK_SUBMIT, (unsigned long)&q, 0);
+	CK(q.result == -22, "bad op: %lld", (long long)q.result);
+	q = (struct linux64_disk_op){ .op = LINUX64_DISK_OP_READ, .len = DISK_ASYNC_CHUNK + 1, .buf = rbuf, .result = 0 };
+	xnu_hook(LINUX64_CALL_DISK_SUBMIT, (unsigned long)&q, 0);
+	CK(q.result == -22, "oversized len: %lld", (long long)q.result);
+	q = (struct linux64_disk_op){ .slot = DISK_ASYNC_SLOTS, .result = 0 };
+	xnu_hook(LINUX64_CALL_DISK_COMPLETE, (unsigned long)&q, 0);
+	CK(q.result == -22, "bad slot: %lld", (long long)q.result);
+
+	disk_async_bad = bad;
+}
+static int disk_async_after(void) { return disk_async_bad; }
+static int disk_async_all_cpus_after(void)
+{
+	int bad = 0;
+
+	CK(host_threads == DISK_ASYNC_WORKERS, "%d of the %d disk workers run off XNU's CPUs", host_threads, DISK_ASYNC_WORKERS);
+	return bad;
+}
+static int c_disk_async_all_cpus(void)
+{
+	small(); host_files = 1; disk = "/var/tmp/disk.img"; host_cpus = cpus = 1;
+	return insmod(0, disk_async_all_cpus_after);
+}
+static int c_disk_async(void)
+{
+	small(); host_files = 1; disk = "/var/tmp/disk.img"; in_run = disk_async_in_run;
+	return insmod(0, disk_async_after);
+}
+static int disk_async_none_check(void)
+{
+	struct linux64_disk_op q = { .op = LINUX64_DISK_OP_SYNC, .result = 1 };
+	int bad = 0;
+
+	xnu_hook_body(0, LINUX64_CALL_DISK_SUBMIT, (unsigned long)&q, 0);
+	CK(q.result == -6, "async submit without disk: %lld, not -ENXIO", (long long)q.result);
+	return bad;
+}
+static int c_disk_async_none(void) { small(); return insmod(0, disk_async_none_check); }
+
 /* input_in: whole records appended since the load, then 0 while none wait, a read error as it is (the next read starts
  * where it would have); without it, -ENODEV */
 static long input_read(void *buf, unsigned long len)
@@ -1902,6 +2048,9 @@ static const struct { const char *what; int (*run)(void); } cases[] = {
 	{ "hostdisk: rd=md0 and no RAMDisk", c_hostdisk },
 	{ "disk=: a flush is the host's fsync, -EIO from it as it is", c_disk_sync },
 	{ "no disk=: a flush is -ENXIO, no fsync", c_disk_sync_none },
+	{ "disk=: async read/write/sync via host workers, slot exhaustion, errors, and FKI_EVENT_DISK", c_disk_async },
+	{ "disk= and every one of fki's CPUs XNU's: the disk workers run on the others", c_disk_async_all_cpus },
+	{ "no disk=: async submit is -ENXIO", c_disk_async_none },
 	{ "input_in: whole records appended since the load, 0 while none wait, a read error as it is and then the same records", c_input },
 	{ "no input_in: -ENODEV, so XnuInput stops polling", c_input_none },
 	{ "the console's input is what the host wrote to channel 0, which is not XNU's to open", c_console },

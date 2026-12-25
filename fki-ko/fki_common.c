@@ -126,6 +126,32 @@ void *fki_thread_start(int (*fn)(void *), void *arg, int cpu, const char *name)
 }
 EXPORT_SYMBOL(fki_thread_start);
 
+void *fki_thread_start_host(int (*fn)(void *), void *arg, const char *name)
+{
+	struct task_struct *t;
+	cpumask_var_t mask;
+	int i;
+
+	if (!alloc_cpumask_var(&mask, GFP_KERNEL))
+		return NULL;
+	cpumask_copy(mask, cpu_online_mask);
+	for (i = 0; i < cpu_list_n; i++)
+		if (cpu_list[i] >= 0 && cpu_list[i] < nr_cpu_ids)
+			cpumask_clear_cpu(cpu_list[i], mask);
+	t = kthread_create(fn, arg, "%s", name);
+	if (!IS_ERR(t) && cpu_list_n && !cpumask_empty(mask) && set_cpus_allowed_ptr(t, mask)) {
+		kthread_stop(t);
+		t = NULL;
+	}
+	free_cpumask_var(mask);
+	if (IS_ERR_OR_NULL(t))
+		return NULL;
+	get_task_struct(t);
+	wake_up_process(t);
+	return t;
+}
+EXPORT_SYMBOL(fki_thread_start_host);
+
 void fki_thread_stop(void *thread)
 {
 	if (thread) {
@@ -304,6 +330,7 @@ void fki_event_raise(unsigned int events)
 	fki_kick_cpu(0);
 	preempt_enable();
 }
+EXPORT_SYMBOL(fki_event_raise);
 
 unsigned int fki_events(void)
 {
@@ -533,6 +560,16 @@ long fki_file_sync(void *file)
 }
 EXPORT_SYMBOL(fki_file_sync);
 
+long fki_file_pread(void *file, void *buf, unsigned long len, fki_u64 off)
+{
+	loff_t pos = off;
+
+	if (!file || !(((struct file *)file)->f_mode & FMODE_READ))
+		return -EBADF;
+	return kernel_read(file, buf, len, &pos);
+}
+EXPORT_SYMBOL(fki_file_pread);
+
 long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off)
 {
 	loff_t pos = off;
@@ -542,6 +579,14 @@ long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off
 	return kernel_write(file, buf, len, &pos);
 }
 EXPORT_SYMBOL(fki_file_pwrite);
+
+long fki_file_fsync(void *file)
+{
+	if (!file)
+		return -EBADF;
+	return vfs_fsync(file, 0);
+}
+EXPORT_SYMBOL(fki_file_fsync);
 
 void fki_file_close(void *file)
 {
