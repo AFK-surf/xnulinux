@@ -4,8 +4,9 @@ Subject: [PATCH] linux64: the system disk's I/O does not hold a CPU
 linux64_disk_rw and linux64_disk_sync made the CPU wait in the host for the file. An fsync on an SD card takes longer
 than the 0.65 s XNU's other CPUs wait for one: task_restartable_ranges_synchronize panicked with "wait_while_equals32
 timeout" while the CPU it had sent an IPI was in the host. The I/O now runs in a thread of the host's
-(LINUX64_CALL_DISK_START) and the calling thread sleeps until LINUX64_EVENT_DISK. The call that waits stays for a caller
-that cannot sleep and for a host with no thread free.
+(LINUX64_CALL_DISK_START) and the calling thread sleeps until LINUX64_EVENT_DISK, first for one of these threads if all are
+busy (XnuDisk has as many transfers as there are threads, and a flush comes on top). The call that waits stays for a caller
+that cannot sleep and for a host without such threads.
 ---
 --- a/bsd/kern/linux64_host.c
 +++ b/bsd/kern/linux64_host.c
@@ -19,14 +20,14 @@ that cannot sleep and for a host with no thread free.
  #include <mach/vm_param.h>
  #include <kern/thread_call.h>
  #include <os/atomic_private.h>
-@@ -114,10 +117,45 @@
+@@ -114,10 +117,55 @@
  	return size;
  }
  
 +/*
 + * One I/O on the system disk in a thread of the host's, while this one sleeps: a flush of the host's disk can take longer
 + * than the other CPUs wait for this one (task_restartable_ranges_synchronize panics after 0.65 s). false: nothing was
-+ * done, the caller is to make the call that holds the CPU (it cannot sleep, or the host has no thread free).
++ * done, the caller is to make the call that holds the CPU (it cannot sleep, or the host has no threads for this).
 + */
 +static int linux64_disk_event;
 +
@@ -37,7 +38,17 @@ that cannot sleep and for a host with no thread free.
 +		return false;
 +	}
 +	linux64_call(LINUX64_CALL_DISK_START, io);
-+	if (!io->started) {
++	while (io->started == LINUX64_DISK_BUSY) {
++		assert_wait(&linux64_disk_event, THREAD_UNINT);
++		linux64_call(LINUX64_CALL_DISK_START, io);      /* a thread may have got free before the assert_wait */
++		if (io->started == LINUX64_DISK_BUSY) {
++			(void)thread_block(THREAD_CONTINUE_NULL);
++			linux64_call(LINUX64_CALL_DISK_START, io);
++		} else {
++			(void)clear_wait(current_thread(), THREAD_AWAKENED);
++		}
++	}
++	if (io->started == LINUX64_DISK_NONE) {
 +		return false;
 +	}
 +	while (!os_atomic_load(&io->done, acquire)) {
@@ -65,7 +76,7 @@ that cannot sleep and for a host with no thread free.
  	return linux64_rw(LINUX64_CALL_DISK_RW, write, buffer, length, offset);
  }
  
-@@ -126,9 +164,13 @@
+@@ -126,9 +174,13 @@
  long
  linux64_disk_sync(void)
  {
@@ -79,7 +90,7 @@ that cannot sleep and for a host with no thread free.
  		linux64_call(LINUX64_CALL_DISK_SYNC, &result);
  	}
  	return (long)result;
-@@ -204,6 +246,9 @@
+@@ -204,6 +256,9 @@
  {
  	unsigned int events = os_atomic_xchg(&linux64_host_events, 0, acquire);
  

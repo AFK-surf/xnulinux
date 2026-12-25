@@ -1148,7 +1148,7 @@ static int c_disk_sync_none(void) { small(); return insmod(0, not_synced); }
 
 /*
  * LINUX64_CALL_DISK_START: the I/O is a thread's from there on; done, it is in XNU's memory with the disk event and the
- * pending word of the CPU that started it. With every thread taken, or no disk, nothing is started.
+ * pending word of the CPU that started it. With every thread taken XNU is to try again, without a disk it is not.
  */
 static void disk_threads_in_run(void)
 {
@@ -1164,7 +1164,7 @@ static void disk_threads_in_run(void)
 		xnu_hook(LINUX64_CALL_DISK_START, (unsigned long)&io[i], 0);
 	}
 	for (i = 0; i <= DISK_THREADS; i++)
-		CK(io[i].started == (i < DISK_THREADS) && !io[i].done, "I/O %d of %d threads: started %u, done %u", i, DISK_THREADS, io[i].started, io[i].done);
+		CK(io[i].started == (i < DISK_THREADS ? LINUX64_DISK_STARTED : LINUX64_DISK_BUSY) && !io[i].done, "I/O %d of %d threads: started %u, done %u", i, DISK_THREADS, io[i].started, io[i].done);
 	CK(!host_syncs && !*events && !pending[0], "before a thread ran: %d fsyncs, events %#x, pending %u", host_syncs, *events, pending[0]);
 	host_kicked_mask = 0;
 	disk_fn(&disk_threads[1]);
@@ -1172,7 +1172,7 @@ static void disk_threads_in_run(void)
 	CK(*events == LINUX64_EVENT_DISK && pending[0] == 1 && host_kicked_mask == 1, "the read's event: events %#x, pending %u, kicked %#x", *events, pending[0], host_kicked_mask);
 	CK(!io[0].done && !host_syncs, "another thread's I/O was done with it");
 	xnu_hook(LINUX64_CALL_DISK_START, (unsigned long)&io[DISK_THREADS], 0);
-	CK(io[DISK_THREADS].started == 1, "a thread that is free again was not given an I/O");
+	CK(io[DISK_THREADS].started == LINUX64_DISK_STARTED, "a thread that is free again was not given an I/O");
 	for (i = 0; i < DISK_THREADS; i++)
 		disk_fn(&disk_threads[i]);
 	for (i = 0; i <= DISK_THREADS; i++)
@@ -1185,11 +1185,11 @@ static void disk_threads_in_run(void)
 static int c_disk_threads(void) { small(); host_files = 1; disk = "/var/tmp/disk.img"; in_run = disk_threads_in_run; return insmod(0, run_result); }
 static void no_disk_in_run(void)
 {
-	struct linux64_disk_io io = { .started = 1 };
+	struct linux64_disk_io io = { .started = LINUX64_DISK_STARTED };
 	int bad = 0;
 
 	xnu_hook(LINUX64_CALL_DISK_START, (unsigned long)&io, 0);
-	CK(!io.started && !io.done, "an I/O without a disk: started %u, done %u", io.started, io.done);
+	CK(io.started == LINUX64_DISK_NONE && !io.done, "an I/O without a disk: started %u, done %u", io.started, io.done);
 	run_bad = bad;
 }
 static int c_disk_threads_none(void) { small(); in_run = no_disk_in_run; return insmod(0, run_result); }

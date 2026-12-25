@@ -762,14 +762,18 @@ static int disk_fn(void *arg)
 
 static void disk_start(struct linux64_disk_io *io, unsigned slot)
 {
-	io->started = 0;
+	io->started = LINUX64_DISK_NONE;
 	for (int i = 0; dk_file && i < DISK_THREADS; i++) {
 		struct disk_thread *t = &disk_threads[i];
 		struct linux64_disk_io *free = 0;
 
-		if (!t->thread || !__atomic_compare_exchange_n(&t->io, &free, io, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+		if (!t->thread)
 			continue;
-		io->started = 1;	/* before the thread has it: when it is done, io may be gone */
+		if (!__atomic_compare_exchange_n(&t->io, &free, io, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+			io->started = LINUX64_DISK_BUSY;
+			continue;
+		}
+		io->started = LINUX64_DISK_STARTED;	/* before the thread has it: when it is done, io may be gone */
 		t->slot = slot;
 		__atomic_store_n(&t->ready, 1, __ATOMIC_RELEASE);
 		fki_thread_wake(t->thread);
