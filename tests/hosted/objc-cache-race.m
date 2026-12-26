@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Verify objc_msgSend() without FEAT_LSE2 does not jump to 0 during concurrent cache fills (xnu-patches/0031,
+ * Verify objc_msgSend() without FEAT_LSE2 does not jump to 0 during concurrent cache fills (xnu-patches/0035,
  * linux64_objc_cache_hit()). Build/run in hosted macOS:
  *
  *   clang -O1 objc-cache-race.m -o objc-cache-race -framework Foundation && ./objc-cache-race

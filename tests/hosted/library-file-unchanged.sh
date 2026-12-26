@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# Verify soft_pac=1 in-memory library rewriting (xnu-patches/0031) leaves the on-disk file, signature, and copies
+# Verify soft_pac=1 in-memory library rewriting (xnu-patches/0035) leaves the on-disk file, signature, and copies
 # intact. Run in hosted macOS with Command Line Tools:
 #
 #   sh library-file-unchanged.sh

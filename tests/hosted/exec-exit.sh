@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 # Processes that start and exit at the same time, each with its own executable: with soft_pac=1 every executable's text has a
-# pager, and trimming the unused ones deadlocked exiting processes (xnu-patches/0028). In the hosted macOS:
+# pager, and trimming the unused ones deadlocked exiting processes (xnu-patches/0032). In the hosted macOS:
 #
 #   sh exec-exit.sh [SECONDS (20)]
 #

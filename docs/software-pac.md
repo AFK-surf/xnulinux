@@ -1,3 +1,4 @@
+<!-- SPDX-License-Identifier: GPL-2.0-only -->
 # Hosts without pointer authentication
 
 Experimental mode: `fki.ko` with `soft_pac=1` runs macOS on arm64 CPUs lacking `FEAT_PAuth`. Tested on a Radxa Dragon
@@ -136,26 +137,26 @@ Hints (`PACIBSP`, `AUTIBSP`, …) execute as NOPs; all other PAC instructions tr
 |---|---|
 | kernel collection | `xnu.ko` rewrites to plain equivalents (`BLRAA` → `BLR`, …) before boot; `PACGA` → `CRC32CX` (input-dependent, forgeable). |
 | kernel corecrypto | Untouched (self-test hashes it); `fki.ko` emulates each trapping instruction. |
-| main executables | Rewritten per page on disk read (patch 0028). |
-| other user code | First trap in a 4 KB page rewrites it (patch 0031): shared cache in place; other libraries in a shared copy leaving the file unchanged (`tests/hosted/library-file-unchanged.sh`). `PACGA` → 0. |
+| main executables | Rewritten per page on disk read (patch 0032). |
+| other user code | First trap in a 4 KB page rewrites it (patch 0035): shared cache in place; other libraries in a shared copy leaving the file unchanged (`tests/hosted/library-file-unchanged.sh`). `PACGA` → 0. |
 | user `libcorecrypto` | Traps until `cc_fips_test` passes at boot, then rewrites like other user code. `linux64_pac_keep=` gives its unslid shared-cache addresses; without it, user code above never rewrites and traps every time. |
 
 ## Other ARMv8.5 expectations
 
 macOS targets M1 (ARMv8.5):
 
-- **Instructions:** SHA3, SHA512, FCMA, FHM, FJCVTZS, FRINTTS, and FLAGM are emulated in user code (patch 0032);
+- **Instructions:** SHA3, SHA512, FCMA, FHM, FJCVTZS, FRINTTS, and FLAGM are emulated in user code (patch 0036);
   `xnu.ko` emulates kernel SHA3/SHA512 (`FairPlayIOKit` executes `EOR3` 131,072 times at boot without probing; without
   it `fairplayd` exits and Music hangs).
 - **16-byte atomic loads (`FEAT_LSE2`):** `objc_msgSend` reads `(selector, imp)` with one `LDP`, which can tear without
-  `FEAT_LSE2` and jump to 0. Patch 0031 rewrites the four lookup functions to re-check (`tests/hosted/objc-cache-race.m`);
+  `FEAT_LSE2` and jump to 0. Patch 0035 rewrites the four lookup functions to re-check (`tests/hosted/objc-cache-race.m`);
   does not run on PAC CPUs lacking `FEAT_LSE2`, and other LSE2-dependent code is not searched for.
 - **Real-time memory:** real-time cache-mode mappings were device memory (faulting on unaligned accesses and `DC ZVA`);
-  patch 0036 makes them normal memory on all hosts.
+  patch 0040 makes them normal memory on all hosts.
 
 ## Limitations
 
 - Shared-cache rewriting modifies page-cache pages, not disk; reading the cache file after execution can observe
   rewritten bytes.
-- Crash-time code-signature verification is skipped (patch 0031) because rewritten text differs; real code corruption
+- Crash-time code-signature verification is skipped (patch 0035) because rewritten text differs; real code corruption
   is not flagged either.

@@ -6,8 +6,17 @@
  * Apple Silicon baseline extensions assumed by macOS without probing but absent on Armv8.2 (Cortex-A78):
  * FEAT_SHA3, FEAT_SHA512, FEAT_FCMA, FEAT_FHM, FEAT_JSCVT, FEAT_FRINTTS, FEAT_FlagM.
  */
-#ifdef __KERNEL__	/* xnu.ko: linux64_isa_emulate_int only, without floating point */
-#include <linux/types.h>
+#ifdef __KERNEL__	/* xnu.ko: linux64_isa_emulate_int only, without FP or Linux headers */
+#ifndef _LINUX_TYPES_H
+typedef __UINT64_TYPE__ uint64_t;
+typedef __UINT32_TYPE__ uint32_t;
+typedef __UINT16_TYPE__ uint16_t;
+#if !defined(__STDC_VERSION__) || __STDC_VERSION__ < 202311L
+typedef _Bool bool;
+#define true 1
+#define false 0
+#endif
+#endif
 #else
 #include <stdbool.h>
 #include <stdint.h>

@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+/* SPDX-License-Identifier: APSL-2.0 */
 /*
  * linux64_isa_emulate against a CPU that has the instructions: random operands and register numbers, every encoding
  * class. On another machine: aarch64-linux-gnu-gcc -O2 -static isa_emulate.c -o t && qemu-aarch64 -cpu max ./t

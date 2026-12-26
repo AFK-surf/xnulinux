@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# Verify macOS kernel options (xnu-patches/0037): volfs (/.vol), commpage OSAtomicQueue, FAT xattrs, nullfs, and no
+# Verify macOS kernel options (xnu-patches/0041): volfs (/.vol), commpage OSAtomicQueue, FAT xattrs, nullfs, and no
 # jetsam sysctl. Run as root in hosted macOS with Command Line Tools:
 #
 #   sh kernel-options.sh
