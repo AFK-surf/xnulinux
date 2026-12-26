@@ -103,9 +103,8 @@ int fki_pac_prepare_user_page(const void *source, void *shadow, void *original);
 void fki_pac_forget_user_page(const void *shadow);
 int fki_pac_user_instruction(const void *shadow, fki_u64 user_pc, unsigned int *insn);
 /*
- * Rewrite writable foreign text before publishing it for execution: PAC instructions become what they do to unsigned
- * pointers, and the few without an equivalent trap. Metadata lasts until fault unregister. Text that must keep its bytes
- * can be left alone: its PAC instructions are undefined to the CPU and are emulated where they trap.
+ * Rewrite writable foreign text before execution: PAC instructions map to unsigned-pointer equivalents, and the few
+ * without equivalents trap (metadata persists until fault unregister). Unmodified text traps and emulates on demand.
  */
 int fki_pac_rewrite_text(void *text, unsigned long size, unsigned int va_bits,
 			 int tbi_instruction, int tbi_data);
@@ -235,7 +234,14 @@ fki_u64 fki_phys_peek(fki_u64 pa);
  * it lets Linux run (IRQs and preemption on) for the I/O, copies through a Linux bounce buffer to or from buf
  * (with IRQs off again), and returns the bytes moved or a negative errno.
  */
+/*
+ * Optional world-MM hooks bracketing Linux execution with IRQs/preemption enabled in fki_linux_runs(): allows fast
+ * non-blocking upcalls to skip TTBR0/TCR/TLB and FP/TLS switching.
+ */
+void fki_set_world_mm_hooks(void (*to_linux)(void), void (*to_xnu)(void));
 void *fki_file_open(const char *path, int writable, fki_u64 *size);
+/* Current size of a host file in bytes (lockless i_size_read; callable with interrupts off). */
+fki_u64 fki_file_size(void *file);
 long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 off);
 /*
  * What was written to a host file to stable storage (vfs_fsync, data and metadata); from inside fki_enter(), as
@@ -244,8 +250,8 @@ long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 of
 long fki_file_sync(void *file);
 void fki_file_close(void *file);
 /*
- * From ordinary Linux context (a helper thread, not inside fki_enter()): read from and write to a host file, bytes moved
- * or -errno, and what fki_file_sync() does. A foreign buf must be mapped for as long as the call takes.
+ * Ordinary Linux context (helper thread, outside fki_enter()): host file read/write (bytes or -errno) and fsync.
+ * Foreign `buf` must stay mapped for the duration of the call.
  */
 long fki_file_pread(void *file, void *buf, unsigned long len, fki_u64 off);
 long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off);

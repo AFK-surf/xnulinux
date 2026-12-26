@@ -141,7 +141,9 @@ void fki_thread_wake(void *thread)
  * host_in, or host_in_err when it is not 0. fki_file_sync answers host_sync and counts the calls.
  */
 static const void *host_in; static unsigned long host_in_len; static long host_in_err, host_sync; static int host_syncs, host_thread_io;
+void fki_set_world_mm_hooks(void (*to_linux)(void), void (*to_xnu)(void)) {}
 void *fki_file_open(const char *path, int writable, fki_u64 *size) { if (size) *size = 1 << 20; return host_files ? &host_files : 0; }
+fki_u64 fki_file_size(void *file) { return file ? (1ULL << 20) + host_in_len + (host_in_err ? 8ULL : 0ULL) : 0ULL; }
 long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 off)
 {
 	if (write || off < 1 << 20) return -9;
@@ -325,6 +327,8 @@ long xnu_world_call(unsigned long fn, unsigned long arg)
 long xnu_world_call_el0(unsigned long fn, unsigned long arg) { return xnu_world_call(fn, arg); }
 void xnu_world_upcall(void) {}
 void xnu_world_upcall_el0(void) {}
+void xnu_mm_to_linux(void) {}
+void xnu_mm_to_xnu(void) {}
 void xnu_world_fault_abort(void) {}
 void xnu_fault_tramp(void) {}
 

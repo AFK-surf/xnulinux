@@ -202,9 +202,8 @@ struct linux64_rw_req {
 };
 
 /*
- * An I/O on the system disk that does not hold XNU's CPU: LINUX64_CALL_DISK_START gives it to a thread of the host's and
- * returns (started: LINUX64_DISK_STARTED). The host then writes rw.result, sets done, its last access to this and to
- * rw.buf, and raises LINUX64_EVENT_DISK. That event also says that a thread is free, for who found all of them busy.
+ * Async host-thread system-disk I/O: LINUX64_CALL_DISK_START hands off and returns LINUX64_DISK_STARTED. Host writes
+ * rw.result, sets done (final touch of struct and rw.buf), and raises LINUX64_EVENT_DISK (also signaling free workers).
  */
 #define LINUX64_DISK_NONE	0	/* the host has no such threads: nothing was done */
 #define LINUX64_DISK_STARTED	1
