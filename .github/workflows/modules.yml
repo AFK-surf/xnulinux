@@ -44,6 +44,12 @@ jobs:
         run: fki-ko/test/chan/run.sh
       - name: fki's top foreign window in user space (AddressSanitizer)
         run: fki-ko/test/window/run.sh
+      - name: fki's host-call dma-buf paths in user space (AddressSanitizer)
+        run: fki-ko/test/dmabuf/run.sh
+      - name: fki's common world-MM and yield paths in user space (AddressSanitizer)
+        run: fki-ko/test/common/run.sh
+      - name: fki's software PAC paths in user space (AddressSanitizer)
+        run: fki-ko/test/softpac/run.sh
   apple-kc:
     runs-on: ubuntu-24.04
     steps:

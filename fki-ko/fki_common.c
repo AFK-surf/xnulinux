@@ -9,6 +9,7 @@
  */
 #include "fki.h"
 #include "fki_internal.h"
+#include <linux/bottom_half.h>
 #include <linux/cpumask.h>
 #include <linux/delay.h>
 #include <linux/err.h>
@@ -16,6 +17,7 @@
 #include <linux/firmware.h>
 #include <linux/fs.h>
 #include <linux/hrtimer.h>
+#include <linux/interrupt.h>
 #include <linux/irqflags.h>
 #include <linux/kthread.h>
 #include <linux/math64.h>
@@ -31,6 +33,9 @@
 #include <linux/slab.h>
 #include <linux/smp.h>
 #include <linux/timekeeping.h>
+#ifdef CONFIG_ARM64
+#include <asm/barrier.h>
+#endif
 
 int fki_version(void)
 {
@@ -182,13 +187,26 @@ struct fki_runs {
 	void *arg;
 };
 
-static void (*fki_mm_to_linux)(void);
-static void (*fki_mm_to_xnu)(void);
+struct fki_world_mm_hooks {
+	void (*to_linux)(void);
+	void (*to_xnu)(void);
+};
+
+static struct fki_world_mm_hooks fki_world_mm_slots[2];
+static unsigned int fki_world_mm_gen;
+static const struct fki_world_mm_hooks *fki_world_mm;
 
 void fki_set_world_mm_hooks(void (*to_linux)(void), void (*to_xnu)(void))
 {
-	WRITE_ONCE(fki_mm_to_linux, to_linux);
-	WRITE_ONCE(fki_mm_to_xnu, to_xnu);
+	if (to_linux && to_xnu) {
+		struct fki_world_mm_hooks *slot = &fki_world_mm_slots[++fki_world_mm_gen & 1];
+
+		slot->to_linux = to_linux;
+		slot->to_xnu = to_xnu;
+		smp_store_release(&fki_world_mm, slot);
+	} else {
+		smp_store_release(&fki_world_mm, NULL);
+	}
 }
 EXPORT_SYMBOL(fki_set_world_mm_hooks);
 
@@ -206,8 +224,9 @@ static void fki_runs_then_forget(void *p)
 static void fki_linux_runs(void (*fn)(void *), void *arg)
 {
 	struct fki_runs r = { fn, arg };
-	void (*to_linux)(void) = READ_ONCE(fki_mm_to_linux);
-	void (*to_xnu)(void) = READ_ONCE(fki_mm_to_xnu);
+	const struct fki_world_mm_hooks *mm = smp_load_acquire(&fki_world_mm);
+	void (*to_linux)(void) = mm ? mm->to_linux : NULL;
+	void (*to_xnu)(void) = mm ? mm->to_xnu : NULL;
 
 	if (to_linux)
 		to_linux();
@@ -271,7 +290,11 @@ static void fki_irq_pulse_body(void *p)
 
 	local_bh_disable();
 	local_irq_enable();
+#ifdef CONFIG_ARM64
+	isb();
+#else
 	barrier();
+#endif
 	local_irq_disable();
 	r->need_full = need_resched() || local_softirq_pending();
 	_local_bh_enable();

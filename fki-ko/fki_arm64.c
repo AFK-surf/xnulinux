@@ -431,7 +431,7 @@ int fki_pac_prepare_user_page(const void *source, void *shadow, void *original)
 	unsigned long a = (unsigned long)source;
 	unsigned long b = (unsigned long)shadow;
 	unsigned long c = (unsigned long)original;
-	u32 *saved = original;
+	const u32 *words = source;
 	unsigned long base = b >> 2;
 	int count, i, error;
 
@@ -446,21 +446,21 @@ int fki_pac_prepare_user_page(const void *source, void *shadow, void *original)
 		return -EOPNOTSUPP;
 	if (count == 0)
 		return 0;
-	pac_user_page_rewrite(source, shadow, original);
 	for (i = 0; i < FKI_PAC_PAGE_WORDS; ++i) {
-		if (!saved[i])
+		if (!pac_user_instruction(pac_decode(words[i])))
 			continue;
 		error = xa_insert(&fki_pac_user_text, base + i,
-				  xa_mk_value(saved[i]), GFP_ATOMIC);
+				  xa_mk_value(words[i]), GFP_ATOMIC);
 		if (error) {
 			while (i > 0) {
 				--i;
-				if (saved[i])
+				if (pac_user_instruction(pac_decode(words[i])))
 					xa_erase(&fki_pac_user_text, base + i);
 			}
 			return error;
 		}
 	}
+	pac_user_page_rewrite(source, shadow, original);
 	flush_icache_range(b, b + PAGE_SIZE);
 	return count;
 }
@@ -470,7 +470,7 @@ void fki_pac_forget_user_page(const void *shadow)
 {
 	unsigned long base = (unsigned long)shadow >> 2;
 
-	if (!PAGE_ALIGNED((unsigned long)shadow))
+	if (!shadow || !PAGE_ALIGNED((unsigned long)shadow))
 		return;
 	for (unsigned int i = 0; i < FKI_PAC_PAGE_WORDS; ++i)
 		xa_erase(&fki_pac_user_text, base + i);

@@ -436,7 +436,18 @@ static long hc_pin(struct hc_file *hf, unsigned int cmd, struct xnu_hostcall_ran
 	return 0;
 }
 
-struct hc_foreign { unsigned long n; struct page *pages[]; };
+struct hc_foreign_map {
+	struct list_head link;
+	struct device *dev;
+	struct sg_table *sgt;
+};
+
+struct hc_foreign {
+	struct mutex lock;
+	struct list_head maps;
+	unsigned long n;
+	struct page *pages[];
+};
 
 static int hc_foreign_mmap_pages(struct hc_foreign *m, struct vm_area_struct *vma)
 {
@@ -466,30 +477,80 @@ static void hc_foreign_free(struct hc_foreign *m)
 static struct sg_table *hc_foreign_map_dma_buf(struct dma_buf_attachment *att, enum dma_data_direction dir)
 {
 	struct hc_foreign *m = att->dmabuf->priv;
-	struct sg_table *sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
+	struct hc_foreign_map *map;
+	struct sg_table *sgt;
 	int err;
 
-	if (!sgt)
+	map = kzalloc(sizeof(*map), GFP_KERNEL);
+	if (!map)
 		return ERR_PTR(-ENOMEM);
+	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
+	if (!sgt) {
+		kfree(map);
+		return ERR_PTR(-ENOMEM);
+	}
 	err = sg_alloc_table_from_pages(sgt, m->pages, m->n, 0, (unsigned long)m->n << PAGE_SHIFT, GFP_KERNEL);
 	if (err) {
 		kfree(sgt);
+		kfree(map);
 		return ERR_PTR(err);
 	}
 	err = dma_map_sgtable(att->dev, sgt, dir, 0);
 	if (err) {
 		sg_free_table(sgt);
 		kfree(sgt);
+		kfree(map);
 		return ERR_PTR(err);
 	}
+	map->dev = att->dev;
+	map->sgt = sgt;
+	mutex_lock(&m->lock);
+	list_add(&map->link, &m->maps);
+	mutex_unlock(&m->lock);
 	return sgt;
 }
 
 static void hc_foreign_unmap_dma_buf(struct dma_buf_attachment *att, struct sg_table *sgt, enum dma_data_direction dir)
 {
+	struct hc_foreign *m = att->dmabuf->priv;
+	struct hc_foreign_map *map, *tmp;
+
+	mutex_lock(&m->lock);
+	list_for_each_entry_safe(map, tmp, &m->maps, link) {
+		if (map->sgt == sgt) {
+			list_del(&map->link);
+			kfree(map);
+			break;
+		}
+	}
+	mutex_unlock(&m->lock);
 	dma_unmap_sgtable(att->dev, sgt, dir, 0);
 	sg_free_table(sgt);
 	kfree(sgt);
+}
+
+static int hc_foreign_begin_cpu_access(struct dma_buf *dmabuf, enum dma_data_direction dir)
+{
+	struct hc_foreign *m = dmabuf->priv;
+	struct hc_foreign_map *map;
+
+	mutex_lock(&m->lock);
+	list_for_each_entry(map, &m->maps, link)
+		dma_sync_sgtable_for_cpu(map->dev, map->sgt, dir);
+	mutex_unlock(&m->lock);
+	return 0;
+}
+
+static int hc_foreign_end_cpu_access(struct dma_buf *dmabuf, enum dma_data_direction dir)
+{
+	struct hc_foreign *m = dmabuf->priv;
+	struct hc_foreign_map *map;
+
+	mutex_lock(&m->lock);
+	list_for_each_entry(map, &m->maps, link)
+		dma_sync_sgtable_for_device(map->dev, map->sgt, dir);
+	mutex_unlock(&m->lock);
+	return 0;
 }
 
 static int hc_foreign_dmabuf_mmap(struct dma_buf *dmabuf, struct vm_area_struct *vma)
@@ -505,6 +566,8 @@ static void hc_foreign_dmabuf_release(struct dma_buf *dmabuf)
 static const struct dma_buf_ops hc_foreign_dmabuf_ops = {
 	.map_dma_buf = hc_foreign_map_dma_buf,
 	.unmap_dma_buf = hc_foreign_unmap_dma_buf,
+	.begin_cpu_access = hc_foreign_begin_cpu_access,
+	.end_cpu_access = hc_foreign_end_cpu_access,
 	.mmap = hc_foreign_dmabuf_mmap,
 	.release = hc_foreign_dmabuf_release,
 };
@@ -533,6 +596,8 @@ static long hc_foreign(struct xnu_hostcall_foreign __user *ua)
 	m = kvzalloc(struct_size(m, pages, n), GFP_KERNEL);
 	if (!m)
 		return -ENOMEM;
+	mutex_init(&m->lock);
+	INIT_LIST_HEAD(&m->maps);
 	for (i = 0; i < a.count; i++) {
 		if (copy_from_user(&r, (struct xnu_hostcall_range __user *)a.ranges + i, sizeof(r))) {
 			hc_foreign_free(m);
