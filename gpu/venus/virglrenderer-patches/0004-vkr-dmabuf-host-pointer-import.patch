@@ -1,0 +1,196 @@
+From: xnulinux <xnulinux@local>
+Subject: [PATCH] vkr: bridge VK_EXT_external_memory_host imports via dma-buf when host lacks host-pointer import
+
+On Linux hosts whose Vulkan driver supports VK_EXT_external_memory_dma_buf
+but not VK_EXT_external_memory_host (e.g. Mesa Turnip on Adreno/msm DRM),
+xnudrmd exports guest IOSurface physical pages as a Linux dma-buf resource
+(VIRGL_RESOURCE_FD_DMABUF via fki's XNU_HOSTCALL_FOREIGN).
+
+Advertise VK_EXT_external_memory_host to the Venus guest driver when the
+host supports VK_EXT_external_memory_dma_buf, and translate
+VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT to
+VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT on external buffer/image
+format queries and buffer/image creation. If a host lacks dma-buf import
+but supports host-pointer import, fall back to mmap'ing a DMABUF resource
+as SHM so one fki dma-buf fd works on both kinds of host drivers.
+
+---
+
+--- a/src/venus/vkr_buffer.c
++++ b/src/venus/vkr_buffer.c
+@@ -37,6 +37,22 @@
+     * vkr_physical_device_init_memory_properties as well.
+     */
+ 
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   if (!dev->physical_device->EXT_external_memory_host &&
++       dev->physical_device->EXT_external_memory_dma_buf) {
++      VkExternalMemoryBufferCreateInfo *ext_info =
++         vkr_find_struct(args->pCreateInfo->pNext,
++                         VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
++      if (ext_info &&
++          (ext_info->handleTypes &
++           VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT)) {
++         ext_info->handleTypes =
++            (ext_info->handleTypes &
++             ~VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT) |
++            VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++      }
++   }
++
+    vkr_buffer_create_and_add(dispatch->data, args);
+ }
+ 
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -492,8 +492,11 @@
+ 
+    switch (res->fd_type) {
+    case VIRGL_RESOURCE_FD_DMABUF: {
+-      if (!physical_dev->EXT_external_memory_dma_buf)
++      if (!physical_dev->EXT_external_memory_dma_buf) {
++         if (physical_dev->EXT_external_memory_host)
++            goto import_shm;
+          return false;
++      }
+ 
+       int fd = os_dupfd_cloexec(res->u.fd);
+       if (fd < 0)
+@@ -509,6 +512,7 @@
+       return true;
+    }
+    case VIRGL_RESOURCE_FD_SHM: {
++   import_shm:
+       if (!physical_dev->EXT_external_memory_host)
+          return false;
+ 
+@@ -713,24 +717,22 @@
+    if (physical_dev->mem_type_spoof && alloc_info->memoryTypeIndex > 0)
+       alloc_info->memoryTypeIndex--;
+ 
+-   /* XnuDrm maps host-visible blobs cacheable (kIOMapCopybackCache / MT_NORMAL).
+-    * On ARM64 drivers where a host-visible type is uncached write-combined while
+-    * a cached coherent type exists on the same heap (e.g. Adreno/Turnip), promote
+-    * to the cached coherent type so Linux and macOS share matching cache attributes.
++   /* On ARM64 (e.g. Adreno/Turnip), XnuDrm maps host-visible blobs cacheable
++    * (kIOMapCopybackCache / MT_NORMAL). Promote uncached WC host-visible
++    * allocations to a matching HOST_CACHED | HOST_COHERENT type on the same
++    * heap so Linux and macOS share matching cache attributes and remain
++    * coherent with the GPU (required for Venus feedback buffers and readbacks).
+     */
+    if (property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+       const VkPhysicalDeviceMemoryProperties *mp = &physical_dev->memory_properties;
+-      uint32_t spoof_idx =
+-         alloc_info->memoryTypeIndex + (physical_dev->mem_type_spoof ? 1 : 0);
++      uint32_t spoof_idx = alloc_info->memoryTypeIndex + (physical_dev->mem_type_spoof ? 1 : 0);
+       if (spoof_idx < mp->memoryTypeCount &&
+-          !(mp->memoryTypes[spoof_idx].propertyFlags &
+-            VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) {
++          !(mp->memoryTypes[spoof_idx].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) {
+          uint32_t heap = mp->memoryTypes[spoof_idx].heapIndex;
+          const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                             VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+-         for (uint32_t i = (physical_dev->mem_type_spoof ? 1 : 0);
+-              i < mp->memoryTypeCount; i++) {
++         for (uint32_t i = (physical_dev->mem_type_spoof ? 1 : 0); i < mp->memoryTypeCount; i++) {
+             if (mp->memoryTypes[i].heapIndex == heap &&
+                 (mp->memoryTypes[i].propertyFlags & want) == want) {
+                alloc_info->memoryTypeIndex = i - (physical_dev->mem_type_spoof ? 1 : 0);
+--- a/src/venus/vkr_image.c
++++ b/src/venus/vkr_image.c
+@@ -31,6 +31,22 @@
+     * situation because the app does not consider the memory external.
+     */
+ 
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   if (!dev->physical_device->EXT_external_memory_host &&
++       dev->physical_device->EXT_external_memory_dma_buf) {
++      VkExternalMemoryImageCreateInfo *ext_info =
++         vkr_find_struct(args->pCreateInfo->pNext,
++                         VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
++      if (ext_info &&
++          (ext_info->handleTypes &
++           VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT)) {
++         ext_info->handleTypes =
++            (ext_info->handleTypes &
++             ~VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT) |
++            VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++      }
++   }
++
+    vkr_image_create_and_add(dispatch->data, args);
+ }
+ 
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -397,6 +397,25 @@
+       }
+    }
+ 
++   /* When the host driver imports dma-bufs (e.g. Turnip) rather than host
++    * pointers, advertise VK_EXT_external_memory_host to the guest anyway:
++    * xnudrmd exports guest pages as a Linux dma-buf resource.
++    */
++   if (!physical_dev->EXT_external_memory_host &&
++       physical_dev->EXT_external_memory_dma_buf) {
++      VkExtensionProperties *new_exts =
++         realloc(exts, sizeof(*exts) * (advertised_count + 1));
++      if (new_exts) {
++         exts = new_exts;
++         strcpy(new_exts[advertised_count].extensionName,
++                VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
++         new_exts[advertised_count].specVersion = 1;
++         advertised_count++;
++      } else {
++         vkr_log("failed to inject VK_EXT_external_memory_host");
++      }
++   }
++
+    physical_dev->extensions = realloc(exts, sizeof(*exts) * advertised_count);
+    physical_dev->extension_count = advertised_count;
+ }
+@@ -809,8 +828,24 @@
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+ 
+    vn_replace_vkGetPhysicalDeviceImageFormatProperties2_args_handle(args);
++   VkPhysicalDeviceExternalImageFormatInfo *ext_info = NULL;
++   if (!physical_dev->EXT_external_memory_host &&
++       physical_dev->EXT_external_memory_dma_buf) {
++      ext_info = vkr_find_struct(
++         args->pImageFormatInfo->pNext,
++         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
++      if (ext_info &&
++          ext_info->handleType ==
++             VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT) {
++         ext_info->handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++      } else {
++         ext_info = NULL;
++      }
++   }
+    args->ret = vk->GetPhysicalDeviceImageFormatProperties2(
+       args->physicalDevice, args->pImageFormatInfo, args->pImageFormatProperties);
++   if (ext_info)
++      ext_info->handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+ }
+ 
+ static void
+@@ -837,8 +872,17 @@
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+ 
+    vn_replace_vkGetPhysicalDeviceExternalBufferProperties_args_handle(args);
++   VkPhysicalDeviceExternalBufferInfo local_info;
++   const VkPhysicalDeviceExternalBufferInfo *info = args->pExternalBufferInfo;
++   if (!physical_dev->EXT_external_memory_host &&
++       physical_dev->EXT_external_memory_dma_buf &&
++       info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT) {
++      local_info = *info;
++      local_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++      info = &local_info;
++   }
+    vk->GetPhysicalDeviceExternalBufferProperties(
+-      args->physicalDevice, args->pExternalBufferInfo, args->pExternalBufferProperties);
++      args->physicalDevice, info, args->pExternalBufferProperties);
+ }
+ 
+ static void

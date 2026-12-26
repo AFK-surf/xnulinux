@@ -23,8 +23,11 @@ for p in "$HERE"/../../../gpu/venus/virglrenderer-patches/*.patch; do patch -d s
 # a context with a device holds 10 to 75 of them, and past that vkCreateDevice fails (VK_ERROR_INITIALIZATION_FAILED):
 # with every context in one process the twentieth-odd client of a macOS desktop got the software renderer instead.
 # One context's crash also no longer takes the others' with it.
+# On low-RAM ARM64 hosts with Mesa Turnip (e.g. QCS6490 / Adreno 643L), set WORKER=thread so all desktop contexts share
+# one render server (~150 MB RSS instead of gigabytes of duplicated per-process ICD/compiler state).
+WORKER=${WORKER:-process}
 meson setup src/build src --prefix=/usr/local --buildtype=release --wrap-mode=nodownload -Dvenus=true \
-  -Drender-server-worker=process >/dev/null
+  -Drender-server-worker="$WORKER" >/dev/null
 ninja -C src/build > ninja.log 2>&1 || { grep -E "error|FAILED" ninja.log | head -30; exit 1; }
 sudo ninja -C src/build install >/dev/null
 sudo ldconfig
