@@ -22,11 +22,12 @@ it differs.
 - No Apple binaries are in the repository or its releases: no kexts, kernelcaches, system disks, trust caches, and no
   prebuilt `xnu.ko` (it is built on the host against the running kernel, `docs/hosted-service.md`). Users bring Apple's
   parts from their own installation; the documentation does not interpret Apple's license for them.
-- The host must use 4 KiB pages and 48-bit virtual addresses. It is an arm64 Linux at EL1 with hardware pointer
-  authentication (`FEAT_PAuth`), and `fki.ko` refuses a kernel at EL2 (VHE) or a CPU without PAC. The module rejects
-  active 52-bit addressing (`TCR_EL1.DS`, `FEAT_LPA2`) or stage 1 permission indirection (`TCR2_EL1.PIE`, `FEAT_S1PIE`).
-  It reads `TCR2_EL1` only on CPUs that implement it. Nothing here depends on one particular hypervisor or virtual
-  machine monitor; a host-specific integration lives in that host's own project and meets xnulinux at `fki.h`.
+- The host must use 4 KiB pages and 48-bit virtual addresses. It is an arm64 Linux at EL1. Hardware PAC (`FEAT_PAuth`)
+  is required by default; experimental software PAC (`soft_pac=1`, unsigned pointers, `docs/software-pac.md`) is opt-in.
+  `fki.ko` refuses EL2 (VHE) or a non-PAC CPU unless `soft_pac=1` is set. The module rejects active 52-bit addressing
+  (`TCR_EL1.DS`, `FEAT_LPA2`) or stage 1 permission indirection (`TCR2_EL1.PIE`, `FEAT_S1PIE`). It reads `TCR2_EL1` only
+  on CPUs that implement it. Nothing here depends on one particular hypervisor or virtual machine monitor; a
+  host-specific integration lives in that host's own project and meets xnulinux at `fki.h`.
 
 ## Keeping `AGENTS.md` true
 
@@ -35,6 +36,12 @@ it differs.
 - Put a rule or a non-obvious pitfall once, in the narrowest directory's `AGENTS.md`, and say why it holds. Do not repeat
   what the code or its comments already say, and do not sign rules with names or dates: the history has them.
 - Pair every new `AGENTS.md` with a one-line `CLAUDE.md` containing `@AGENTS.md`.
+- Keep documentation and code comments maximally dense: remove redundancy, filler, and verbose phrasing and consolidate
+  overlapping statements without altering meaning, intent, technical precision, normative force (`MUST`/`SHOULD`/`MAY`),
+  constraints, invariants, prohibitions, exceptions, ordering, dependencies, paths, commands, statuses, or references.
+  Leave functional code, machine-readable directives, annotations, and tooling-sensitive comments unchanged, and leave
+  text unchanged when semantic equivalence is uncertain. Before completing any task that adds or modifies docs or
+  comments, evaluate affected content and relevant dependencies against these rules (do not run repository-wide reviews).
 
 ## Changes, pull requests and checks
 

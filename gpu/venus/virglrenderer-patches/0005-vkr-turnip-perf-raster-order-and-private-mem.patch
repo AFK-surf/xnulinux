@@ -1,0 +1,62 @@
+From: xnulinux <xnulinux@local>
+Subject: [PATCH] vkr: avoid Turnip single_prim_mode and snooped Private allocations
+
+Two Qualcomm Turnip (Adreno 6xx/7xx, vendorID 0x5143) performance fixes for
+Venus clients such as metal2vulkan:
+
+1. Hide VK_{EXT,ARM}_rasterization_order_attachment_access on Turnip.
+   Clients that enable RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_EXT on
+   every render subpass and graphics pipeline for potential framebuffer
+   fetch force Adreno GRAS into single_prim_mode (FLUSH_PER_OVERLAP),
+   roughly halving 3D rasterization throughput across all workloads. Without
+   these extensions, metal2vulkan falls back to standard subpass
+   input-attachment barriers for framebuffer fetch while keeping normal 3D
+   draws fully pipelined.
+
+2. Keep VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT on spoofed memory type 1 on
+   Turnip. Adreno uses unified LPDDR with no separate non-device-local heap;
+   stripping DEVICE_LOCAL from type 1 causes unified-memory allocators to
+   place GPU-private resources (MTLStorageModePrivate) in HOST_VISIBLE
+   type 1 (triggering unnecessary DMA-BUF export and snooped CACHED_COHERENT
+   promotion) rather than pure DEVICE_LOCAL type 0 (fast un-snooped WC).
+
+---
+
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -200,7 +200,14 @@
+                  sizeof(p->memoryTypes[0]) * p->memoryTypeCount);
+          p->memoryTypeCount++;
+          p->memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+-         p->memoryTypes[1].propertyFlags &= ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++         /* On Qualcomm Turnip (Adreno unified LPDDR), keep DEVICE_LOCAL on
++          * type 1 so allocators that prefer non-DEVICE_LOCAL types on unified
++          * GPUs for Private resources (e.g. metal2vulkan) still select the
++          * pure DEVICE_LOCAL type 0 (fast un-snooped WC, no DMA-BUF export)
++          * rather than HOST_VISIBLE type 1 (snooped CACHED_COHERENT).
++          */
++         if (physical_dev->properties.vendorID != 0x5143)
++            p->memoryTypes[1].propertyFlags &= ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+          physical_dev->mem_type_spoof = true;
+       }
+    }
+@@ -342,6 +349,19 @@
+           !strcmp(props->extensionName, "VK_EXT_memory_budget"))
+          continue;
+ 
++      /* On Qualcomm Turnip (Adreno 6xx/7xx), exposing
++       * VK_{EXT,ARM}_rasterization_order_attachment_access causes callers
++       * that enable RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_EXT on every
++       * pass/pipeline (e.g. metal2vulkan) to trigger Adreno GRAS
++       * single_prim_mode (FLUSH_PER_OVERLAP), halving 3D throughput.
++       */
++      if (physical_dev->properties.vendorID == 0x5143 &&
++          (!strcmp(props->extensionName,
++                   "VK_EXT_rasterization_order_attachment_access") ||
++           !strcmp(props->extensionName,
++                   "VK_ARM_rasterization_order_attachment_access")))
++         continue;
++
+       const uint32_t spec_ver = vkr_extension_get_spec_version(props->extensionName);
+       if (spec_ver) {
+          if (props->specVersion > spec_ver)

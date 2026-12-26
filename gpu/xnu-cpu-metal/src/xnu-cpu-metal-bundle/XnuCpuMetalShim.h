@@ -32,6 +32,8 @@ static uint64_t commandBufferArgumentsSize(id, SEL) { return 48; }
 static uint64_t workingSetSize(id, SEL) { return NSProcessInfo.processInfo.physicalMemory / 3 * 2; }
 static NSUInteger gpuCoreCount(id, SEL) { return 4; }
 static uint64_t stub(id, SEL) { return 0; }
+static double stubFloat(id, SEL) { return 0; }
+static MTLSize stubSize(id, SEL) { return MTLSizeMake(0, 0, 0); }
 
 static Class referenceClass(Class cls) {
     static const struct { const char *frontend, *iogpu; } classes[] = {
@@ -49,6 +51,9 @@ static Class referenceClass(Class cls) {
         {"XcmLibrary", "_MTLLibrary"},
         {"XcmFunction", "_MTLFunction"},
         {"XcmArgumentEncoder", "_MTLArgumentEncoder"},
+        {"XcmIndirectCommandBuffer", "IOGPUMetalIndirectCommandBuffer"},
+        {"XcmIndirectRenderCommand", "IOGPUMetalIndirectRenderCommand"},
+        {"XcmIndirectComputeCommand", "IOGPUMetalIndirectComputeCommand"},
         {"XcmComputePipeline", "_MTLComputePipelineState"},
         {"XcmRenderPipeline", "_MTLRenderPipelineState"},
         {"XcmObject", nullptr},
@@ -60,12 +65,30 @@ static Class referenceClass(Class cls) {
     return objc_getClass("IOGPUMetalDevice");
 }
 
+// The type of a method which one of the class's Metal protocols requires
+static const char *requiredMethod(Class cls, SEL selector) {
+    const char *types = nullptr;
+    for (Class c = cls; c && !types; c = class_getSuperclass(c)) {
+        unsigned count = 0;
+        Protocol *__unsafe_unretained *protocols = class_copyProtocolList(c, &count);
+        for (unsigned i = 0; i < count && !types; i++)
+            types = protocol_getMethodDescription(protocols[i], selector, YES, YES).types;
+        free(protocols);
+    }
+    return types;
+}
+
+// A method the plugin lacks answers 0, as unsupported, where a missing one would end the program.
 static BOOL resolveStub(id cls, SEL, SEL selector) {
     Class ref = referenceClass((Class)cls);
     Method method = ref ? class_getInstanceMethod(ref, selector) : nullptr;
-    if (!method) return NO;
+    const char *types = method ? method_getTypeEncoding(method) : requiredMethod((Class)cls, selector);
+    if (!types) return NO;
     fprintf(stderr, "XnuCpuMetal: %s: stubbed %s %s\n", getprogname(), class_getName((Class)cls), sel_getName(selector));
-    return class_addMethod((Class)cls, selector, (IMP)stub, method_getTypeEncoding(method));
+    IMP imp = (IMP)stub;
+    if (*types == 'f' || *types == 'd') imp = (IMP)stubFloat;
+    if (!strncmp(types, "{?=QQQ}", 7)) imp = (IMP)stubSize;
+    return class_addMethod((Class)cls, selector, imp, types);
 }
 
 static char kPriorityKey, kBackgroundPriorityKey;
@@ -211,6 +234,8 @@ static void install(id device, io_service_t port) {
         {"XcmComputeEncoder", "MTLComputeCommandEncoder"},
         {"XcmRenderEncoder", "MTLRenderCommandEncoder"},
         {"XcmBlitEncoder", "MTLBlitCommandEncoder"},
+        {"XcmParallelRenderEncoder", "MTLParallelRenderCommandEncoder"},
+        {"XcmRecordedRenderEncoder", "MTLRenderCommandEncoder"},
     };
     for (const auto &c : conformances) {
         Class frontend = objc_getClass(c[0]);

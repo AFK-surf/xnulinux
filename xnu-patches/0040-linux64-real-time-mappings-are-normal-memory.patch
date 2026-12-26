@@ -1,0 +1,19 @@
+From: xnulinux
+Subject: [PATCH] linux64: real-time mappings are normal memory, as on Apple's virtual machines
+
+Display surfaces (CAMetalLayer, WindowServer) are mapped with the real-time cache mode. Without HAS_UCNORMAL_MEM it is
+device memory: an unaligned access faults (memcpy()'s tail: Chess got SIGBUS) and each store goes out by itself.
+With it the mode takes the write-combine index, which is normal cacheable memory in Linux's MAIR.
+---
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -9,6 +9,8 @@
+ #define NO_ECORE 1
+ 
+ #define BCM2837
++/* LINUX64: real-time mappings are normal memory, not device memory */
++#define HAS_UCNORMAL_MEM 1
+ /* arm64e kernel (XNU_ARCH=arm64e): the 26.5 kexts are arm64e, so the kernel signs and authenticates pointers too */
+ #define CPU_HAS_APPLE_PAC 1
+ #if defined(__arm64e__)

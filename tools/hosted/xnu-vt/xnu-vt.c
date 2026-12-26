@@ -76,7 +76,7 @@ struct fb_ctl {
 #define FB_CTL_SIZE 0x40000
 #define FB_CTL_RANGES ((FB_CTL_SIZE - 128) / 16)
 static volatile struct fb_ctl *ctl;
-static struct { uint32_t id; void *map; size_t len; unsigned long used; } surfaces[VKP_SOURCES];
+static struct { uint32_t id; void *map; int fd; size_t len; unsigned long used; } surfaces[VKP_SOURCES];
 static unsigned long surface_clock, waits, recopies, forced, imported;
 static pthread_mutex_t gpu_lock = PTHREAD_MUTEX_INITIALIZER;
 static int gpu, gpu_on, gpu_wanted;
@@ -279,7 +279,8 @@ static void resize(int w, int h)
     scale = mode_w / width < mode_h / height ? mode_w / width : mode_h / height;
     off_x = (mode_w - width * scale) / 2;
     off_y = (mode_h - height * scale) / 2;
-    memset(dst, 0, dst_size);
+    if (dst)
+        memset(dst, 0, dst_size);
     full = 1;
     fprintf(stderr, "xnu-vt: hosted %dx%d x%u on %ux%u\n", width, height, scale, mode_w, mode_h);
     if (!scale)
@@ -288,7 +289,7 @@ static void resize(int w, int h)
 
 /* The hosted system's pages at these physical ranges, in order, as fki maps them for a host service. */
 struct range { uint64_t pa, len; };
-static void *foreign(const struct range *ranges, unsigned count, size_t len)
+static void *foreign(const struct range *ranges, unsigned count, size_t len, int *fd_out)
 {
     struct foreign_arg { uint64_t ranges, count; } arg = {(uintptr_t)ranges, count};
     int hc = open("/dev/xnu-hostcall", O_RDWR | O_CLOEXEC);
@@ -301,7 +302,10 @@ static void *foreign(const struct range *ranges, unsigned count, size_t len)
     void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (p == MAP_FAILED)
         die("the hosted system's memory at %#llx: mmap: %s", (unsigned long long)ranges[0].pa, strerror(errno));
-    close(fd);
+    if (fd_out)
+        *fd_out = fd;
+    else
+        close(fd);
     return p;
 }
 
@@ -346,13 +350,17 @@ static int frame_view(struct vkp_view *v, uint32_t seq, const char *const *rows)
                 return 0;
             source = oldest;
             if (surfaces[source].map) {
-                vkp_source(source, NULL, 0);
+                vkp_source(source, NULL, -1, 0);
                 munmap(surfaces[source].map, surfaces[source].len);
+                if (surfaces[source].fd >= 0) {
+                    close(surfaces[source].fd);
+                    surfaces[source].fd = -1;
+                }
             }
-            surfaces[source].map = foreign(ranges, count, len);
+            surfaces[source].map = foreign(ranges, count, len, &surfaces[source].fd);
             surfaces[source].len = len;
             surfaces[source].id = id;
-            vkp_source(source, surfaces[source].map, len);
+            vkp_source(source, surfaces[source].map, surfaces[source].fd, len);
             imported++;
         }
         surfaces[source].used = ++surface_clock;
@@ -487,7 +495,8 @@ static void acquire(void)
         die("drmModeSetCrtc: %s", strerror(errno));
     open_devices();
     active = full = 1;
-    memset(dst, 0, dst_size);
+    if (dst)
+        memset(dst, 0, dst_size);
     if (ask) {
         char text[32];
         int n = !strncmp(ask, "native", 6) ? snprintf(text, sizeof text, "%ux%u%s", mode_w, mode_h, ask + 6) : snprintf(text, sizeof text, "%s", ask);
@@ -509,13 +518,48 @@ static void release(void)
         gpu_on = 0;
         pthread_mutex_unlock(&gpu_lock);
     }
-    if (drmDropMaster(drm))
+    if (drmDropMaster(drm) && errno != EINVAL)
         die("drmDropMaster: %s", strerror(errno));
     active = 0;
     fprintf(stderr, "xnu-vt: left the VT: %lu frames drawn, %lu input records\n", frames, records);
     if (gpu)
         fprintf(stderr, "xnu-vt: %lu surfaces imported, %lu waits for a whole frame, %lu copies made again, %lu frames shown as they were\n",
                 imported, waits, recopies, forced);
+}
+
+static const char *find_card(char *buf, size_t n)
+{
+    char fallback[32] = "";
+    for (int i = 0; i < 16; i++) {
+        snprintf(buf, n, "/dev/dri/card%d", i);
+        int fd = open(buf, O_RDWR | O_CLOEXEC);
+        if (fd < 0)
+            continue;
+        drmDropMaster(fd);
+        drmModeRes *res = drmModeGetResources(fd);
+        int connected = 0;
+        if (res && res->count_connectors > 0) {
+            if (!fallback[0])
+                snprintf(fallback, sizeof fallback, "%s", buf);
+            for (int j = 0; j < res->count_connectors && !connected; j++) {
+                drmModeConnector *c = drmModeGetConnector(fd, res->connectors[j]);
+                if (c && c->connection == DRM_MODE_CONNECTED && c->count_modes)
+                    connected = 1;
+                if (c)
+                    drmModeFreeConnector(c);
+            }
+        }
+        if (res)
+            drmModeFreeResources(res);
+        close(fd);
+        if (connected)
+            return buf;
+    }
+    if (fallback[0]) {
+        snprintf(buf, n, "%s", fallback);
+        return buf;
+    }
+    return "/dev/dri/card0";
 }
 
 static void setup_drm(const char *card)
@@ -554,19 +598,21 @@ static void setup_drm(const char *card)
     if (!crtc_id)
         die("%s: no CRTC for the output", card);
     cell = mode_w / 1280 ? mode_w / 1280 : 1;
-    struct drm_mode_create_dumb create = {.width = mode_w, .height = mode_h, .bpp = 32};
-    if (drmIoctl(drm, DRM_IOCTL_MODE_CREATE_DUMB, &create))
-        die("dumb buffer: %s", strerror(errno));
-    pitch = create.pitch;
-    if (drmModeAddFB(drm, mode_w, mode_h, 24, 32, pitch, create.handle, &fb_id))
-        die("drmModeAddFB: %s", strerror(errno));
-    struct drm_mode_map_dumb map = {.handle = create.handle};
-    if (drmIoctl(drm, DRM_IOCTL_MODE_MAP_DUMB, &map))
-        die("dumb buffer map: %s", strerror(errno));
-    dst = mmap(NULL, create.size, PROT_READ | PROT_WRITE, MAP_SHARED, drm, map.offset);
-    if (dst == MAP_FAILED)
-        die("dumb buffer mmap: %s", strerror(errno));
-    dst_size = create.size;
+    if (!gpu) {
+        struct drm_mode_create_dumb create = {.width = mode_w, .height = mode_h, .bpp = 32};
+        if (drmIoctl(drm, DRM_IOCTL_MODE_CREATE_DUMB, &create))
+            die("dumb buffer: %s", strerror(errno));
+        pitch = create.pitch;
+        if (drmModeAddFB(drm, mode_w, mode_h, 24, 32, pitch, create.handle, &fb_id))
+            die("drmModeAddFB: %s", strerror(errno));
+        struct drm_mode_map_dumb map = {.handle = create.handle};
+        if (drmIoctl(drm, DRM_IOCTL_MODE_MAP_DUMB, &map))
+            die("dumb buffer map: %s", strerror(errno));
+        dst = mmap(NULL, create.size, PROT_READ | PROT_WRITE, MAP_SHARED, drm, map.offset);
+        if (dst == MAP_FAILED)
+            die("dumb buffer mmap: %s", strerror(errno));
+        dst_size = create.size;
+    }
     drmModeFreeConnector(conn);
     drmModeFreeResources(res);
 }
@@ -583,8 +629,11 @@ static void leave_tty(void)
 
 int main(int argc, char **argv)
 {
-    const char *ttypath = NULL, *fbpath = "/dev/shm/xnu-fb.raw", *inpath = "/var/tmp/xnu-input", *card = "/dev/dri/card0";
+    const char *ttypath = NULL, *fbpath = "/dev/shm/xnu-fb.raw", *inpath = "/var/tmp/xnu-input", *card = NULL;
+    char card_buf[32];
     const char *output = "kms";
+    for (unsigned i = 0; i < VKP_SOURCES; i++)
+        surfaces[i].fd = -1;
     /* blocked before any thread is made: the VT's signals are read from a descriptor */
     sigset_t mask;
     sigemptyset(&mask);
@@ -616,13 +665,13 @@ int main(int argc, char **argv)
         if (!f || fscanf(f, "%llu", (unsigned long long *)&all.pa) != 1 || !all.pa)
             die("xnu.ko's fb_pa: is the hosted system up, with a display?");
         fclose(f);
-        ctl = foreign(&all, 1, all.len);
+        ctl = foreign(&all, 1, all.len, NULL);
         if (ctl->magic != FB_CTL_MAGIC || !ctl->max_width || !ctl->max_height)
             die("%#llx is not the hosted display's memory", (unsigned long long)all.pa);
         room = ((size_t)ctl->max_width * ctl->max_height * 4 + 0x3fff) & ~(size_t)0x3fff;
         munmap((void *)ctl, FB_CTL_SIZE);
         all.len = FB_CTL_SIZE + room;
-        ctl = foreign(&all, 1, all.len);
+        ctl = foreign(&all, 1, all.len, &surfaces[0].fd);
         surfaces[0].map = (void *)ctl;
         surfaces[0].len = all.len;
         gpu = 1;
@@ -644,11 +693,13 @@ int main(int argc, char **argv)
     input = open(inpath, O_WRONLY | O_APPEND | O_CLOEXEC);
     if (input < 0)
         die("%s: %s", inpath, strerror(errno));
+    if (!card)
+        card = find_card(card_buf, sizeof card_buf);
     setup_drm(card);
     if (gpu) {
         pthread_t thread;
         vkp_init(drm, conn_id, mode_w, mode_h, (uint32_t)((uint64_t)mode.clock * 1000000 / ((uint64_t)mode.htotal * mode.vtotal)));
-        vkp_source(0, (void *)ctl, FB_CTL_SIZE + room);
+        vkp_source(0, (void *)ctl, surfaces[0].fd, FB_CTL_SIZE + room);
         if (pthread_create(&thread, NULL, present_main, NULL))
             die("no presenting thread");
     }

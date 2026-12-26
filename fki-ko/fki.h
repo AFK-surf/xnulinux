@@ -26,6 +26,8 @@ typedef u64 fki_u64;
 #define FKI_CAP_PAC         (1UL << 2)	/* per-context PAC keys supported */
 #define FKI_CAP_EXEC_ONLY   (1UL << 3)	/* execute-only (--x) user mappings supported */
 
+#define FKI_CAP_SOFT_PAC    (1UL << 4)	/* software PAC for rewritten code */
+
 /* Page mapping protection bits for fki_high_map() and fki_as_map(). */
 #define FKI_PROT_READ       (1 << 0)
 #define FKI_PROT_WRITE      (1 << 1)
@@ -82,6 +84,30 @@ unsigned long fki_enter(const struct fki_pac_keys *foreign, struct fki_pac_keys 
 void fki_leave(unsigned long cookie, const struct fki_pac_keys *saved);
 /* Swap PAC keys only (caller already in a foreign context): save current into *save, load *load. */
 int fki_pac_swap(const struct fki_pac_keys *load, struct fki_pac_keys *save);
+/* Emulate a rewritten instruction against a fault callback's register frame. Caller is pinned to the active CPU. */
+int fki_pac_emulate_regs(void *regs, unsigned int insn, unsigned int va_bits,
+			int tbi_instruction, int tbi_data);
+/* Sign or authenticate a TTBR0 guest pointer with the active software key. */
+int fki_pac_pointer(fki_u64 value, fki_u64 modifier, unsigned int key,
+		    int authenticate, fki_u64 user_tcr, fki_u64 *result);
+/* Emulate a decoded userspace instruction without exposing host exception frames or system registers. */
+struct fki_pac_user_load {
+	fki_u64 address;
+	unsigned int rt, rn, writeback;
+};
+/* A positive result requests a guest memory read. The guest commits writes only after that read. */
+int fki_pac_emulate_user(struct fki_utcb_regs *regs, unsigned int insn, fki_u64 user_tcr,
+			 struct fki_pac_user_load *load);
+/* Prepare a separate 4 KiB executable shadow of an immutable user page; return the number of rewrites. */
+int fki_pac_prepare_user_page(const void *source, void *shadow, void *original);
+void fki_pac_forget_user_page(const void *shadow);
+int fki_pac_user_instruction(const void *shadow, fki_u64 user_pc, unsigned int *insn);
+/*
+ * Rewrite writable foreign text before execution: PAC instructions map to unsigned-pointer equivalents, and the few
+ * without equivalents trap (metadata persists until fault unregister). Unmodified text traps and emulates on demand.
+ */
+int fki_pac_rewrite_text(void *text, unsigned long size, unsigned int va_bits,
+			 int tbi_instruction, int tbi_data);
 fki_u64 fki_counter_frequency(void);
 fki_u64 fki_counter(void);
 void fki_random(void *buf, unsigned long len);
@@ -208,7 +234,14 @@ fki_u64 fki_phys_peek(fki_u64 pa);
  * it lets Linux run (IRQs and preemption on) for the I/O, copies through a Linux bounce buffer to or from buf
  * (with IRQs off again), and returns the bytes moved or a negative errno.
  */
+/*
+ * Optional world-MM hooks bracketing Linux execution with IRQs/preemption enabled in fki_linux_runs(): allows fast
+ * non-blocking upcalls to skip TTBR0/TCR/TLB and FP/TLS switching.
+ */
+void fki_set_world_mm_hooks(void (*to_linux)(void), void (*to_xnu)(void));
 void *fki_file_open(const char *path, int writable, fki_u64 *size);
+/* Current size of a host file in bytes (lockless i_size_read; callable with interrupts off). */
+fki_u64 fki_file_size(void *file);
 long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 off);
 /*
  * What was written to a host file to stable storage (vfs_fsync, data and metadata); from inside fki_enter(), as
@@ -216,8 +249,13 @@ long fki_file_rw(void *file, int write, void *buf, unsigned long len, fki_u64 of
  */
 long fki_file_sync(void *file);
 void fki_file_close(void *file);
-/* Write to a host file from ordinary Linux context (a host thread, not inside fki_enter()); bytes written or -errno. */
+/*
+ * Ordinary Linux context (helper thread, outside fki_enter()): host file read/write (bytes or -errno) and fsync.
+ * Foreign `buf` must stay mapped for the duration of the call.
+ */
+long fki_file_pread(void *file, void *buf, unsigned long len, fki_u64 off);
 long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off);
+long fki_file_fsync(void *file);
 /*
  * A host call (from inside fki_enter()): len bytes at req to the Linux service reading /dev/xnu-hostcall, its reply into
  * reply (at most max bytes). Returns the reply's length or a negative errno (-ETIMEDOUT: no service answered).

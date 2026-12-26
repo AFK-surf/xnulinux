@@ -1,0 +1,25 @@
+From: xnulinux <xnulinux@local>
+Subject: [PATCH] vkr: cap ring monitor reporting period at 500 ms
+
+Mesa Venus sets maxReportingPeriodMicroseconds to 3,000,000 us (3.0 s) and
+first checks VK_RING_STATUS_ALIVE_BIT_MESA in vn_relax() after ~3.48 s,
+leaving only ~480 ms of scheduling slack before aborting on expired ring
+alive status. Clamp the monitor thread cadence to 500 ms (within the
+guest's requested maximum period) so brief host memory-reclaim or
+scheduling stalls do not trip false-positive watchdog aborts.
+
+---
+
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -595,7 +595,9 @@ vkr_context_ring_monitor_init(struct vkr_context *ctx, uint32_t report_period_us
+    if (cnd_init(&ctx->ring_monitor.cond) != thrd_success)
+       goto err_cnd_init;
+ 
+-   ctx->ring_monitor.report_period_us = report_period_us;
++   /* Stay well under maxReportingPeriodMicroseconds so brief host stalls do not trip vn_relax. */
++   ctx->ring_monitor.report_period_us =
++      report_period_us > 500000 ? 500000 : report_period_us;
+    ctx->ring_monitor.started = true;
+    ret = thrd_create(&ctx->ring_monitor.thread, vkr_context_ring_monitor_thread, ctx);
+    if (ret != thrd_success)

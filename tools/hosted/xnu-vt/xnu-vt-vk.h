@@ -20,8 +20,8 @@ struct vkp_view {
 };
 
 void vkp_init(int drm_fd, uint32_t connector, uint32_t width, uint32_t height, uint32_t mhz);
-/* `base` page aligned, whole pages; NULL drops the slot */
-void vkp_source(unsigned slot, void *base, size_t size);
+/* `base` page aligned, whole pages; `fd` a dma-buf of those pages (or < 0); NULL and < 0 drops the slot */
+void vkp_source(unsigned slot, void *base, int fd, size_t size);
 void vkp_acquire(void);
 void vkp_release(void);
 /* begin waits for a free image (vertical sync); copy returns when the GPU has copied, and may be repeated; end queues. */

@@ -58,3 +58,38 @@ Install: `scripts/mk-macvm-disk.sh` (repo root) puts the bundle on the system di
 - A GLSL sampler array indexed by a loop's variable is, in ANGLE's Metal shader, an array of texture and sampler
   addresses read at a run-time index. `patches/metal2vulkan/0008` keeps the two members' addresses apart there (each
   access is at its member's offset modulo the element's size), so a texture is still one of the textures.
+- Apps bundling their own LLVM (e.g., Blender's `liboslexec.dylib`) override weak C++ LLVM symbols in any process library
+  that exports them. `libvulkan_lvp.dylib` therefore exports only `vk_icd*`, and Metal source compiles in Metal's service
+  (`_MTLDevice`'s `newLibraryWithSource:`).
+- Shader storage-buffer arguments declared as struct-array references (`const constant T (&t)[]`, used by Blender) report
+  one element's size; `patches/metal2vulkan/0009` supports them.
+- `patches/metal2vulkan/0010` pairs function-bound textures with samplers from argument buffers (used by Blender EEVEE's
+  20-sampler light pass, which otherwise fails pipeline creation and renders black).
+- WebKit WebGPU builds bind-group layouts via `newArgumentEncoderWithArguments:` rather than from a function; `_MTLDevice`
+  returns nil, failing every bound pipeline unless implemented.
+- WebKit WebGPU render bundles use shader-writable indirect command buffers (`newIndirectCommandBufferWithDescriptor:maxCommandCount:options:`),
+  implemented via `src/xnu-m2v-bridge/src/indirect.rs` for draws, indexed draws, and compute dispatches (missing it causes device loss).
+- `parallelRenderCommandEncoderWithDescriptor:` records sub-encoder calls and replays them in creation order on `endEncoding`
+  (metal2vulkan uses one encoder per pass).
+- CoreAnimation builds compute pipelines via private `newComputePipelineStateWithDescriptor:error:`; `_MTLDevice` returns
+  nil, aborting WindowServer on the first notification or adaptive-brightness panel (`compute_average_luma`).
+- SceneKit skinning/morphing/deformer kernels use `[[stage_in]]` attributes fetched via
+  `MTLComputePipelineDescriptor.stageInputDescriptor` (`XnuCpuMetalStageIn.h`).
+- MPSGraph stitches specialized kernels via `newLibraryWithDAG:functions:error:`; functions carrying constant values or
+  specialized names are specialized through `MTLCompiler` before stitching.
+- Automatic and placement `MTLHeap`s (`src/xnu-m2v-bridge/src/heap.rs`) support placed buffers/textures, aliasing,
+  size/alignment queries, and `useHeap:` residency.
+- Unimplemented plugin methods return 0 and log `"stubbed CLASS METHOD"` to stderr instead of crashing with unrecognized
+  selector. Unsupported: mesh/tile shaders, ray tracing, sparse textures, residency sets.
+- Pipeline reflection (`XnuCpuMetalReflection.h`) populates Metal reflection objects, function constants, and vertex
+  attributes from metal2vulkan JSON (required by apps like Blender that bind strictly from reflection).
+- A vertex descriptor without attributes is treated as nil regardless of layouts (`-[MTLVertexDescriptor
+  newSerializedDescriptor]` returns nil; Blender passes one for buffer-pulled vertices).
+- `patches/mesa/0005` clips llvmpipe lines at 4× viewport; without clipping, behind-camera lines (e.g., Blender's floor
+  grid) project up to 10⁶ px away and overflow 32-bit edge steps into filled blocks.
+- `patches/mesa/0006` sets three LLVM options cutting CoreAnimation's ≤100K-instruction color-conversion compile time on
+  Cortex-A78 by ~3× (from up to 25 s) without slower shaders.
+- `AppleMetalOpenGLRenderer` only accepts Apple/AMD/NVIDIA/Intel GPUs and their shader compilers. macOS falls back to
+  Apple's software renderer, which reports unaccelerated (blocking apps like VLC); `scripts/mk-macvm-disk.sh` sets
+  `com.apple.opengl` `acceleratedSWRast` so it counts as accelerated, and a policy keeps Firefox on its own software
+  renderer (otherwise startup times out).

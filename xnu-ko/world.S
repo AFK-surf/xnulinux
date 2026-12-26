@@ -75,6 +75,8 @@ xnu_world_call:
 	mrs	x10, tpidrro_el0
 	str	x10, [x9, #224]
 	TO_XNU_MM
+	mov	x10, #1
+	str	x10, [x9, #536]
 	/* XNU runs on the Linux task stack: Linux's entry code treats any other stack as overflow. */
 	mov	x0, x20
 	blr	x19
@@ -91,10 +93,13 @@ xnu_world_abort:
 	W(x9)
 	mov	x19, #1
 	b	3f
-xnu_world_abort_mm:			/* from a fault in XNU: XNU's user half is live */
+xnu_world_abort_mm:			/* from a fault or upcall abort in XNU: switch MM if XNU's is live */
 	W(x9)
 	mov	x19, #1
-2:	TO_LINUX_MM
+2:	ldr	x10, [x9, #536]
+	cbz	x10, 3f
+	str	xzr, [x9, #536]
+	TO_LINUX_MM
 3:	ldr	x18, [x9, #464]
 	ldr	x10, [x9, #216]
 	msr	tpidr_el0, x10
@@ -126,6 +131,53 @@ xnu_world_fault_abort:			/* exception return here: XNU keys live, XNU stack */
 	b	xnu_world_abort_mm
 	.size	xnu_world_fault_abort, . - xnu_world_fault_abort
 
+	.globl	xnu_mm_to_linux
+	.type	xnu_mm_to_linux, %function
+xnu_mm_to_linux:
+	hint	#34
+	W(x9)
+	cbz	x9, 1f
+	ldr	x10, [x9, #536]
+	cbz	x10, 1f
+	str	xzr, [x9, #536]
+	/* d8-d15 are callee-saved (AAPCS64); Linux may schedule tasks that reuse FP/SIMD */
+	add	x10, x9, #472
+	stp	d8, d9, [x10, #0]
+	stp	d10, d11, [x10, #16]
+	stp	d12, d13, [x10, #32]
+	stp	d14, d15, [x10, #48]
+	/* Linux context switch rewrites TPIDR_EL0 and zeroes TPIDRRO_EL0 */
+	mrs	x10, tpidr_el0
+	str	x10, [x9, #448]
+	mrs	x10, tpidrro_el0
+	str	x10, [x9, #456]
+	TO_LINUX_MM
+1:	ret
+	.size	xnu_mm_to_linux, . - xnu_mm_to_linux
+
+	.globl	xnu_mm_to_xnu
+	.type	xnu_mm_to_xnu, %function
+xnu_mm_to_xnu:
+	hint	#34
+	W(x9)
+	cbz	x9, 1f
+	ldr	x10, [x9, #536]
+	cbnz	x10, 1f
+	mov	x10, #1
+	str	x10, [x9, #536]
+	TO_XNU_MM
+	ldr	x10, [x9, #448]
+	msr	tpidr_el0, x10
+	ldr	x10, [x9, #456]
+	msr	tpidrro_el0, x10
+	add	x10, x9, #472
+	ldp	d8, d9, [x10, #0]
+	ldp	d10, d11, [x10, #16]
+	ldp	d12, d13, [x10, #32]
+	ldp	d14, d15, [x10, #48]
+1:	ret
+	.size	xnu_mm_to_xnu, . - xnu_mm_to_xnu
+
 	.globl	xnu_world_upcall
 	.type	xnu_world_upcall, %function
 xnu_world_upcall:			/* x0 = stage, called by XNU with blr */
@@ -137,49 +189,32 @@ xnu_world_upcall:			/* x0 = stage, called by XNU with blr */
 	stp	x25, x26, [x9, #160]
 	stp	x27, x28, [x9, #176]
 	stp	x29, x30, [x9, #192]
-	/* d8-d15 are callee-saved (AAPCS64); Linux reuses the FP/SIMD registers during the upcall */
-	stp	d8, d9, [sp, #-64]!
-	stp	d10, d11, [sp, #16]
-	stp	d12, d13, [sp, #32]
-	stp	d14, d15, [sp, #48]
 	mov	x10, sp
 	str	x10, [x9, #208]
+	adrp	x10, xnu_has_hw_pac
+	ldrb	w10, [x10, :lo12:xnu_has_hw_pac]
+	cbz	w10, 1f
 	mov	x19, x0
 	mov	x20, x1
 	mov	x21, x2
-	/*
-	 * The current XNU thread's user TLS registers: Linux may schedule during the upcall (idle, file I/O), and its
-	 * context switch rewrites TPIDR_EL0 and zeroes TPIDRRO_EL0 (where Darwin user code keeps its TSD pointer).
-	 */
-	mrs	x10, tpidr_el0
-	str	x10, [x9, #448]
-	mrs	x10, tpidrro_el0
-	str	x10, [x9, #456]
-	TO_LINUX_MM
 	add	x0, x9, #240		/* load Linux keys */
 	add	x1, x9, #328		/* save XNU keys */
 	bl	fki_pac_swap
 	mov	x0, x19
 	mov	x1, x20
 	mov	x2, x21
-	bl	xnu_hook
-	cbnz	x0, xnu_world_abort
+1:	bl	xnu_hook
+	cbnz	x0, xnu_world_abort_mm
+	adrp	x10, xnu_has_hw_pac
+	ldrb	w10, [x10, :lo12:xnu_has_hw_pac]
+	cbz	w10, 2f
 	W(x9)
-	ldr	x10, [x9, #448]
-	msr	tpidr_el0, x10
-	ldr	x10, [x9, #456]
-	msr	tpidrro_el0, x10
-	TO_XNU_MM
 	add	x0, x9, #328		/* load XNU keys */
 	add	x1, x9, #240		/* save Linux keys */
 	bl	fki_pac_swap
-	W(x9)
+2:	W(x9)
 	ldr	x10, [x9, #208]
 	mov	sp, x10
-	ldp	d10, d11, [sp, #16]
-	ldp	d12, d13, [sp, #32]
-	ldp	d14, d15, [sp, #48]
-	ldp	d8, d9, [sp], #64
 	ldp	x19, x20, [x9, #112]
 	ldp	x21, x22, [x9, #128]
 	ldp	x23, x24, [x9, #144]

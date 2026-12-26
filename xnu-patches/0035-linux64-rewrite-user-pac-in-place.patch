@@ -1,0 +1,310 @@
+From: xnulinux
+Subject: [PATCH] linux64: rewrite the user's PAC instructions in place
+
+On a host CPU without pointer authentication user pointers stay unsigned, and each PAC instruction that is no hint
+traps. At the first trap in 4 KB of user code its PAC instructions become the plain ones that do the same
+(linux64/linux64_pac_identity.h), in the page all processes share. Another CPU may trap there meanwhile: what it finds at
+its pc is then a plain instruction, and it executes that. libcorecrypto's text stays Apple's until the boot's self-test,
+which hashes it, has passed.
+
+Outside of the shared cache that page must not be the file's own (linux64_text_rewrite(), vm_map.c): the copy of a library
+in use had the rewritten code and a signature that did not fit, and what loaded it was killed. The library's mapping gets
+a pager over the file at the first trap, the one of an encrypted executable, whose pages are copies.
+
+The same CPUs do not read a pair of registers as one access (FEAT_LSE2), which objc_msgSend()'s look into a method
+cache counts on: linux64_objc_cache_hit() makes a hit without an implementation a miss.
+
+When a process dies of a signal XNU compares its code with the signature (revalidate_text_page()). Rewritten pages differ,
+so every crash report spoke of memory corruption: the comparison is left out while code is rewritten.
+---
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2361,6 +2361,10 @@
+ 	proc_unlock(p);
+ 	pid = proc_getpid(p);
+ 	exitval = p->p_xstat;
++	{	/* LINUX64: corecrypto's self-test is over (osfmk/arm64/sleh.c) */
++		extern void linux64_proc_exited(const char *name, int status);
++		linux64_proc_exited(p->p_comm, exitval);
++	}
+ 	/* UniXNU virt boards: exec-log=1 also reports every exit with its wait status. */
+ 	{
+ 		int exec_log = 0;
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1,5 +1,7 @@
+ #include <kern/boot_progress.h>
+ #include <linux64/linux64.h>
++#include <linux64/linux64_pac_identity.h>
++#include <mach/shared_region.h>
+ /*
+  * Copyright (c) 2012-2023 Apple Inc. All rights reserved.
+  *
+@@ -3913,6 +3915,120 @@
+ _Static_assert(__builtin_offsetof(struct linux64_el0_frame, neon) == 288, "linux64_el0_frame layout");
+ _Static_assert(sizeof(struct linux64_el0_frame) == 36 * 8 + 528, "linux64_el0_frame size");
+ 
++/*
++ * The shared cache's code that must stay as Apple signed it until its self-test is over: libcorecrypto hashes its own
++ * text in memory (cc_fips_test, which launchd requires at boot). Until then every PAC instruction in it traps. Unslid
++ * addresses, "0xLO-0xHI,...": they are the cache build's, so the host reads them from the disk's cache and names them.
++ * Without the boot-arg nothing is rewritten.
++ */
++static TUNABLE_STR(linux64_pac_keep_arg, 256, "linux64_pac_keep", "");
++#define LINUX64_PAC_KEEP_MAX 8
++static struct { uint64_t lo, hi; } linux64_pac_keep[LINUX64_PAC_KEEP_MAX];
++static unsigned int linux64_pac_keep_count;
++static bool linux64_pac_keep_over;
++extern unsigned long long strtouq(const char *, char **, int);	/* bsd/libkern/libkern.h */
++
++static void
++linux64_pac_keep_init(void)
++{
++	const char *s = linux64_pac_keep_arg;
++
++	while (*s && linux64_pac_keep_count < LINUX64_PAC_KEEP_MAX) {
++		char *end;
++		uint64_t lo = strtouq(s, &end, 0);
++		if (*end != '-') {
++			panic("linux64_pac_keep=%s: expected LO-HI", linux64_pac_keep_arg);
++		}
++		uint64_t hi = strtouq(end + 1, &end, 0);
++		if (hi <= lo || (*end && *end != ',')) {
++			panic("linux64_pac_keep=%s: expected LO-HI,...", linux64_pac_keep_arg);
++		}
++		linux64_pac_keep[linux64_pac_keep_count].lo = lo;
++		linux64_pac_keep[linux64_pac_keep_count++].hi = hi;
++		s = *end ? end + 1 : end;
++	}
++	if (*s) {
++		panic("linux64_pac_keep: more than %d ranges", LINUX64_PAC_KEEP_MAX);
++	}
++}
++STARTUP(TUNABLES, STARTUP_RANK_LAST, linux64_pac_keep_init);
++
++void linux64_proc_exited(const char *name, int status);
++void
++linux64_proc_exited(const char *name, int status)
++{
++	if (status == 0 && strncmp(name, "cc_fips_test", sizeof("cc_fips_test")) == 0) {
++		os_atomic_store(&linux64_pac_keep_over, true, relaxed);
++	}
++}
++
++/* Does user code change in memory? Its pages then differ from their signatures. */
++bool linux64_pac_text_rewritten(void);
++bool
++linux64_pac_text_rewritten(void)
++{
++	return linux64_pac_keep_count != 0;
++}
++
++static bool
++linux64_pac_kept(uint64_t va)
++{
++	if (os_atomic_load(&linux64_pac_keep_over, relaxed)) {
++		return false;
++	}
++	for (unsigned int i = 0; i < linux64_pac_keep_count; i++) {
++		if (va >= linux64_pac_keep[i].lo && va < linux64_pac_keep[i].hi) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static bool
++linux64_pac_shared(uint64_t pc)
++{
++	return pc >= SHARED_REGION_BASE_ARM64 && pc < SHARED_REGION_BASE_ARM64 + SHARED_REGION_SIZE_ARM64;
++}
++
++/*
++ * A PAC instruction of a user's trapped at pc, which is at pa: write the plain equivalents over the 4 KB of code around
++ * it, so that the next execution does not trap. The page is a clean one of the shared cache's file or of a pager
++ * (linux64_text_rewrite()): dropped from memory it comes back as it was, and traps again. Only the instruction that
++ * trapped is known not to be data (LDRAA, LDRAB).
++ */
++void linux64_pac_rewrite(pmap_paddr_t pa, uint64_t pc);
++void
++linux64_pac_rewrite(pmap_paddr_t pa, uint64_t pc)
++{
++	uint32_t slide = current_task()->task_shared_region_slide;
++	bool shared = linux64_pac_shared(pc);
++
++	if (shared && (slide == (uint32_t)-1 || linux64_pac_kept(pc - slide))) {
++		return;
++	}
++	volatile uint32_t *text = (volatile uint32_t *)phystokv(pa & ~(pmap_paddr_t)4095);
++	uint64_t va = (pc & ~4095ULL) - slide;
++	unsigned int trapped = (unsigned int)(pc & 4095) / 4;
++
++	for (unsigned int i = 0; i < 1024; i++) {
++		uint32_t word = text[i];
++		uint32_t plain = linux64_pac_identity(word);
++		if (i == trapped) {
++			plain = linux64_pac_identity_load(plain);
++		} else if (shared && plain == word) {
++			plain = linux64_objc_cache_hit(text, i, 1024);
++		}
++		if (plain != word && !(shared && linux64_pac_kept(va + 4 * i))) {
++			text[i] = plain;
++		}
++	}
++	for (unsigned int off = 0; off < 4096; off += 16) {	/* CTR_EL0.DminLine is 16 bytes at the least */
++		asm volatile ("dc cvau, %0" : : "r"((uintptr_t)text + off));
++	}
++	/* all of it: a VIPT cache (Cortex-A55) holds this text under the user's address, not under text's */
++	asm volatile ("dsb ish\n ic ialluis\n dsb ish\n isb" : : : "memory");
++}
++
+ static void __attribute__((noreturn))
+ linux64_el0_dispatch(const uint64_t x[31], uint64_t sp, uint64_t pc, uint64_t cpsr_raw, uint64_t esr, uint64_t far)
+ {
+@@ -3921,6 +4037,7 @@
+ 
+ 	struct linux64_user_pac_insn pac;
+ 	bool pac_emulated = false;
++	uint64_t pac_rewrite = 0;	/* the address of an instruction whose code is to be rewritten */
+ 
+ 	if ((linux64_el0_caps & LINUX64_EL0_CAP_SOFT_PAC) &&
+ 	    ((ESR_EC(esr) == ESR_EC_BRK_AARCH64 && (esr & 0xffff) == LINUX64_SOFT_PAC_BRK) ||
+@@ -3944,7 +4061,12 @@
+ 			if (ESR_EC(esr) == ESR_EC_UNCATEGORIZED) {
+ 				uint32_t opcode;
+ 				memcpy(&opcode, (const void *)phystokv(pa), sizeof(opcode));
+-				linux64_call2(LINUX64_CALL_USER_PAC_UNDEF, (unsigned long)&pac, opcode);
++				if (linux64_pac_is_plain(opcode)) {
++					pac.err = 0;	/* another CPU has rewritten it since it trapped here: execute it again */
++				} else {
++					linux64_call2(LINUX64_CALL_USER_PAC_UNDEF, (unsigned long)&pac, opcode);
++					pac_rewrite = linux64_pac_text_rewritten() ? pc : 0;
++				}
+ 			} else {
+ 				linux64_call(LINUX64_CALL_USER_PAC_INSN, &pac);
+ 			}
+@@ -3974,6 +4096,10 @@
+ 				}
+ 			}
+ 			if (pac.err == 0) {
++				if (pac_rewrite && linux64_pac_shared(pc)) {
++					linux64_pac_rewrite(pa, pc);
++					pac_rewrite = 0;
++				}
+ 				x = pac.x;
+ 				pc = pac.pc;
+ 				pac_emulated = true;
+@@ -4070,6 +4196,12 @@
+ #endif
+ 	}
+ 	if (pac_emulated) {
++		if (pac_rewrite) {	/* it may block: the user's state is saved, as for a page fault */
++			extern void linux64_text_rewrite(vm_map_t map, vm_map_offset_t va);
++			(void)ml_set_interrupts_enabled(TRUE);
++			linux64_text_rewrite(thread->map, pac_rewrite);
++			(void)ml_set_interrupts_enabled(FALSE);
++		}
+ 		thread_exception_return();
+ 	}
+ 	if (esr == ~0ULL) {
+--- a/osfmk/vm/vm_fault.c
++++ b/osfmk/vm/vm_fault.c
+@@ -9587,6 +9587,13 @@
+ 		return KERN_SUCCESS;
+ 	}
+ 
++	{	/* LINUX64: text without its PAC instructions is no corruption (osfmk/arm64/sleh.c) */
++		extern bool linux64_pac_text_rewritten(void);
++		if (linux64_pac_text_rewritten()) {
++			return KERN_SUCCESS;
++		}
++	}
++
+ 	kr = vmtc_revalidate_lookup(map, ctx, code_addr, &object, &offset, &page, &prot);
+ 	if (kr != KERN_SUCCESS) {
+ 		goto err;
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -82,6 +82,7 @@
+ #include <machine/cpu_capabilities.h>
+ #include <mach/sdt.h>
+ 
++#include <kern/page_decrypt.h>
+ #include <kern/assert.h>
+ #include <kern/backtrace.h>
+ #include <kern/counter.h>
+@@ -1960,6 +1961,74 @@
+ 	vm_map_range_ex_unlock(ctx, &map);
+ 	return kr;
+ }
++
++/* LINUX64: the code of a library as its file has it, in pages of its own */
++static int
++linux64_text_page(const void *src, void *dst, unsigned long long offset __unused, void *ops __unused)
++{
++	memcpy(dst, src, 4096);
++	return 0;
++}
++
++LCK_GRP_DECLARE(linux64_text_lck_grp, "linux64_text");
++LCK_MTX_DECLARE(linux64_text_lock, &linux64_text_lck_grp);	/* one thread at a time puts the pager over a mapping */
++
++/*
++ * LINUX64: an instruction of the user's trapped at va, outside of the shared cache, and the code around it is to be
++ * rewritten. A file's own page is what everyone reads who copies the file or checks its signature, so it stays: the
++ * mapping gets a pager whose pages are copies of the file's, for all processes that map it, and the next trap finds one
++ * of those. A shared mapping of a file is left alone, and its instructions go on trapping.
++ */
++void linux64_text_rewrite(vm_map_t map, vm_map_offset_t va);
++void
++linux64_text_rewrite(vm_map_t map, vm_map_offset_t va)
++{
++	extern const struct memory_object_pager_ops vnode_pager_ops;
++	extern void linux64_pac_rewrite(pmap_paddr_t pa, uint64_t pc);
++	VM_MAP_FIND_LOCK_CTX_DECLARE(ctx);
++	vm_map_t        found = map;
++	vm_map_offset_t start = 0, end = 0;
++
++	lck_mtx_lock(&linux64_text_lock);
++	if (vm_map_find_entry_sh_locked(ctx, &found, va, VMRL_FIND_SH_DEFAULT) != KERN_SUCCESS) {
++		lck_mtx_unlock(&linux64_text_lock);
++		return;
++	}
++	vm_map_entry_t entry = vm_map_found_entry_get_entry(ctx);
++	vm_object_t top = entry->is_sub_map ? VM_OBJECT_NULL : VME_OBJECT(entry);
++	if (top != VM_OBJECT_NULL) {
++		vm_object_t object = top;
++		vm_object_offset_t offset = vm_object_trunc_page(va - entry->vme_start + VME_OFFSET(entry));
++		vm_page_t page;
++
++		vm_object_lock(object);
++		while ((page = vm_page_lookup(object, offset)) == VM_PAGE_NULL && object->shadow != VM_OBJECT_NULL) {
++			vm_object_t shadow = object->shadow;
++			offset += object->vo_shadow_offset;
++			vm_object_lock(shadow);
++			vm_object_unlock(object);
++			object = shadow;
++		}
++		pmap_paddr_t pa = pmap_find_pa(map->pmap, va);
++		if (page != VM_PAGE_NULL && pa != 0 && VM_PAGE_GET_PHYS_PAGE(page) == (ppnum_t)atop(pa)) {
++			if (object->internal || object->pager == MEMORY_OBJECT_NULL ||
++			    object->pager->mo_pager_ops != &vnode_pager_ops) {
++				linux64_pac_rewrite(pa, va);
++			} else if (object != top || entry->needs_copy) {
++				start = entry->vme_start;
++				end = entry->vme_end;
++			}
++		}
++		vm_object_unlock(object);
++	}
++	vm_map_found_entry_sh_unlock(ctx, &found);
++	if (end != 0) {
++		struct pager_crypt_info info = { .page_decrypt = linux64_text_page };
++		/* where it fails the instructions go on trapping */
++		(void)vm_map_apple_protected(map, start, end, (vm_object_offset_t)-1, &info, CRYPTID_APP_ENCRYPTION);
++	}
++	lck_mtx_unlock(&linux64_text_lock);
++}
+ #endif  /* CONFIG_CODE_DECRYPTION */
+ 
+ 

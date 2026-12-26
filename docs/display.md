@@ -19,6 +19,9 @@ To WindowServer a new mode is a new display: XnuDisplay unplugs the display, pub
 second later. Windows keep their place in points. The display has no scaler, so
 System Settings offers the current mode only.
 
+XnuDisplay reports presentation timestamps (`supported_frame_info`) for CoreAnimation refresh tracking; without them, a
+slow frame stalls WindowServer waiting on a past refresh until input arrives (`tests/hosted/display-frame-info.c`).
+
 ## The frames on the host
 
 - **The dump.** With `fb_dump=FILE` and `fb_dump_ms=N`, XnuDisplay copies each frame into the framebuffer and a thread

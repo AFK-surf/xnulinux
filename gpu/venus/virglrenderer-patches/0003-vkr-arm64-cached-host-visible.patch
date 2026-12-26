@@ -1,0 +1,70 @@
+From: xnulinux <xnulinux@local>
+Subject: [PATCH] vkr: promote uncached host-visible allocations to cached coherent on same heap
+
+On ARM64 hosts such as Mesa Turnip (Adreno), memory type 0 is
+DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT without HOST_CACHED
+(write-combined / MT_NORMAL_NC), while another type on the same heap adds
+HOST_CACHED (MT_NORMAL, IO-coherent).
+
+XnuDrm maps host-visible Venus blobs cacheable (kIOMapCopybackCache /
+MT_NORMAL). Mapping the same physical pages MT_NORMAL_NC on Linux and
+MT_NORMAL in macOS creates mismatched cache attributes that break Venus
+timeline/fence feedback buffers and GPU readbacks. Promote non-imported
+uncached host-visible allocations to a matching HOST_CACHED | HOST_COHERENT
+type on the same heap while preserving all requested flags, avoiding
+PROTECTED/LAZILY_ALLOCATED types unless requested, and updating
+property_flags so downstream map cache metadata stays consistent.
+
+---
+
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -663,7 +663,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+       return;
+    }
+ 
+-   const uint32_t property_flags =
++   uint32_t property_flags =
+       physical_dev->memory_properties.memoryTypes[alloc_info->memoryTypeIndex]
+          .propertyFlags;
+ 
+@@ -713,6 +713,39 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    if (physical_dev->mem_type_spoof && alloc_info->memoryTypeIndex > 0)
+       alloc_info->memoryTypeIndex--;
+ 
++   /* XnuDrm maps host-visible blobs cacheable (MT_NORMAL). Promote uncached
++    * non-imported allocations to a matching HOST_CACHED | HOST_COHERENT type
++    * on the same heap so Linux and macOS share cache attributes.
++    */
++   if (!is_import && (property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
++      const VkPhysicalDeviceMemoryProperties *mp = &physical_dev->memory_properties;
++      uint32_t spoof_idx =
++         alloc_info->memoryTypeIndex + (physical_dev->mem_type_spoof ? 1 : 0);
++      if (spoof_idx < mp->memoryTypeCount &&
++          !(mp->memoryTypes[spoof_idx].propertyFlags &
++            VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) {
++         uint32_t heap = mp->memoryTypes[spoof_idx].heapIndex;
++         const VkMemoryPropertyFlags orig_flags = mp->memoryTypes[spoof_idx].propertyFlags;
++         const VkMemoryPropertyFlags want =
++            orig_flags | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
++         const VkMemoryPropertyFlags forbid =
++            (VK_MEMORY_PROPERTY_PROTECTED_BIT |
++             VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT) &
++            ~orig_flags;
++         for (uint32_t i = (physical_dev->mem_type_spoof ? 1 : 0);
++              i < mp->memoryTypeCount; i++) {
++            const VkMemoryPropertyFlags flags = mp->memoryTypes[i].propertyFlags;
++            if (mp->memoryTypes[i].heapIndex == heap &&
++                (flags & want) == want && !(flags & forbid)) {
++               alloc_info->memoryTypeIndex = i - (physical_dev->mem_type_spoof ? 1 : 0);
++               property_flags = flags;
++               break;
++            }
++         }
++      }
++   }
++
+    struct vkr_device_memory *mem = vkr_device_memory_create_and_add(ctx, args);
+    if (!mem) {
+       if (blob_info.fd.fd >= 0)

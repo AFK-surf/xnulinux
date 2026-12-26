@@ -9,6 +9,7 @@
  */
 #include "fki.h"
 #include "fki_internal.h"
+#include <linux/bottom_half.h>
 #include <linux/cpumask.h>
 #include <linux/delay.h>
 #include <linux/err.h>
@@ -16,6 +17,7 @@
 #include <linux/firmware.h>
 #include <linux/fs.h>
 #include <linux/hrtimer.h>
+#include <linux/interrupt.h>
 #include <linux/irqflags.h>
 #include <linux/kthread.h>
 #include <linux/math64.h>
@@ -31,6 +33,9 @@
 #include <linux/slab.h>
 #include <linux/smp.h>
 #include <linux/timekeeping.h>
+#ifdef CONFIG_ARM64
+#include <asm/barrier.h>
+#endif
 
 int fki_version(void)
 {
@@ -182,6 +187,29 @@ struct fki_runs {
 	void *arg;
 };
 
+struct fki_world_mm_hooks {
+	void (*to_linux)(void);
+	void (*to_xnu)(void);
+};
+
+static struct fki_world_mm_hooks fki_world_mm_slots[2];
+static unsigned int fki_world_mm_gen;
+static const struct fki_world_mm_hooks *fki_world_mm;
+
+void fki_set_world_mm_hooks(void (*to_linux)(void), void (*to_xnu)(void))
+{
+	if (to_linux && to_xnu) {
+		struct fki_world_mm_hooks *slot = &fki_world_mm_slots[++fki_world_mm_gen & 1];
+
+		slot->to_linux = to_linux;
+		slot->to_xnu = to_xnu;
+		smp_store_release(&fki_world_mm, slot);
+	} else {
+		smp_store_release(&fki_world_mm, NULL);
+	}
+}
+EXPORT_SYMBOL(fki_set_world_mm_hooks);
+
 /* fn runs with interrupts on and turns them off again; then, before the foreign kernel resumes, fki_fpsimd_forget */
 static void fki_runs_then_forget(void *p)
 {
@@ -196,8 +224,15 @@ static void fki_runs_then_forget(void *p)
 static void fki_linux_runs(void (*fn)(void *), void *arg)
 {
 	struct fki_runs r = { fn, arg };
+	const struct fki_world_mm_hooks *mm = smp_load_acquire(&fki_world_mm);
+	void (*to_linux)(void) = mm ? mm->to_linux : NULL;
+	void (*to_xnu)(void) = mm ? mm->to_xnu : NULL;
 
+	if (to_linux)
+		to_linux();
 	fki_arch_linux_runs(fki_runs_then_forget, &r);
+	if (to_xnu)
+		to_xnu();
 }
 
 void fki_linux_runs_ext(void (*fn)(void *), void *arg)
@@ -230,11 +265,39 @@ static void fki_idle_body(void *p)
 
 static void fki_yield_body(void *p)
 {
+	/*
+	 * Enable IRQs and flush any softirq deferred by fki_irq_pulse_body, then let Linux reschedule if needed.
+	 */
+	local_bh_disable();
 	local_irq_enable();
+	local_bh_enable();
 	preempt_enable();
 	cond_resched();
 	preempt_disable();
 	local_irq_disable();
+}
+
+struct fki_irq_pulse { int need_full; };
+
+/*
+ * Fast path for fki_yield(): take pending Linux hardirqs on the Linux stack while preempt and softirqs stay disabled.
+ * Hardirqs do not use TTBR0, TPIDR_EL0, or FP/SIMD (!in_hardirq() in may_use_simd()), so when neither a softirq nor a
+ * reschedule is pending afterward we return straight to XNU without switching TTBR0 (2x tlbi vmalle1) or forgetting FP.
+ */
+static void fki_irq_pulse_body(void *p)
+{
+	struct fki_irq_pulse *r = p;
+
+	local_bh_disable();
+	local_irq_enable();
+#ifdef CONFIG_ARM64
+	isb();
+#else
+	barrier();
+#endif
+	local_irq_disable();
+	r->need_full = need_resched() || local_softirq_pending();
+	_local_bh_enable();
 }
 
 void fki_idle_until(fki_u64 counter_deadline, fki_u64 max_ns, const volatile unsigned int *wake)
@@ -244,7 +307,7 @@ void fki_idle_until(fki_u64 counter_deadline, fki_u64 max_ns, const volatile uns
 
 	if (counter_deadline <= now) {
 		/* already due: still let Linux take its interrupts and reschedule (an idle loop that never sleeps starves it) */
-		fki_linux_runs(fki_yield_body, NULL);
+		fki_yield();
 		return;
 	}
 	ns = div64_u64((counter_deadline - now) * 1000000ULL, freq) * 1000ULL;
@@ -258,7 +321,11 @@ EXPORT_SYMBOL(fki_idle_until);
 
 void fki_yield(void)
 {
-	fki_linux_runs(fki_yield_body, NULL);
+	struct fki_irq_pulse r = { 0 };
+
+	fki_arch_linux_runs(fki_irq_pulse_body, &r);
+	if (r.need_full)
+		fki_linux_runs(fki_yield_body, NULL);
 }
 EXPORT_SYMBOL(fki_yield);
 
@@ -417,7 +484,9 @@ long fki_net_recv(void *buf, unsigned long len)
 {
 	struct fki_net_io io = { .out = buf, .len = len };
 
-	fki_linux_runs(fki_net_recv_body, &io);
+	if (skb_queue_empty(&fki_net_rxq))
+		return 0;
+	fki_arch_linux_runs(fki_net_recv_body, &io);
 	return io.result;
 }
 EXPORT_SYMBOL(fki_net_recv);
@@ -441,6 +510,14 @@ void *fki_file_open(const char *path, int writable, fki_u64 *size)
 	return f;
 }
 EXPORT_SYMBOL(fki_file_open);
+
+fki_u64 fki_file_size(void *file)
+{
+	struct file *f = file;
+
+	return f ? (fki_u64)i_size_read(f->f_mapping->host) : 0;
+}
+EXPORT_SYMBOL(fki_file_size);
 
 #define FKI_FILE_CHUNK (256UL << 10)
 
@@ -532,6 +609,32 @@ long fki_file_sync(void *file)
 	return a.ret;
 }
 EXPORT_SYMBOL(fki_file_sync);
+
+long fki_file_pread(void *file, void *buf, unsigned long len, fki_u64 off)
+{
+	unsigned long done = 0;
+
+	if (!file)
+		return -EBADF;
+	while (done < len) {
+		loff_t pos = off + done;
+		ssize_t r = kernel_read(file, (char *)buf + done, len - done, &pos);
+
+		if (r < 0)
+			return done ? (long)done : r;
+		if (!r)
+			break;
+		done += r;
+	}
+	return (long)done;
+}
+EXPORT_SYMBOL(fki_file_pread);
+
+long fki_file_fsync(void *file)
+{
+	return file ? vfs_fsync(file, 0) : -EBADF;
+}
+EXPORT_SYMBOL(fki_file_fsync);
 
 long fki_file_pwrite(void *file, const void *buf, unsigned long len, fki_u64 off)
 {

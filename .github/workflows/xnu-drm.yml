@@ -21,3 +21,5 @@ jobs:
         run: gpu/xnu-drm/test/make.sh
       - name: libxnudrm's fences
         run: gpu/xnu-drm/test/run.sh
+      - name: xnudrmd's virglrenderer unit tests (AddressSanitizer)
+        run: gpu/xnu-drm/test/run_virgl_unit.sh

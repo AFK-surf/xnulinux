@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!-- bluetoothd, which provides this service, is disabled. coreaudiod's Bluetooth plug-in looks for it without a pause, which
+     takes more than one CPU (launchd's and its own). A service that never answers ends that. -->
+<dict>
+	<key>Label</key>
+	<string>xnulinux.btaudio</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sleep</string>
+		<string>2000000000</string>
+	</array>
+	<key>MachServices</key>
+	<dict>
+		<key>com.apple.BTAudioHALPlugin.xpc</key>
+		<true/>
+	</dict>
+</dict>
+</plist>
