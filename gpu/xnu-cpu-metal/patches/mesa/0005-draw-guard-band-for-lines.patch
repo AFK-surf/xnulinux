@@ -1,0 +1,105 @@
+Upstream: Mesa 26.3.1 (https://archive.mesa3d.org/mesa-26.3.1.tar.xz)
+Upstream-License: MIT
+Patch-License: MIT (provided under the same license as upstream)
+Subject: draw: clip lines to a guard band
+
+llvmpipe does not clip lines to the viewport, only to the depth range ("this should really do proper guardband clipping",
+says the code). A line that comes from behind the camera ends where w is next to 0, which can be a million pixels away, and
+the rasterizer's 32-bit edge steps overflow: blocks of 16x16 pixels are filled next to the line, and the line itself is
+missing in others. Blender's floor grid and axes are such lines. They are clipped now at four times the viewport.
+200 random lines through a perspective camera (near 0.1, up to 900 away): 24 painted pixels off the line and 38 were
+incomplete, none of either after. The same on x86-64 and with Mesa 26.3.3.
+
+--- a/src/gallium/auxiliary/draw/draw_pipe_clip.c
++++ b/src/gallium/auxiliary/draw/draw_pipe_clip.c
+@@ -553,12 +553,22 @@
+ }
+ 
+ 
+-/* Clip a line against the viewport and user clip planes.
++/* How far lines go beyond the viewport, in half viewports from its middle. The
++ * largest viewport is 16384 wide, so an end stays within 2^16 pixels, and what
++ * the rasterizer computes in 32 bits (16 times an edge's length, with 8 bits
++ * of subpixels) does not overflow.
++ */
++#define LINE_GUARD_BAND 4.0F
++
++
++/* Clip a line against the viewport (or the guard band around it) and user
++ * clip planes.
+  */
+ static void
+ do_clip_line(struct draw_stage *stage,
+              struct prim_header *header,
+-             unsigned clipmask)
++             unsigned clipmask,
++             bool guard_xy)
+ {
+    const struct clip_stage *clipper = clip_stage(stage);
+    struct vertex_header *v0 = header->v[0];
+@@ -581,12 +591,21 @@
+ 
+    while (clipmask) {
+       const unsigned plane_idx = ffs(clipmask)-1;
+-      const float dp0 = getclipdist(clipper, v0, plane_idx);
+-      const float dp1 = getclipdist(clipper, v1, plane_idx);
++      float dp0 = getclipdist(clipper, v0, plane_idx);
++      float dp1 = getclipdist(clipper, v1, plane_idx);
++
++      if (guard_xy && plane_idx < 4) {
++         /* a plane of the viewport is x or y against w */
++         dp0 += (LINE_GUARD_BAND - 1.0F) * v0->clip_pos[3];
++         dp1 += (LINE_GUARD_BAND - 1.0F) * v1->clip_pos[3];
++      }
+ 
+       if (util_is_inf_or_nan(dp0) || util_is_inf_or_nan(dp1))
+          return; //discard nan
+ 
++      if (dp0 < 0.0F && dp1 < 0.0F)
++         return; /* both ends are outside */
++
+       if (dp1 < 0.0F) {
+          float t = dp1 / (dp1 - dp0);
+          t1 = MAX2(t1, t);
+@@ -696,7 +715,7 @@
+    }
+    else if ((header->v[0]->clipmask &
+              header->v[1]->clipmask) == 0) {
+-      do_clip_line(stage, header, clipmask);
++      do_clip_line(stage, header, clipmask, false);
+    }
+    /* else, totally clipped */
+ }
+@@ -710,29 +729,9 @@
+    if ((clipmask & 0xffffffff) == 0) {
+       stage->next->line(stage->next, header);
+    }
+-   else if ((clipmask & 0xfffffff0) == 0) {
+-      while (clipmask) {
+-         const unsigned plane_idx = ffs(clipmask)-1;
+-         clipmask &= ~(1 << plane_idx);  /* turn off this plane's bit */
+-         /* TODO: this should really do proper guardband clipping,
+-          * currently just throw out infs/nans.
+-          * Also note that vertices with negative w values MUST be tossed
+-          * out (not sure if proper guardband clipping would do this
+-          * automatically). These would usually be captured by depth clip
+-          * too but this can be disabled.
+-          */
+-         if ((header->v[0]->clip_pos[3] <= 0.0f &&
+-              header->v[1]->clip_pos[3] <= 0.0f) ||
+-             util_is_nan(header->v[0]->clip_pos[0]) ||
+-             util_is_nan(header->v[0]->clip_pos[1]) ||
+-             util_is_nan(header->v[1]->clip_pos[0]) ||
+-             util_is_nan(header->v[1]->clip_pos[1]))
+-            return;
+-      }
+-      stage->next->line(stage->next, header);
+-   } else if ((header->v[0]->clipmask &
+-               header->v[1]->clipmask) == 0) {
+-      do_clip_line(stage, header, clipmask & 0xfffffff0);
++   else if ((header->v[0]->clipmask &
++             header->v[1]->clipmask & 0xfffffff0) == 0) {
++      do_clip_line(stage, header, clipmask, true);
+    }
+ }
+ 
