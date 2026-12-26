@@ -2,10 +2,15 @@
 /* xnu-vt's output through the GPU: the output is a Vulkan display taken from the DRM file, the hosted frame's memory is
  * imported where it lies and copied on the GPU into the swapchain's image. */
 #include "xnu-vt-vk.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/dma-buf.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
 #include <vulkan/vulkan.h>
 
 #define CHECK(call) do { VkResult r_ = (call); if (r_ != VK_SUCCESS) vdie(#call ": %d", (int)r_); } while (0)
@@ -36,13 +41,30 @@ static VkImage images[8];
 static uint32_t nimages, out_w, out_h, refresh_mhz;
 static int drm_fd;
 static VkPhysicalDeviceMemoryProperties memory;
-static struct { VkBuffer buffer; VkDeviceMemory mem; } sources[VKP_SOURCES];
+static struct { VkBuffer buffer; VkDeviceMemory mem; void *base; int fd; } sources[VKP_SOURCES];
+static int use_dmabuf;
 static VkImage mid, palette;
 static VkDeviceMemory mid_mem, palette_mem;
 static uint32_t mid_w, mid_h;
 static VkResult (*acquire_drm_display)(VkPhysicalDevice, int32_t, VkDisplayKHR);
 static VkResult (*release_display)(VkPhysicalDevice, VkDisplayKHR);
+static VkResult (*fd_properties)(VkDevice, VkExternalMemoryHandleTypeFlagBits, int, VkMemoryFdPropertiesKHR *);
 static VkResult (*host_pointer_properties)(VkDevice, VkExternalMemoryHandleTypeFlagBits, const void *, VkMemoryHostPointerPropertiesEXT *);
+
+#ifdef __aarch64__
+/* Clean dirty CPU cache lines to PoC for non-coherent dma-buf importers (e.g. msm_gem_import MSM_BO_WC). */
+static void clean_dcache_poc(const void *addr, size_t len)
+{
+    uint64_t ctr;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    size_t step = (size_t)4u << ((ctr >> 16) & 0xfu);
+    uintptr_t p = (uintptr_t)addr & ~(step - 1);
+    uintptr_t end = (uintptr_t)addr + len;
+    for (; p < end; p += step)
+        __asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+#endif
 
 static uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags flags)
 {
@@ -94,6 +116,8 @@ static void begin(void)
 
 void vkp_init(int drm, uint32_t connector, uint32_t width, uint32_t height, uint32_t mhz)
 {
+    for (unsigned i = 0; i < VKP_SOURCES; i++)
+        sources[i].fd = -1;
     drm_fd = drm;
     out_w = width;
     out_h = height;
@@ -128,17 +152,48 @@ void vkp_init(int drm, uint32_t connector, uint32_t width, uint32_t height, uint
         ;
     if (qfam == nq)
         vdie("no graphics queue");
-    static const char *const dext[] = {"VK_KHR_swapchain", "VK_EXT_external_memory_host"};
+    uint32_t next = 0;
+    CHECK(vkEnumerateDeviceExtensionProperties(pd, NULL, &next, NULL));
+    VkExtensionProperties *exts = calloc(next ? next : 1, sizeof *exts);
+    if (!exts)
+        vdie("out of memory");
+    if (next)
+        CHECK(vkEnumerateDeviceExtensionProperties(pd, NULL, &next, exts));
+    int has_fd = 0, has_dmabuf = 0, has_host = 0;
+    for (uint32_t i = 0; i < next; i++) {
+        has_fd |= !strcmp(exts[i].extensionName, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+        has_dmabuf |= !strcmp(exts[i].extensionName, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+        has_host |= !strcmp(exts[i].extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+    }
+    free(exts);
+    const char *dext[4];
+    uint32_t ndext = 0;
+    dext[ndext++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+    if (has_fd && has_dmabuf) {
+        use_dmabuf = 1;
+        dext[ndext++] = VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME;
+        dext[ndext++] = VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME;
+    } else if (has_host) {
+        dext[ndext++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
+    } else {
+        vdie("no VK_EXT_external_memory_dma_buf or VK_EXT_external_memory_host");
+    }
     float priority = 1;
     VkDeviceQueueCreateInfo qci = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = qfam, .queueCount = 1,
         .pQueuePriorities = &priority};
     VkDeviceCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
-        .enabledExtensionCount = 2, .ppEnabledExtensionNames = dext};
+        .enabledExtensionCount = ndext, .ppEnabledExtensionNames = dext};
     CHECK(vkCreateDevice(pd, &dci, NULL, &dev));
     vkGetDeviceQueue(dev, qfam, 0, &queue);
-    host_pointer_properties = (void *)vkGetDeviceProcAddr(dev, "vkGetMemoryHostPointerPropertiesEXT");
-    if (!host_pointer_properties)
-        vdie("no VK_EXT_external_memory_host");
+    if (use_dmabuf) {
+        fd_properties = (void *)vkGetDeviceProcAddr(dev, "vkGetMemoryFdPropertiesKHR");
+        if (!fd_properties)
+            vdie("no VK_KHR_external_memory_fd");
+    } else {
+        host_pointer_properties = (void *)vkGetDeviceProcAddr(dev, "vkGetMemoryHostPointerPropertiesEXT");
+        if (!host_pointer_properties)
+            vdie("no VK_EXT_external_memory_host");
+    }
     VkCommandPool pool;
     VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
         .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = qfam};
@@ -182,19 +237,54 @@ void vkp_init(int drm, uint32_t connector, uint32_t width, uint32_t height, uint
     run();
     vkDestroyBuffer(dev, white, NULL);
     vkFreeMemory(dev, white_mem, NULL);
-    fprintf(stderr, "xnu-vt: vulkan: %s\n", props.deviceName);
+    fprintf(stderr, "xnu-vt: vulkan: %s (%s)\n", props.deviceName, use_dmabuf ? "dma-buf" : "host-ptr");
 }
 
-void vkp_source(unsigned slot, void *base, size_t size)
+void vkp_source(unsigned slot, void *base, int fd, size_t size)
 {
     if (sources[slot].buffer) {
         CHECK(vkDeviceWaitIdle(dev));
         vkDestroyBuffer(dev, sources[slot].buffer, NULL);
         vkFreeMemory(dev, sources[slot].mem, NULL);
         sources[slot].buffer = VK_NULL_HANDLE;
+        sources[slot].mem = VK_NULL_HANDLE;
+    }
+    if (sources[slot].fd >= 0) {
+        close(sources[slot].fd);
+        sources[slot].fd = -1;
+    }
+    sources[slot].base = NULL;
+    if (!base && fd < 0)
+        return;
+    if (use_dmabuf) {
+        if (fd < 0)
+            vdie("dma-buf import without fd");
+        VkExternalMemoryBufferCreateInfo ext = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+            .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+        VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &ext, .size = size,
+            .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
+        CHECK(vkCreateBuffer(dev, &bci, NULL, &sources[slot].buffer));
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(dev, sources[slot].buffer, &req);
+        VkMemoryFdPropertiesKHR fdp = {.sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR};
+        CHECK(fd_properties(dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, fd, &fdp));
+        int import_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        int sync_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        if (import_fd < 0 || sync_fd < 0)
+            vdie("dup dma-buf fd: %s", strerror(errno));
+        VkImportMemoryFdInfoKHR import = {.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, .fd = import_fd};
+        VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &import,
+            .allocationSize = req.size > size ? req.size : size,
+            .memoryTypeIndex = memory_type(req.memoryTypeBits & fdp.memoryTypeBits, 0)};
+        CHECK(vkAllocateMemory(dev, &ai, NULL, &sources[slot].mem));
+        CHECK(vkBindBufferMemory(dev, sources[slot].buffer, sources[slot].mem, 0));
+        sources[slot].fd = sync_fd;
+        sources[slot].base = base;
+        return;
     }
     if (!base)
-        return;
+        vdie("host-pointer import without mapping");
     VkExternalMemoryBufferCreateInfo ext = {.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
         .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT};
     VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &ext, .size = size,
@@ -210,6 +300,7 @@ void vkp_source(unsigned slot, void *base, size_t size)
         .memoryTypeIndex = memory_type(req.memoryTypeBits & host.memoryTypeBits, 0)};
     CHECK(vkAllocateMemory(dev, &ai, NULL, &sources[slot].mem));
     CHECK(vkBindBufferMemory(dev, sources[slot].buffer, sources[slot].mem, 0));
+    sources[slot].base = base;
 }
 
 void vkp_acquire(void)
@@ -267,8 +358,11 @@ void vkp_acquire(void)
             f = i;
     if (f == UINT32_MAX)
         vdie("the display's surface has no B8G8R8A8_UNORM format");
+    uint32_t img_count = caps.minImageCount < 2 ? 2 : caps.minImageCount;
+    if (caps.maxImageCount && img_count > caps.maxImageCount)
+        img_count = caps.maxImageCount;
     VkSwapchainCreateInfoKHR ci = {.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = surface,
-        .minImageCount = caps.minImageCount < 2 ? 2 : caps.minImageCount, .imageFormat = formats[f].format,
+        .minImageCount = img_count, .imageFormat = formats[f].format,
         .imageColorSpace = formats[f].colorSpace, .imageExtent = {out_w, out_h}, .imageArrayLayers = 1,
         .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR, .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
@@ -320,6 +414,17 @@ void vkp_frame_copy(const struct vkp_view *v)
     if (v->x || v->y || (uint32_t)x1 != out_w || (uint32_t)y1 != out_h) {
         VkClearColorValue black = {.float32 = {0, 0, 0, 1}};
         vkCmdClearColorImage(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &all);
+    }
+    if (v->width && v->height && use_dmabuf) {
+        struct dma_buf_sync sync = {.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE};
+        while (ioctl(sources[v->source].fd, DMA_BUF_IOCTL_SYNC, &sync) < 0 && errno == EINTR)
+            ;
+#ifdef __aarch64__
+        if (sources[v->source].base) {
+            size_t bytes = (size_t)(v->height - 1) * v->row_pixels * 4 + (size_t)v->width * 4;
+            clean_dcache_poc((const uint8_t *)sources[v->source].base + v->offset, bytes);
+        }
+#endif
     }
     VkBufferImageCopy copy = {.bufferOffset = v->offset, .bufferRowLength = v->row_pixels, .bufferImageHeight = v->height,
         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {v->width, v->height, 1}};
