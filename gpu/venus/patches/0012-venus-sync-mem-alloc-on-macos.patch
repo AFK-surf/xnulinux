@@ -1,0 +1,36 @@
+Upstream: Mesa 26.3.1 (https://archive.mesa3d.org/mesa-26.3.1.tar.xz)
+Upstream-License: MIT
+Patch-License: MIT (provided under the same license as upstream)
+Subject: venus: allocate device memory synchronously over the xnulinux DRM bridge
+
+With async vkAllocateMemory, a host allocation failure (e.g.
+VK_ERROR_OUT_OF_DEVICE_MEMORY on a memory-constrained Linux host) returns
+VK_SUCCESS to the guest without registering the VkDeviceMemory object ID on
+the renderer. The next vkBindImageMemory2 or vkFreeMemory referencing that
+handle then fails object lookup and marks the Venus ring fatal, aborting
+the client inside vn_relax.
+
+Over VN_XNUDRM, wait for vkAllocateMemory synchronously so host allocation
+failures propagate cleanly as VkResult errors instead of poisoning the ring.
+
+--- a/src/virtio/vulkan/vn_device_memory.c
++++ b/src/virtio/vulkan/vn_device_memory.c
+@@ -37,6 +37,10 @@ vn_device_memory_alloc_simple(struct vn_device *dev,
+    aligned_info.allocationSize = align64(alloc_info->allocationSize, 16384);
+    alloc_info = &aligned_info;
+ 
++#ifdef VN_XNUDRM
++   return vn_call_vkAllocateMemory(dev->primary_ring, dev_handle, alloc_info,
++                                   NULL, &mem_handle);
++#else
+    if (VN_PERF(NO_ASYNC_MEM_ALLOC)) {
+       return vn_call_vkAllocateMemory(dev->primary_ring, dev_handle,
+                                       alloc_info, NULL, &mem_handle);
+@@ -51,6 +55,7 @@ vn_device_memory_alloc_simple(struct vn_device *dev,
+    mem->bo_ring_seqno_valid = true;
+    mem->bo_ring_seqno = ring_submit.ring_seqno;
+    return VK_SUCCESS;
++#endif
+ }
+ 
+ static inline void

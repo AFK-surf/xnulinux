@@ -2741,8 +2741,12 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
 - (void)waitUntilCompleted {
     if (_handle) xm2v_command_buffer_wait_until_completed(_handle, 0);
     [self _flushIOSurfacesOnce];
-    [self _fireHandlersOnce];
-    [self _releaseRetainedResourcesOnce];
+    // Handlers run asynchronously on commit's waitQ so waitUntilScheduled/waitUntilCompleted cannot re-enter caller locks (e.g. libMTLHud).
+    BOOL deferRelease = NO;
+    @synchronized(self) {
+        deferRelease = _committed && !_handlersFired && (_scheduledHandlers.count || _completedHandlers.count);
+    }
+    if (!deferRelease) [self _releaseRetainedResourcesOnce];
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder {
     if (!_handle) return nil;
@@ -2833,6 +2837,10 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
     if (!_handle) return nil;
     Xm2vBlitEncoder *eh = xm2v_blit_encoder_new(_handle);
     return eh ? (id<MTLBlitCommandEncoder>)[[XcmBlitEncoder alloc] initWithHandle:eh device:_device commandBuffer:self] : nil;
+}
+- (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)desc {
+    (void)desc;
+    return [self blitCommandEncoder];
 }
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
     if (!_handle || !event) return;
@@ -2957,6 +2965,20 @@ static BOOL xcmDev_isLowPower(id, SEL) { return NO; }
 static BOOL xcmDev_isHeadless(id, SEL) { return NO; }
 static BOOL xcmDev_isRemovable(id, SEL) { return NO; }
 static BOOL xcmDev_hasUnifiedMemory(id, SEL) { return YES; }
+// Cap reported VRAM on mobile Adreno GPUs (or via XNU_METAL_MAX_VRAM_MB) so apps budget against host GPU memory.
+static uint64_t xcmDev_recommendedMaxWorkingSetSize(id self, SEL) {
+    uint64_t def = NSProcessInfo.processInfo.physicalMemory / 3 * 2;
+    if (const char *env = getenv("XNU_METAL_MAX_VRAM_MB"); env && env[0]) {
+        unsigned long long mb = strtoull(env, nullptr, 10);
+        if (mb > 0) return (uint64_t)mb << 20;
+    }
+    NSString *name = xcmDev_name(self, nullptr);
+    if (name && [name rangeOfString:@"Adreno" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+        uint64_t cap = 512ULL << 20;
+        return def < cap ? def : cap;
+    }
+    return def;
+}
 static NSUInteger xcmDev_maxBufferLength(id, SEL) {
     if (gCapsKnown) return (NSUInteger)gCaps.maxBufferLength;
     return gXm2vDevice ? (NSUInteger)xm2v_device_max_buffer_length(gXm2vDevice) : (256 * 1024 * 1024);
@@ -3605,17 +3627,26 @@ static id xcmDev_newLibraryWithSource(id self, SEL, NSString *source, MTLCompile
     typedef id (*NewLibraryWithSource)(id, SEL, NSString *, MTLCompileOptions *, NSError **) NS_RETURNS_RETAINED;
     SEL sel = @selector(newLibraryWithSource:options:error:), contents = sel_registerName("libraryDataContents");
     Method method = class_getInstanceMethod(objc_getClass("_MTLDevice"), sel);
-    if (method) {
+    // Binaries linked against macOS SDK < 12.0 get legacy flat MTLLibraryData instead of MTLB from the compiler service.
+    static std::atomic<bool> gCompilerServiceNonMetallib{false};
+    if (method && !gCompilerServiceNonMetallib.load(std::memory_order_relaxed)) {
         NSError *why = nil;
         id lib = ((NewLibraryWithSource)method_getImplementation(method))(self, sel, source, options, &why);
         NSData *data = [lib respondsToSelector:contents] ? ((id (*)(id, SEL))objc_msgSend)(lib, contents) : nil;
-        if (data.length) return xcmDev_newLibraryFromNSData(self, data, "source", error);
-        if (!lib && [why.domain isEqualToString:MTLLibraryErrorDomain] && why.code == MTLLibraryErrorCompileFailure) {
+        if (data.length >= 4 && memcmp(data.bytes, "MTLB", 4) == 0)
+            return xcmDev_newLibraryFromNSData(self, data, "source", error);
+        if (data.length) {
+            gCompilerServiceNonMetallib.store(true, std::memory_order_relaxed);
+            os_log_info(OS_LOG_DEFAULT,
+                        "XnuCpuMetal: Metal's compiler service returned non-MTLB library data (len=%lu), compiling in this process",
+                        (unsigned long)data.length);
+        } else if (!lib && [why.domain isEqualToString:MTLLibraryErrorDomain] && why.code == MTLLibraryErrorCompileFailure) {
             if (error) *error = why;
             return nil;
+        } else {
+            os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: no library from Metal's compiler service (%{public}s), compiling in this process",
+                         why.localizedDescription.UTF8String ?: "no data");
         }
-        os_log_error(OS_LOG_DEFAULT, "XnuCpuMetal: no library from Metal's compiler service (%{public}s), compiling in this process",
-                     why.localizedDescription.UTF8String ?: "no data");
     }
     NSData *text = [source dataUsingEncoding:NSUTF8StringEncoding];
     NSString *argStr = xcmCompileArguments(options);
@@ -4236,6 +4267,8 @@ static Class createBackendDeviceClass(void) {
             {"isHeadless", (IMP)xcmDev_isHeadless, "B16@0:8"},
             {"isRemovable", (IMP)xcmDev_isRemovable, "B16@0:8"},
             {"hasUnifiedMemory", (IMP)xcmDev_hasUnifiedMemory, "B16@0:8"},
+            {"recommendedMaxWorkingSetSize", (IMP)xcmDev_recommendedMaxWorkingSetSize, "Q16@0:8"},
+            {"sharedMemorySize", (IMP)xcmDev_recommendedMaxWorkingSetSize, "Q16@0:8"},
             {"maxBufferLength", (IMP)xcmDev_maxBufferLength, "Q16@0:8"},
             {"maxThreadsPerThreadgroup", (IMP)xcmDev_maxThreadsPerThreadgroup, "{?=QQQ}16@0:8"},
             {"maxTextureWidth2D", (IMP)xcmDev_maxTex2D, "Q16@0:8"},
@@ -4741,6 +4774,8 @@ extern "C" id xnu_cpu_metal_open_device(const char *loader, const char *icd_json
         }
     }
 
+    // Synchronous Venus vkAllocateMemory: host OOM returns VK_ERROR_OUT_OF_DEVICE_MEMORY instead of poisoning the ring.
+    setenv("VN_PERF", "no_async_mem_alloc", 0);
     if (!customDriver && !useVenus) configureLavapipeEnv();
 
     // The driver this process opens by itself (no override names another), where its device is one to open behind the
