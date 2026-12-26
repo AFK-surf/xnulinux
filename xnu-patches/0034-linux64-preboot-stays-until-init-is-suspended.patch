@@ -1,0 +1,26 @@
+From: xnulinux
+Subject: [PATCH] linux64: Preboot stays mounted until init is suspended
+
+reboot_kernel unmounts the volumes in two passes and suspends init between them. Preboot is no system volume to the
+kernel, so it went in the first pass. On a Mac that does no harm, because the dyld shared cache is in a grafted cryptex.
+Here it is a file on Preboot: a launchd thread that woke up between the passes (the end of a dext is enough) took a page
+fault on the cache, got SIGBUS, and XNU panicked with "initproc exited" before the Data volume was unmounted. Preboot now
+goes in the second pass.
+---
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -4294,8 +4294,13 @@
+ 	mntname = zalloc_flags(ZV_NAMEI, Z_WAITOK | Z_NOFAIL);
+ 	strlcpy(mntname, mp->mnt_vfsstat.f_mntonname, MAXPATHLEN);
+ 
++	/*
++	 * LINUX64 (xnulinux): the dyld shared cache is a file on the Preboot volume (bsd_init), which launchd and the dexts
++	 * still run from in the first pass. The second one comes after init is suspended.
++	 */
+ 	if (uip->u_only_non_system
+-	    && ((mp->mnt_flag & MNT_ROOTFS) || (mp->mnt_kern_flag & MNTK_SYSTEM))) { //MNTK_BACKS_ROOT
++	    && ((mp->mnt_flag & MNT_ROOTFS) || (mp->mnt_kern_flag & MNTK_SYSTEM)
++	    || strcmp(mntname, PLATFORM_PREBOOT_VOLUME_MOUNT_POINT) == 0)) { //MNTK_BACKS_ROOT
+ 		printf("unmount(%d) %s skipped\n", uip->u_only_non_system, mntname);
+ 		mount_iterdrop(mp);     // VFS_ITERATE_CB_DROPREF
+ 	} else {

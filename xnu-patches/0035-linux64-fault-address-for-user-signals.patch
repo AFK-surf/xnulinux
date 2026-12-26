@@ -1,0 +1,25 @@
+From: xnulinux
+Subject: [PATCH] linux64: signals carry the fault address
+
+linux64_el0_dispatch copied the user's registers into the thread's saved state, but not FAR and ESR, which locore saves on
+a Mac. sendsig takes si_addr and mcontext's exception state from there, so every SIGSEGV and SIGBUS said address 0. A JVM
+faults on purpose (safepoint polling page, guard pages, null checks) and looks at the address: each one took its own fault
+for a crash and aborted within seconds. Cause and fix from issue #201.
+---
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -4146,6 +4146,14 @@
+ 		}
+ 		s64->fp = x[29];
+ 		s64->sp = sp;
++		/*
++		 * The exception state too, as locore saves it on entry: sendsig takes si_addr and mcontext's es from it. Not for a
++		 * host interrupt (esr ~0), which has none.
++		 */
++		if (esr != ~0ULL) {
++			s64->far = far;
++			s64->esr = esr;
++		}
+ #if HAS_APPLE_PAC
+ 		uint64_t intr = ml_pac_safe_interrupts_disable();
+ 		if (linux64_el0) {
