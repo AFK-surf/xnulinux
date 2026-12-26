@@ -15,6 +15,7 @@
 #include "adt.h"
 #include "world.h"
 #include "../xnu-patches/include/linux64_abi.h"
+#include "../xnu-patches/include/linux64_isa_emulate.h"
 
 static char *image = "xnu/kernel.macho";
 module_param(image, charp, 0444);
@@ -464,6 +465,34 @@ unsigned long xnu_fault_deferred(unsigned long *frame)
 	return (unsigned long)xnu_world_fault_abort;
 }
 
+/*
+ * Apple's kexts are compiled for the M1 as its user space is: FairPlayIOKit's EOR3 (FEAT_SHA3) is undefined on an Armv8.2
+ * host CPU. The vector registers still hold XNU's values here, as Linux's exception entry does not use them.
+ */
+static unsigned long isa_emulated;
+static int xnu_fault_isa(unsigned long pc, void *regs)
+{
+	unsigned int insn = *(const unsigned int *)pc;
+	uint64_t v[32][2];
+	struct linux64_isa_state s = { .v = v };
+
+	if ((insn >> 24) != 0xce)	/* SHA3 and SHA512: vector registers only */
+		return 0;
+#define V4(op, a, b, c, d, off) op " q" #a ", q" #b ", [%0, #" #off "]\n" op " q" #c ", q" #d ", [%0, #" #off " + 32]\n"
+#define V32(op) ".arch_extension simd\n" V4(op, 0, 1, 2, 3, 0) V4(op, 4, 5, 6, 7, 64) V4(op, 8, 9, 10, 11, 128) \
+	V4(op, 12, 13, 14, 15, 192) V4(op, 16, 17, 18, 19, 256) V4(op, 20, 21, 22, 23, 320) \
+	V4(op, 24, 25, 26, 27, 384) V4(op, 28, 29, 30, 31, 448)
+	__asm__ volatile(V32("stp") : : "r"(v) : "memory");
+	if (!linux64_isa_emulate_int(&s, insn))
+		return 0;
+	__asm__ volatile(V32("ldp") : : "r"(v) : "memory");
+#undef V32
+#undef V4
+	fki_regs_set_pc(regs, pc + 4);
+	isa_emulated++;
+	return 1;
+}
+
 static int xnu_fault(unsigned long far, unsigned long esr, void *regs)
 {
 	int c = this_cpu();
@@ -500,6 +529,8 @@ static int xnu_fault(unsigned long far, unsigned long esr, void *regs)
 		fki_regs_set_pc(regs, pc + 4);
 		return 0;
 	}
+	if ((esr >> 26) == 0 && xnu_fault_isa(pc, regs))
+		return 0;
 	if (xnu_kfault_recover) {
 		unsigned long rpc = xnu_kfault_recover(pc, far, esr);
 		if (rpc) {
@@ -850,6 +881,62 @@ static __always_inline u64_t xnu_user_pac_exec(u64_t val, u64_t disc,
 
 static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsigned long a2)
 {
+	if (call == LINUX64_CALL_USER_PAC_PAGE) {
+		struct linux64_user_pac_page *q = (void *)a1;
+
+		if (q)
+			q->count = (fki_caps() & FKI_CAP_SOFT_PAC) ?
+				fki_pac_prepare_user_page(q->source, q->shadow, q->original) : -95;
+		return 0;
+	}
+	if (call == LINUX64_CALL_USER_PAC_FORGET) {
+		if (fki_caps() & FKI_CAP_SOFT_PAC)
+			fki_pac_forget_user_page((const void *)a1);
+		return 0;
+	}
+	if (call == LINUX64_CALL_USER_PAC_INSN || call == LINUX64_CALL_USER_PAC_UNDEF) {
+		struct linux64_user_pac_insn *q = (void *)a1;
+		struct fki_pac_keys keys, saved, tmp;
+		struct fki_utcb_regs regs;
+		struct fki_pac_user_load load;
+		unsigned int insn;
+
+		if (!q)
+			return 0;
+		if (!(fki_caps() & FKI_CAP_SOFT_PAC)) {
+			q->err = -95;
+			return 0;
+		}
+		if (call == LINUX64_CALL_USER_PAC_UNDEF) {
+			insn = (unsigned int)a2;
+		} else {
+			q->err = fki_pac_user_instruction(q->shadow, q->pc, &insn);
+			if (q->err)
+				return 0;
+		}
+		derive_user_pac_keys(q->rop_pid, q->jop_pid, q->disable_jop, &keys);
+		q->err = fki_pac_swap(&keys, &saved);
+		if (q->err)
+			return 0;
+		x_memcpy(regs.x, q->x, sizeof(regs.x));
+		regs.sp = q->sp;
+		regs.pc = q->pc;
+		q->err = fki_pac_emulate_user(&regs, insn, xnu_worlds[this_slot()]->xnu_tcr, &load);
+		if (fki_pac_swap(&saved, &tmp)) {
+			logs("xnu: failed to restore kernel PAC keys");
+			return 1;
+		}
+		if (!q->err) {
+			x_memcpy(q->x, regs.x, sizeof(regs.x));
+			q->pc = regs.pc;
+		} else if (q->err == LINUX64_PAC_USER_LOAD) {
+			q->load_address = load.address;
+			q->load_rt = load.rt;
+			q->load_rn = load.rn;
+			q->load_writeback = load.writeback;
+		}
+		return 0;
+	}
 	if (call == LINUX64_CALL_USER_PAC_OP) {
 		struct linux64_user_pac_req *q = (struct linux64_user_pac_req *)a1;
 		if (!q)
@@ -861,8 +948,16 @@ static long xnu_hook_body(int in_c, unsigned long call, unsigned long a1, unsign
 			q->err = perr;
 			return 0;
 		}
-		q->result = xnu_user_pac_exec(q->value, q->discriminator, q->key, q->is_auth);
-		q->err = 0;
+		if (fki_caps() & FKI_CAP_SOFT_PAC) {
+			fki_u64 result;
+			q->err = fki_pac_pointer(q->value, q->discriminator, q->key, q->is_auth,
+						     xnu_worlds[this_slot()]->xnu_tcr, &result);
+			if (!q->err)
+				q->result = result;
+		} else {
+			q->result = xnu_user_pac_exec(q->value, q->discriminator, q->key, q->is_auth);
+			q->err = 0;
+		}
 		int rerr = fki_pac_swap(&saved, &tmp);
 		if (rerr != 0) {
 			logs("xnu: failed to restore kernel PAC keys");
@@ -1769,10 +1864,11 @@ static int monitor_fn(void *arg)
 			acct_report();
 		if (!xnu_dbg || (lines >= 90 && (++ticks % 10) != 0))
 			continue;
-		char buf[420]; char *p = buf;
+		char buf[480]; char *p = buf;
 		put_str(&p, "xnu: monitor");
 		for (unsigned i = 0; i < sizeof(dec) / sizeof(dec[0]); i++) { put_str(&p, dec[i].name); p = put_dec(p, xnu_dbg[dec[i].i]); }
 		put_str(&p, " kfaults="); p = put_dec(p, kfaults);
+		put_str(&p, " isa="); p = put_dec(p, isa_emulated);
 		put_str(&p, " moved="); p = put_dec(p, kfault_moved);
 		for (unsigned i = 0; i < sizeof(hex) / sizeof(hex[0]); i++) { put_str(&p, hex[i].name); put_hex(&p, xnu_dbg[hex[i].i]); }
 		*p = 0;
@@ -2066,10 +2162,10 @@ static void log_sha256(const char *prefix, const unsigned char d[32])
 	fki_log(line, p);
 }
 
-static void el0_patch_macho_sections(const struct xnu_image *im, const struct mh64 *mh,
+static int patch_macho_sections(const struct xnu_image *im, const struct mh64 *mh,
 				     const struct el0_va_span *cc_sects, unsigned cc_nsects,
 				     u64_t *n_ubsan, u64_t *n_idreg,
-				     u64_t *n_cc_idreg, u64_t *n_cc_ubsan)
+				     u64_t *n_cc_idreg, u64_t *n_cc_ubsan, int soft_pac)
 {
 	const char *file = (const char *)im->file;
 	u64_t file_size = im->file_size;
@@ -2078,31 +2174,58 @@ static void el0_patch_macho_sections(const struct xnu_image *im, const struct mh
 	    mh->magic != MH_MAGIC_64 ||
 	    mh->sizeofcmds > file_size - mh_off - sizeof(*mh) ||
 	    mh->ncmds > mh->sizeofcmds / sizeof(struct lc))
-		return;
+		return soft_pac ? -8 : 0;
 	const struct lc *l = (const void *)(mh + 1);
 	const struct lc *end = (const void *)((const char *)l + mh->sizeofcmds);
-	for (u32_t ci = 0; ci < mh->ncmds && XNU_LC_OK(l, end);
+	u32_t ci;
+	for (ci = 0; ci < mh->ncmds && XNU_LC_OK(l, end);
 	     ci++, l = (const void *)((const char *)l + l->cmdsize)) {
-		if (l->cmd != LC_SEGMENT_64 || l->cmdsize < sizeof(struct seg64))
+		if (l->cmd != LC_SEGMENT_64)
 			continue;
+		if (l->cmdsize < sizeof(struct seg64)) {
+			if (soft_pac)
+				return -8;
+			continue;
+		}
 		const struct seg64 *s = (const void *)l;
 		if (!s->vmsize || !(s->initprot & 4))
 			continue;
-		if ((u64_t)s->nsects > (l->cmdsize - sizeof(*s)) / sizeof(struct sect64))
+		if ((u64_t)s->nsects > (l->cmdsize - sizeof(*s)) / sizeof(struct sect64)) {
+			if (soft_pac)
+				return -8;
 			continue;
+		}
 		const struct sect64 *sc = (const void *)(s + 1);
 		for (u32_t si = 0; si < s->nsects; si++) {
-			if (!(sc[si].flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)))
+			/* XNU ships __KLD,__text without instruction attributes. */
+			if (!(sc[si].flags & (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS)) &&
+			    !(soft_pac && !x_strncmp(s->segname, "__KLD", 16) &&
+			      !x_strncmp(sc[si].sectname, "__text", 16)))
 				continue;
-			if (!sc[si].size || sc[si].addr < s->vmaddr ||
+			if (!sc[si].size)
+				continue;
+			if (sc[si].addr < s->vmaddr ||
 			    sc[si].addr - s->vmaddr > s->vmsize ||
-			    sc[si].size > s->vmsize - (sc[si].addr - s->vmaddr))
+			    sc[si].size > s->vmsize - (sc[si].addr - s->vmaddr)) {
+				if (soft_pac)
+					return -8;
 				continue;
+			}
 			u64_t sec_va;
 			if (!macho_va_to_loaded(im, sc[si].addr, sc[si].size, &sec_va) ||
 			    (sec_va & 3) ||
-			    !va_in_loaded_segs(im, sec_va, sc[si].size))
+			    !va_in_loaded_segs(im, sec_va, sc[si].size)) {
+				if (soft_pac)
+					return -8;
 				continue;
+			}
+			if (soft_pac) {
+				/* Hosted kernel text uses the upper, untagged 48-bit VA range. */
+				int err = fki_pac_rewrite_text((void *)sec_va, sc[si].size, 48, 0, 0);
+				if (err)
+					return err;
+				continue;
+			}
 			u32_t *ins = (u32_t *)sec_va;
 			u64_t cnt = sc[si].size / 4;
 			for (u64_t i = 0; i < cnt; i++) {
@@ -2131,6 +2254,7 @@ static void el0_patch_macho_sections(const struct xnu_image *im, const struct mh
 			}
 		}
 	}
+	return soft_pac && ci != mh->ncmds ? -8 : 0;
 }
 
 static void el0_patch_image(struct xnu_image *im)
@@ -2231,13 +2355,13 @@ static void el0_patch_image(struct xnu_image *im)
 			const struct fileset_entry_lc *fe = (const void *)fl;
 			if (fe->fileoff > im->file_size || im->file_size - fe->fileoff < sizeof(*mh))
 				continue;
-			el0_patch_macho_sections(im, (const void *)(im->file + fe->fileoff),
+			patch_macho_sections(im, (const void *)(im->file + fe->fileoff),
 						 cc_sects, cc_nsects,
-						 &n_ubsan, &n_idreg, &n_cc_idreg, &n_cc_ubsan);
+						 &n_ubsan, &n_idreg, &n_cc_idreg, &n_cc_ubsan, 0);
 		}
 	} else {
-		el0_patch_macho_sections(im, mh, cc_sects, cc_nsects,
-					 &n_ubsan, &n_idreg, &n_cc_idreg, &n_cc_ubsan);
+		patch_macho_sections(im, mh, cc_sects, cc_nsects,
+					 &n_ubsan, &n_idreg, &n_cc_idreg, &n_cc_ubsan, 0);
 	}
 	__asm__ volatile("dsb ish\n\tisb" : : : "memory");
 	logkv("xnu: EL0 patched brk #0xff00 -> nop count", n_ubsan);
@@ -2318,8 +2442,43 @@ static void el0_patch_image(struct xnu_image *im)
 	}
 }
 
+static int rewrite_kernel_pac(const struct xnu_image *im)
+{
+	const struct mh64 *mh = (const void *)im->file;
+	const struct lc *l = (const void *)(mh + 1);
+	const struct lc *end = (const void *)((const char *)l + mh->sizeofcmds);
+
+	for (u32_t i = 0; i < mh->ncmds && XNU_LC_OK(l, end);
+	     i++, l = (const void *)((const char *)l + l->cmdsize)) {
+		if (l->cmd != LC_FILESET_ENTRY)
+			continue;
+		if (l->cmdsize < sizeof(struct fileset_entry_lc))
+			return -8;
+		const struct fileset_entry_lc *fe = (const void *)l;
+		if (fe->fileoff > im->file_size || im->file_size - fe->fileoff < sizeof(*mh))
+			return -8;
+		/* corecrypto measures its own text at start, so it keeps its bytes */
+		if (fe->entry_id < fe->cmdsize &&
+		    x_str_bounded_eq((const char *)fe + fe->entry_id, fe->cmdsize - fe->entry_id,
+				     "com.apple.kec.corecrypto"))
+			continue;
+		int err = patch_macho_sections(im, (const void *)(im->file + fe->fileoff),
+					       0, 0, 0, 0, 0, 0, 1);
+		if (err)
+			return err;
+	}
+	return 0;
+}
+
 static int enter_arm_init(struct boot_args_v2 *ba)
 {
+	int soft_pac = !!(fki_caps() & FKI_CAP_SOFT_PAC);
+
+	if (soft_pac && (el0_mode || img.filetype != MH_FILESET)) {
+		logs("xnu: software PAC requires an EL1 kernel collection");
+		return -95;
+	}
+
 	if (img.filetype == MH_FILESET) {
 		/* kernel collection at its link address: XNU applies the chained fixups itself; nothing slides */
 		if (img.slide) { logs("xnu: a kernel collection must not slide"); return -22; }
@@ -2386,6 +2545,12 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 			caps |= LINUX64_EL0_CAP_XO_COMPAT;
 		*(unsigned int *)a_el0_caps = caps;
 	}
+	if (soft_pac) {
+		if (!a_el0_caps || (a_el0_caps & 3) ||
+		    !va_in_loaded_segs_prot(&img, a_el0_caps, 4, 3))
+			return -8;
+		*(unsigned int *)a_el0_caps = LINUX64_EL0_CAP_SOFT_PAC;
+	}
 	*(u64_t *)a_hook = (u64_t)(el0_mode ? xnu_world_upcall_el0 : xnu_world_upcall);
 	*(u64_t *)a_slide = img.slide;
 
@@ -2441,7 +2606,7 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 		}
 		xnu_kfault_recover = (void *)a_kfr;
 	}
-	if (!el0_mode && xnu_kfault) {
+	if (!el0_mode && (xnu_kfault || soft_pac)) {
 		/*
 		 * XNU's kernel takes page faults all the time (vm_fault on its kernel map). Where the host cannot hand them
 		 * over (fki's probe on Linux's fault path did not register on this kernel) the first one is a Linux oops with
@@ -2453,6 +2618,17 @@ static int enter_arm_init(struct boot_args_v2 *ba)
 			fki_thread_stop(monitor); monitor = 0;
 			fki_thread_stop(fb_thread); fb_thread = 0;
 			return ferr;
+		}
+		if (soft_pac) {
+			ferr = rewrite_kernel_pac(&img);
+			if (ferr) {
+				logkv("xnu: kernel collection PAC rewrite failed, err", (u64_t)ferr);
+				fki_fault_unregister();
+				fki_thread_stop(monitor); monitor = 0;
+				fki_thread_stop(fb_thread); fb_thread = 0;
+				return ferr;
+			}
+			logs("xnu: kernel collection PAC instructions rewritten");
 		}
 		logs("xnu: kernel faults on XNU addresses go to XNU's vm_fault");
 	}

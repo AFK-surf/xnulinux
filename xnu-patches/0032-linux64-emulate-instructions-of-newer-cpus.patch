@@ -1,0 +1,100 @@
+From: xnulinux
+Subject: [PATCH] linux64: emulate the user's instructions of newer CPUs
+
+macOS is built for the M1. On an ARMv8.2 CPU its SHA3, SHA512, FCMA, FHM, FJCVTZS, FRINTTS and FLAGM instructions are
+undefined: linux64/linux64_isa_emulate.h does what they do. The registers under the saved state's hash are written with
+their setters, which renew it.
+---
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1,6 +1,7 @@
+ #include <kern/boot_progress.h>
+ #include <linux64/linux64.h>
+ #include <linux64/linux64_pac_identity.h>
++#include <linux64/linux64_isa_emulate.h>
+ #include <mach/shared_region.h>
+ /*
+  * Copyright (c) 2012-2023 Apple Inc. All rights reserved.
+@@ -1204,15 +1205,17 @@
+ 	return reg == 29 ? ss->fp : reg == 30 ? ss->lr : (sp ? ss->sp : 0);
+ }
+ 
++/* x16, x17 and lr are under the saved state's hash (HAS_APPLE_PAC): their setters renew it. */
+ static void
+-virt_compat_set_xreg(arm_saved_state64_t *ss, unsigned reg, uint64_t value, bool sp)
++virt_compat_set_xreg(arm_saved_state_t *state, unsigned reg, uint64_t value, bool sp)
+ {
++	arm_saved_state64_t *ss = saved_state64(state);
+ 	if (reg < 29) {
+-		ss->x[reg] = value;
++		set_user_saved_state_reg(state, reg, value);
+ 	} else if (reg == 29) {
+ 		ss->fp = value;
+ 	} else if (reg == 30) {
+-		ss->lr = value;
++		set_user_saved_state_lr(state, value);
+ 	} else if (sp) {
+ 		ss->sp = value;
+ 	}
+@@ -1313,7 +1316,7 @@
+ 	arm_saved_state64_t *ss = saved_state64(state);
+ 	/* CFINV, XAFLAG, AXFLAG */
+ 	if (instr == 0xD500401F) {
+-		ss->cpsr ^= PSR64_C;
++		set_saved_state_cpsr(state, ss->cpsr ^ PSR64_C);
+ 	} else if (instr == 0xD500403F) {
+ 		uint32_t n = ss->cpsr & PSR64_N, z = ss->cpsr & PSR64_Z, c = ss->cpsr & PSR64_C, v = ss->cpsr & PSR64_V;
+ 		uint32_t nn = (!c && !z) ? PSR64_N : 0;
+@@ -1321,12 +1324,12 @@
+ 		uint32_t nc = (c || z) ? PSR64_C : 0;
+ 		uint32_t nv = (!c && z) ? PSR64_V : 0;
+ 		(void)n; (void)v;
+-		ss->cpsr = (ss->cpsr & ~(PSR64_N | PSR64_Z | PSR64_C | PSR64_V)) | nn | nz | nc | nv;
++		set_saved_state_cpsr(state, (ss->cpsr & ~(PSR64_N | PSR64_Z | PSR64_C | PSR64_V)) | nn | nz | nc | nv);
+ 	} else if (instr == 0xD500405F) {
+ 		uint32_t z = ss->cpsr & PSR64_Z, c = ss->cpsr & PSR64_C, v = ss->cpsr & PSR64_V;
+ 		uint32_t nz = (z || v) ? PSR64_Z : 0;
+ 		uint32_t nc = (c && !v) ? PSR64_C : 0;
+-		ss->cpsr = (ss->cpsr & ~(PSR64_N | PSR64_Z | PSR64_C | PSR64_V)) | nz | nc;
++		set_saved_state_cpsr(state, (ss->cpsr & ~(PSR64_N | PSR64_Z | PSR64_C | PSR64_V)) | nz | nc);
+ 	} else if ((instr & 0xFF200400) == 0xF8200400) {
+ 		/* LDRAA/LDRAB out of the LDR/LDUR offset range */
+ 		int32_t off = (int32_t)(((instr >> 12) & 0x1FF) | ((instr >> 13) & 0x200));
+@@ -1337,9 +1340,9 @@
+ 			return false;
+ 		}
+ 		if (instr & 0x800) {
+-			virt_compat_set_xreg(ss, rn, address, true);
++			virt_compat_set_xreg(state, rn, address, true);
+ 		}
+-		virt_compat_set_xreg(ss, rt, value, false);
++		virt_compat_set_xreg(state, rt, value, false);
+ 	} else if ((instr & 0x3F200C00) == 0x19000000) {
+ 		/* LDAPUR, STLUR with an offset: a plain access between barriers */
+ 		unsigned size = 1u << (instr >> 30), opc = (instr >> 22) & 3;
+@@ -1363,11 +1366,23 @@
+ 					value &= 0xFFFFFFFFull;
+ 				}
+ 			}
+-			virt_compat_set_xreg(ss, rt, value, false);
++			virt_compat_set_xreg(state, rt, value, false);
+ 		}
+ 		__builtin_arm_dmb(DMB_ISH);
+ 	} else {
+-		return false;
++		arm_neon_saved_state64_t *ns = neon_state64(current_thread()->machine.uNeon);
++		struct linux64_isa_state isa = {
++			.v = (uint64_t (*)[2])&ns->v.q[0], .xn = virt_compat_xreg(ss, (instr >> 5) & 31, false),
++			.nzcv = ss->cpsr, .fpcr = ns->fpcr, .fpsr = ns->fpsr,
++		};
++		if (!linux64_isa_emulate(&isa, instr)) {
++			return false;
++		}
++		ns->fpsr = isa.fpsr;
++		set_saved_state_cpsr(state, (ss->cpsr & 0x0fffffffU) | (isa.nzcv & 0xf0000000U));
++		if (isa.sets_xd) {
++			virt_compat_set_xreg(state, instr & 31, isa.xd, false);
++		}
+ 	}
+ 	add_saved_state_pc(state, 4);
+ 	return true;

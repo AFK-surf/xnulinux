@@ -53,7 +53,7 @@ mirror "$P"/corecrypto/kernel $T/osfmk/xnulinux_crypto
 # the measuring link, without slots (k27/segaddrs.sh is this script's output): slots left from an earlier kernel can be too
 # small for this one, and ld stops on them. The measured kernel is moved aside, where nothing packages it
 : > k27/segaddrs.sh
-t=$SECONDS; JOBS=12 bash k27/build-kernel27.sh 2>&1 | tail -15; echo "kernel: $((SECONDS - t)) s"
+t=$SECONDS; JOBS=${JOBS:-12} bash k27/build-kernel27.sh 2>&1 | tail -15; echo "kernel: $((SECONDS - t)) s"
 mv out/k27/kernel-k27.macho out/k27/kernel-measure.macho
 sudo mkdir -p /lib/firmware/xnu	# where xnu.ko takes the kernel and the collection from: a new host has none
 # the kernel's slots in the collection, from layout.json and the measured kernel's sizes; with the kernelcache the script
@@ -64,7 +64,7 @@ python3 "$POC"/scripts/free-kc/kernel-slots.py "$POC"/scripts/free-kc/layout.jso
 rm out/k27/kernel-measure.macho
 [ -s k27/segaddrs.sh ] || { echo "k27/segaddrs.sh: kernel-slots.py wrote no slots" >&2; exit 1; }
 echo "linking the kernel at its slots"
-JOBS=12 bash k27/build-kernel27.sh 2>&1 | tail -3
+JOBS=${JOBS:-12} bash k27/build-kernel27.sh 2>&1 | tail -3
 # xnulinux's own kexts (kexts/*/NAME.json + NAME.cpp), built against the k27 kernel's objects. With or without Apple's
 # kernelcache: the collection without Apple's kexts (scripts/free-kc/build.sh) links XnuCPU, XnuDisk, XnuDrm, XnuChan and
 # XnuShm too, and compiles its kexts against build/netinc; with the kernelcache they are linked into the collection below
