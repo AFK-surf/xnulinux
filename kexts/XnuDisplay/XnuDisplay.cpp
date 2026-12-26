@@ -46,8 +46,8 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);   // machine_routines.
 
 // macOS 27.3's offsets (26C62). The addresses in these comments are those of the 26.5 collection where each was first found; k27/TODO.md
 // names the same instruction of the same function in 27's. 27.3's IOMobileFramebuffer is 0x5c0 bytes larger than 27.2's (after
-// kHardwareStarted), which moves every field of IOMobileFramebufferLegacy by that, and IOMFBSwapIORequest has 160 bytes more before
-// kSwapInfoA, 392 before kSwapMainSurface and 656 before kSwapNext.
+// kHardwareStarted), which moves every field of IOMobileFramebufferLegacy by that (kSwapInfoHeld by 8 more), and IOMFBSwapIORequest
+// has 160 bytes more before kSwapRequestedTime, 392 before kSwapMainSurface and 656 before kSwapNext.
 // IOMobileFramebufferLegacy (instance 0x23a0)
 static constexpr size_t kCurrentSwap = 8192;       // the swap being programmed (swap_begin_gated 0x...dba5c, clean_queue_gated)
 static constexpr size_t kSwapQueueFirst = 8200;    // TAILQ head of the pending swaps
@@ -59,8 +59,7 @@ static constexpr size_t kAPIPowerState = 8656;     // u32: setAPIPowerState's st
 static constexpr size_t kHardwarePowered = 8660;   // u32: the display is powered ("PowerStates-Cntr" in swap_wait_gated's report); with
                                                    // kHardwareStarted set, swap_wait fails kIOReturnOffline while it is 0 (0x...2d1e4)
 static constexpr size_t kSwapWaitID = 8636;      // u32: the swap swap_wait is on (swap_wait_gated)
-static constexpr size_t kSwapInfoHeld = 9106;      // u16: swap info notifications are held (notify_swap_done_gated 0x...d9430)
-static constexpr size_t kSwapInfoTime = 264;       // the swap info's time (notify_swap_done_gated 0x...d93f0)
+static constexpr size_t kSwapInfoHeld = 9114;      // u16: swap info notifications are held (notify_swap_done_gated 0x...d9430)
 // IOMobileFramebuffer (instance 144): set before power management in AppleParavirtDisplay's start_hardware block (0x...d8e90)
 static constexpr size_t kHardwareStarted = 140;
 // IOMFBSwapIORequest
@@ -68,8 +67,8 @@ static constexpr size_t kSwapLayers = 1144;         // bit i: layer i changes, t
 static constexpr size_t kSwapSourceRects = 16;     // layer i's {x, y, width, height} in its surface at + 16 * i, 24.8 fixed point
 static constexpr size_t kSwapTargetRects = 80;     // and on the display
 static constexpr size_t kSwapDropReasons = 1164;    // programmed when nothing but bit 3 is set, else dropped (swap_begin_gated 0x...dbac0)
-static constexpr size_t kSwapInfoA = 1072;         // swap info words 3 and 4 (notify_swap_done_gated 0x...d93f4)
-static constexpr size_t kSwapInfoB = 1136;
+static constexpr size_t kSwapRequestedTime = 1072; // u64: swap info word 2 (notify_swap_done_gated 0x...d93f4)
+static constexpr size_t kSwapFlags = 1136;         // u32: swap info word 3
 static constexpr size_t kSwapMainSurface = 3336;   // layer i's surface at + 8 * i
 static constexpr unsigned kSwapLayerCount = 4;
 static constexpr size_t kSwapSerial = 1140;     // u32: the swap's ID (swap_queue)
@@ -206,6 +205,7 @@ public:
     IOReturn swap_set_color_matrix(IOMFBColorFixedMatrix *, IOMFBColorMatrixFunction, unsigned int) override;
     IOReturn set_notify_tag_mask_gated(IOMFB_NotificationType, IOMFBNotifyRequest *, unsigned int) override;
     IOReturn supported_frame_info(unsigned int, unsigned int *, char (*)[64], unsigned int *) override;
+    bool finfo_support_io_shared_queue() override {return false;}   // do_swap_info_notify_gated sends messages
     IOReturn factory_portal(void *, task *) override;
     IOReturn executeFactoryConfigurations_gated() override;
     IOReturn set_frame_info_notification_state_gated(IOMFBNotifyRequest *, bool) override;
@@ -217,8 +217,7 @@ public:
     IOReturn set_parameter(IOMFBParameterName, const unsigned long long *, unsigned int) override;
 
 private:
-    // The refresh rate of the timing published (boot-arg droidvm-display-hz, 30 to 240): the app's window shows 120 Hz (its gpu-0
-    // screen's refresh rate).
+    // The refresh rate of the timing published (boot-arg droidvm-display-hz, 30 to 1000): default 120 Hz.
     uint32_t fRefreshHz;
     // 114 dpi times the mode's density: WindowServer starts a mode of density 2 at 2x
     uint32_t widthMM() const {return static_cast<uint32_t>(fVideo.v_width * 286 / (1280 * fDensity));}
@@ -397,6 +396,7 @@ private:
     IOSurface *fShown;
     unsigned fRefreshLeft;
     unsigned fSwapInfoRead, fSwapInfoWrite;
+    uint64_t fLastSwapTime, fLastCopyTime;
 };
 // IOKit allocates a class's objects in one block of at most 16 KB, and 27.3's IOMobileFramebufferLegacy alone is 9 KB
 static_assert(sizeof(XnuDisplay) <= 16384, "XnuDisplay is larger than an IOKit object may be: allocate its tables apart");
@@ -425,7 +425,7 @@ bool XnuDisplay::start(IOService *provider)
     PE_parse_boot_argn("droidvm-display-hz", &fRefreshHz, sizeof(fRefreshHz));
     fSeedFence = 1;
     PE_parse_boot_argn("xnudisplay-fence", &fSeedFence, sizeof(fSeedFence));
-    if (fRefreshHz < 30 || fRefreshHz > 240)
+    if (fRefreshHz < 30 || fRefreshHz > 1000)
         fRefreshHz = 120;
     if (getPlatform()->getConsoleInfo(&fVideo) != kIOReturnSuccess || !fVideo.v_baseAddr || fVideo.v_depth != 32) {
         IOLog("XnuDisplay: no 32-bit boot framebuffer (base %#lx depth %lu)\n", fVideo.v_baseAddr, fVideo.v_depth);
@@ -866,6 +866,8 @@ IOReturn XnuDisplay::swap_begin_gated()
         // flush the surface on screen once a second, a single command when the host scans it out.
         requestCopy(fShown, true);
     }
+    if (fFrames != frames)
+        fLastSwapTime = mach_absolute_time();
     if (at<IOMFBSwapIORequest *>(this, kSwapQueueFirst))
         fStalled++;
     if (++fTicks % (10 * fRefreshHz) == 0 && fSubmitted + fFrames + fDropped + fStalled != fReported) {   // about every 10 s while swaps arrive
@@ -905,10 +907,18 @@ IOReturn XnuDisplay::swap_begin_gated()
         fWakeLate = fWakeMaxNs = fVBLLate = fVBLLateMaxNs = 0;
         fCopies = fCopyNs = fCopyMaxNs = fPrepareNs = fReadNs = fConvertNs = fWriteNs = 0;
     }
+    uint32_t intervalUs = 1000000 / fRefreshHz;
+    if (fRefreshHz > 120 && fFrames == frames && !fRefreshLeft && !fReplugDue) {
+        uint64_t idleNs = 0;
+        if (fLastSwapTime)
+            absolutetime_to_nanoseconds(mach_absolute_time() - fLastSwapTime, &idleNs);
+        if (!fLastSwapTime || idleNs > 250000000ULL)
+            intervalUs = 16666;
+    }
     uint64_t period;
-    nanoseconds_to_absolutetime(1000000000ULL / fRefreshHz, &period);
+    nanoseconds_to_absolutetime(static_cast<uint64_t>(intervalUs) * 1000ULL, &period);
     fVBLDue = mach_absolute_time() + period;
-    return fVBL->setTimeoutUS(1000000 / fRefreshHz);
+    return fVBL->setTimeoutUS(intervalUs);
 }
 
 // CoreAnimation asks swap_wait, without blocking, whether its last swaps are done before it composes the next frame
@@ -1262,11 +1272,19 @@ void XnuDisplay::copyLoop()
                 fGpuLate++;
         }
         const bool composite = under.surface && composites(surface, under);
-        if ((refresh ? !framePending(surface) : awaitFrame(surface)) &&
+        bool skipCpuCopy = false;
+        if (!composite && !fGpu.ready() && !fPresenter && !refresh && fLastCopyTime) {
+            uint64_t sinceCopyNs = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time() - fLastCopyTime, &sinceCopyNs);
+            if (sinceCopyNs < 16000000ULL)
+                skipCpuCopy = true;
+        }
+        if (!skipCpuCopy && (refresh ? !framePending(surface) : awaitFrame(surface)) &&
             (composite || (!scanOut(surface) && !(fPresenter && publish(surface))))) {
             publishScanout(true);
             copySurface(surface, refresh, composite ? &under : nullptr);
             publishScanout(false);
+            fLastCopyTime = mach_absolute_time();
         }
         reinterpret_cast<OSObject *>(surface)->release();
         if (under.surface)
@@ -1290,7 +1308,7 @@ bool XnuDisplay::framePending(IOSurface *surface)
     return pending;
 }
 
-// Wait until the frame of a swap is in its surface. False: a newer swap came first, this one is not shown.
+// Wait until the frame of a swap is in its surface. False: it did not come, and there is a newer swap to show.
 bool XnuDisplay::awaitFrame(IOSurface *surface)
 {
     // The surface itself says whether it carries the value, at every swap: a surface of a new WindowServer can come with
@@ -1306,14 +1324,19 @@ bool XnuDisplay::awaitFrame(IOSurface *surface)
         return true;
     const uint64_t begin = mach_absolute_time();
     uint64_t ns = 0;
-    bool pending = true, newer = false;
+    bool pending = true;
     IOLockLock(fCopyLock);
-    while (!fCopyStop && (pending = framePending(surface)) && !(newer = fCopyNext && !fCopyRefresh) && ns < 100000000) {
+    // Also when a newer swap has come: the device draws frames in order, two at most at a time, so this one is finished first,
+    // and leaving each for the next one would never show an animation whose frames take longer than the time between them. A
+    // frame drawn on the CPU can take a tenth of a second, and seconds when a shader has to be compiled. After 10 s its process
+    // is gone or stuck.
+    while (!fCopyStop && (pending = framePending(surface)) && ns < 10000000000ULL) {
         AbsoluteTime deadline;
-        clock_interval_to_deadline(250, kMicrosecondScale, &deadline);
+        clock_interval_to_deadline(ns < 10000000 ? 250 : 2000, kMicrosecondScale, &deadline);
         IOLockSleepDeadline(fCopyLock, &fCopyNext, deadline, THREAD_UNINT);
         absolutetime_to_nanoseconds(mach_absolute_time() - begin, &ns);
     }
+    const bool newer = fCopyNext && !fCopyRefresh;
     IOLockUnlock(fCopyLock);
     absolutetime_to_nanoseconds(mach_absolute_time() - begin, &ns);
     fSeedWaits++;
@@ -1898,7 +1921,8 @@ bool XnuDisplay::createDisplayAttributes()
     at<uint32_t>(timingData, 48) = 14;
     at<uint32_t>(timingData, 52) = 3;
     at<uint32_t>(timingData, 56) = fRefreshHz << 16;
-    at<uint32_t>(timingData, 68) = hTotal * vTotal * fRefreshHz;   // pixel clock in Hz
+    uint64_t pixclk = static_cast<uint64_t>(hTotal) * vTotal * fRefreshHz;
+    at<uint32_t>(timingData, 68) = pixclk > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(pixclk);   // pixel clock in Hz
     OSObject *timing = ioavTimingWithData(timingData, 2, 4);
     const char *failed = "allocating the dictionaries or IOAV's color and timing elements";
     do {
@@ -2035,7 +2059,19 @@ IOReturn XnuDisplay::set_notify_tag_mask_gated(IOMFB_NotificationType type, IOMF
     at<uint32_t>(request, kNotifyMask) = mask;
     return kIOReturnSuccess;
 }
-IOReturn XnuDisplay::supported_frame_info(unsigned int, unsigned int *, char (*)[64], unsigned int *) {return kIOReturnUnsupported;}
+// Swap-info names from AppleParavirtDisplay. Exposing presentation times lets CoreAnimation extrapolate refreshes;
+// without them, a slow frame stalls WindowServer waiting on a past refresh until input arrives.
+IOReturn XnuDisplay::supported_frame_info(unsigned int index, unsigned int *count, char (*name)[64], unsigned int *transport)
+{
+    static const char *const names[] = {"Presentation_time", "Presentation_delta", "Requested_presentation", "Flags", "CA_mode"};
+    static_assert(sizeof(names) / sizeof(*names) == sizeof(SwapInfo::words) / sizeof(uint64_t), "a name per swap info word");
+    *count = sizeof(names) / sizeof(*names);
+    *transport = 0;   // as finfo_support_io_shared_queue
+    if (index >= *count)
+        return kIOReturnBadArgument;
+    strlcpy(*name, names[index], sizeof(*name));
+    return kIOReturnSuccess;
+}
 IOReturn XnuDisplay::factory_portal(void *, task *) {return kIOReturnUnsupported;}
 IOReturn XnuDisplay::executeFactoryConfigurations_gated() {return kIOReturnUnsupported;}
 IOReturn XnuDisplay::set_frame_info_notification_state_gated(IOMFBNotifyRequest *, bool) {return kIOReturnSuccess;}
@@ -2048,7 +2084,7 @@ IOReturn XnuDisplay::notify_swap_done_gated(unsigned int swapID, ::SwapInfoBlob 
     if (at<uint32_t>(swap, kSwapDropReasons))
         return kIOReturnUnsupported;
     SwapInfo *info = &fSwapInfo[fSwapInfoWrite];
-    *info = {swapID, {at<uint64_t>(this, kSwapInfoTime), 0, at<uint64_t>(swap, kSwapInfoA), at<uint32_t>(swap, kSwapInfoB), 0}};
+    *info = {swapID, {mach_absolute_time(), 0, at<uint64_t>(swap, kSwapRequestedTime), at<uint32_t>(swap, kSwapFlags), 0}};
     if (at<uint16_t>(this, kSwapInfoHeld)) {
         fSwapInfoWrite = (fSwapInfoWrite + 1) % kSwapInfoRing;
         return kIOReturnSuccess;
