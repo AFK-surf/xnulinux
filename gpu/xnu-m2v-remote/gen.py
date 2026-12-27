@@ -116,20 +116,20 @@ for ret, name, params in protos:
     for i, (k, base, n) in enumerate(kinds):
         # a null handle after the first is the caller's (it unbinds, or the bridge says what is wrong with it); an id
         # that names nothing is not
-        if k == 'h': s.append(f'    uint64_t i{i} = sv_u64(&m); {base} *a{i} = sv_obj(i{i}); if (!a{i}{" && i%d" % i if i else ""}) {{ sv_null(h.op, {i}); {"sv_set(nid, 0); " if isnew else ""}{"sv_answer_u64(h.req, 0); " if sync else ""}break; }}'); args.append(f'a{i}')
+        if k == 'h': s.append(f'    uint64_t i{i} = sv_u64(&m); {base} *a{i} = sv_obj(i{i}, K_{base}); if (!a{i}{" && i%d" % i if i else ""}) {{ sv_null(h.op, {i}); {"sv_set(nid, 0, 0); " if isnew else ""}{"sv_answer_u64(h.req, 0); " if sync else ""}break; }}'); args.append(f'a{i}')
         elif k == 'b': s.append(f'    {base} *a{i} = sv_blob(&m, sizeof({base}));'); args.append(f'a{i}')
         elif k == 'z': s.append(f'    const char *a{i} = sv_str(&m);'); args.append(f'a{i}')
         elif base in ('float', 'double'): s.append(f'    double a{i} = sv_f64(&m);'); args.append(f'({base})a{i}')
         else: s.append(f'    uint64_t a{i} = sv_u64(&m);'); args.append(f'({base})a{i}')
     call = f'{name}({", ".join(args)})'
-    s.append(f'    if (sv_bad) {{ sv_short(h.op); {"sv_set(nid, 0); " if isnew else ""}{"sv_answer_u64(h.req, 0); " if sync else ""}break; }}')
+    s.append(f'    if (sv_bad) {{ sv_short(h.op); {"sv_set(nid, 0, 0); " if isnew else ""}{"sv_answer_u64(h.req, 0); " if sync else ""}break; }}')
     if isnew:
-        s.append(f'    void *o = {call}; sv_set(nid, o); if (!o) sv_fail(h.op);')
+        s.append(f'    void *o = {call}; sv_set(nid, o, K_{rbase}); if (!o) sv_fail(h.op);')
         if sync: s.append('    sv_answer_u64(h.req, o != 0);')
     elif sync: s.append(f'    sv_answer_u64(h.req, (uint64_t){call});')
     elif ret == 'bool': s.append(f'    if (!{call}) sv_fail(h.op);')
     else: s.append(f'    {call};')
-    if release or end: s.append('    sv_set(i0, 0);')
+    if release or end: s.append('    sv_set(i0, 0, 0);')
     s.append('    break; }')
     sv.append('\n'.join(s))
 open('gen_ops.h', 'w').write('enum {\n    OP_NONE,\n' + ''.join(f'    OP_{n},\n' for n in ops) + '    OP_BUFFER_WRITE, OP_BUFFER_READ, OP_GET_BYTES_CHANGED, OP_COUNT\n};\n' +
@@ -138,9 +138,10 @@ open('gen_ops.h', 'w').write('enum {\n    OP_NONE,\n' + ''.join(f'    OP_{n},\n'
 open('gen_client.inc', 'w').write('\n'.join(cl) + '\n')
 open('gen_server.inc', 'w').write('\n'.join(sv) + '\n')
 # The library that is either: every function goes to the real libxnu_m2v beside it or to the remote one (switch.c).
-ren, sw = [], []
+ren, sw, stub = [], [], []
 for ret, name, params in protos:
     ret = ' '.join(ret.split()); params = ' '.join(params.split())
+    stub.append(f'__attribute__((weak)) {ret} {name}({params or "void"}) {{ {"" if ret == "void" else "return 0; "}}}')
     ps = [] if params in ('', 'void') else [parse_param(p) for p in params.split(',')]
     args = ', '.join(n for _, n, _ in ps)
     ptr = f'{ret} (*{name})({params or "void"})'
@@ -149,4 +150,6 @@ for ret, name, params in protos:
 open('gen_rename.h', 'w').write('\n'.join(ren) + '\n')
 open('gen_switch.inc', 'w').write('static struct {\n' + ''.join(f'    {p};\n' for p, _, _ in sw) + '} xs_local;\nstatic int xs_remote(void);\nstatic char xs_none_error[1200];\n' +
     '\n'.join(b for _, b, _ in sw) + '\nstatic const char *const xs_names[] = { ' + ', '.join(f'"{n}"' for _, _, n in sw) + ' };\n')
+# The bridge with nothing behind it, for a test of the server alone (t5.c): the functions the test has take these ones' place.
+open('gen_stub.c', 'w').write('#include "xnu_m2v.h"\n' + '\n'.join(stub) + '\n')
 print(len(ops), 'functions,', len(cl), 'generated,', len(manual), 'by hand:', ' '.join(m[5:] for m in manual))

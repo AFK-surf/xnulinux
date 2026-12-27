@@ -37,6 +37,8 @@ gets no Metal device (and the reason from `xm2v_last_error`); it never turns to 
   `t3.c`: what a caller may do that is easy to get wrong here (a status asked before the wait, part of a texture's
   rows, a compressed texture's blocks, a null handle to unbind, the renderer dying); the real library passes it too.
   `mt.m`: a triangle through Metal in the hosted system (with `gpu/xnu-cpu-metal/test/tri.metal`'s library).
+- `t4.c`, `t5.c`: the other end sends what is not the protocol, to the library (`t4`) and to the server (`t5`, over a
+  stand-in for the bridge). `./build.sh check` builds and runs both; it needs no bridge and no renderer.
 
 ## Build
 
@@ -59,8 +61,9 @@ On the Linux host: `GPU=remote GPU_REMOTE=GPU_HOST:7001 scripts/xnulinux-boot.sh
 
 There is no authentication and no encryption. Whoever can connect to `xm2v-server` uses the machine's GPU, and the
 calls carry what is on the screen (window contents, the frames read back) in the clear. The server checks that a
-message holds what it says before it acts on it, but it is not hardened against a hostile client. Give it an address
-of a private network between the two machines, never a public one.
+message holds what it says and that an id names an object of the type the call takes before it acts on it, and the
+library checks an answer's length, but neither is hardened against a hostile other end. Give the server an address of
+a private network between the two machines, never a public one.
 
 ## Measured (c4a-standard-4 hosting, g2-standard-8 with an NVIDIA L4 in the same zone, 0.4 ms apart)
 
