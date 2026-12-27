@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# gpu/xnu-m2v-remote on Linux: the library and the relay build, and neither end follows a message that is not the
+# protocol out of its own memory (t4: the library; t5: the server, over a stand-in for the bridge).
+name: xnu-m2v-remote
+on:
+  push:
+    paths: [.github/workflows/xnu-m2v-remote.yml, gpu/xnu-m2v-remote/**, gpu/xnu-cpu-metal/src/xnu-m2v-bridge/include/**, gpu/xnu-drm/xnudrm_proto.h]
+  pull_request:
+    paths: [.github/workflows/xnu-m2v-remote.yml, gpu/xnu-m2v-remote/**, gpu/xnu-cpu-metal/src/xnu-m2v-bridge/include/**, gpu/xnu-drm/xnudrm_proto.h]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: The library and the relay
+        run: |
+          gpu/xnu-m2v-remote/build.sh client
+          gpu/xnu-m2v-remote/build.sh relay
+      - name: What is not the protocol
+        run: gpu/xnu-m2v-remote/build.sh check

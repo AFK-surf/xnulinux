@@ -1,6 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-2.0-or-later
 # On Linux: build.sh server (beside the real libxnu_m2v.so: B, the bridge's crate) | client (the library and its test) | relay
+# | check (t4 and t5: neither end follows what is not the protocol out of its memory; needs no bridge and no renderer)
 set -e
 cd "$(dirname "$0")"
 python3 gen.py >/dev/null
@@ -17,5 +18,9 @@ client)
   gcc $W t3.c -L. -lxnu_m2v_remote -Wl,-rpath,'$ORIGIN' -o t3-remote ;;
 relay)
   gcc $W relay.c -o xm2v-relay ;;
-*) echo "usage: $0 server|client|relay" >&2; exit 2 ;;
+check)
+  S="-fsanitize=address,undefined -fno-sanitize-recover=all"
+  gcc $W $S client.c t4.c -lpthread -o t4 && ./t4
+  gcc $W $S t5.c gen_stub.c -lpthread -o t5 && ./t5 ;;
+*) echo "usage: $0 server|client|relay|check" >&2; exit 2 ;;
 esac

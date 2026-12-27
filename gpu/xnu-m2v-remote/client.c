@@ -209,7 +209,9 @@ static void *xr_reader(void *unused) {
     for (;;) {
         struct xr_ans a;
         if (!xr_read(&a, sizeof a)) break;
-        uint8_t *d = malloc(a.len + 8);
+        // the length is the renderer's word: one no memory holds, or a notification without its token and value, ends it
+        uint8_t *d = a.len > SIZE_MAX - 8 || (a.req == XR_CALLBACK && a.len < 16) ? 0 : malloc(a.len + 8);
+        if (!d) { char what[64]; snprintf(what, sizeof what, "an answer of %llu bytes", (unsigned long long)a.len); errno = EPROTO; xr_die(what); return 0; }
         if (!xr_read(d, a.len)) break;
         pthread_mutex_lock(&rp_mu);
         if (a.req == XR_CALLBACK) {
