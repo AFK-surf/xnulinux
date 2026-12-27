@@ -12,12 +12,15 @@ memory the two share. No packet and no kernel is between them.
 
 ## Setting it up
 
-In the hosted system (with its command line developer tools), build the device, put it where coreaudiod looks for
-plug-ins and start coreaudiod again:
+In the hosted system (with its command line developer tools), build the device and install it:
 
     tools/hosted/xnu-sound/build-darwin.sh
-    sudo cp -R tools/hosted/xnu-sound/XnuAudio.driver /Library/Audio/Plug-Ins/HAL/
-    sudo launchctl kickstart -k system/com.apple.audio.coreaudiod
+    sudo tools/hosted/xnu-sound/install-darwin.sh
+
+`install-darwin.sh` puts the device where coreaudiod looks for plug-ins and enables coreaudiod and audiomxd, which a
+disk from `scripts/mk-macvm-disk.sh` has disabled: it has no sound device. Safari shows no video without the two and
+a device (YouTube's player says "An error occurred"). bluetoothd stays disabled, so a job of the script's holds the
+name of its sound service, which coreaudiod otherwise asks launchd for without end.
 
 On the host, with the hosted system running, pipe the player into any program that plays raw frames, PipeWire's here:
 

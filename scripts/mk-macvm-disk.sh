@@ -62,6 +62,7 @@ for dst in sys.argv[2:]:
 PY
 GPU=${GPU:-$PWD/gpu/xnu-cpu-metal/dist/XnuCpuMetal.bundle}
 # bluetoothd: no Bluetooth controller; it fails to boot the chip and exits, and launchd starts it again every few seconds
+# audiomxd, coreaudiod: no sound device; tools/hosted/xnu-sound/install-darwin.sh adds one and enables them (docs/sound.md)
 DISABLE="com.apple.watchdogd com.apple.iomfb_bics_daemon com.apple.audiomxd com.apple.audio.coreaudiod com.apple.PerfPowerServices
  com.apple.PerfPowerServicesExtended com.apple.oahd com.apple.oahd-root-helper com.apple.bluetoothd ${DISABLE:-}"
 # Runs only when the run has failed (a run that succeeds takes the trap off first), so the exit status is not 0 already.
