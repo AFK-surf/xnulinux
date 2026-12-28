@@ -1,0 +1,227 @@
+diff -ruN orig/crates/metal2vulkan-runtime/src/shader_cache/mod.rs new/crates/metal2vulkan-runtime/src/shader_cache/mod.rs
+--- a/crates/metal2vulkan-runtime/src/shader_cache/mod.rs	2026-12-28 15:24:03.449562463 +0800
++++ b/crates/metal2vulkan-runtime/src/shader_cache/mod.rs	2026-12-28 15:24:03.452562553 +0800
+@@ -124,6 +124,12 @@
+     /// process whose sandbox leaves it no directory that takes a write, where a device with a
+     /// directory cannot be made at all. `false` by default.
+     pub in_memory: bool,
++    /// Optional read-only shared base cache directory consulted on misses in [`directory`](Self::directory).
++    /// Entries found here are never modified or evicted.
++    pub base_directory: Option<PathBuf>,
++    /// Disable background sweep/eviction scans on [`directory`](Self::directory) when an external
++    /// janitor manages shared cache capacity across many worker processes.
++    pub no_evict: bool,
+ }
+ 
+ impl Default for ShaderCacheOptions {
+@@ -133,6 +139,8 @@
+             capacity: DEFAULT_CAPACITY,
+             memory_capacity: DEFAULT_MEMORY_CAPACITY,
+             in_memory: false,
++            base_directory: None,
++            no_evict: false,
+         }
+     }
+ }
+@@ -388,7 +396,8 @@
+         }
+         if options.in_memory {
+             return Ok(CacheSetup {
+-                directory: Directory::none(this_build(), options.capacity),
++                directory: Directory::none(this_build(), options.capacity)
++                    .with_shared(options.base_directory.clone(), options.no_evict),
+                 memory_capacity: options.memory_capacity,
+             });
+         }
+@@ -397,7 +406,9 @@
+             None => default_directory().map_err(Error::ShaderCache)?,
+         };
+         let directory =
+-            Directory::open(root, this_build(), options.capacity).map_err(|failed| {
++            Directory::open(root, this_build(), options.capacity)
++                .map(|d| d.with_shared(options.base_directory.clone(), options.no_evict))
++                .map_err(|failed| {
+                 Error::ShaderCache(ShaderCacheError::new(
+                     Some(failed.path),
+                     failed.error.kind(),
+diff -ruN orig/crates/metal2vulkan-runtime/src/shader_cache/store.rs new/crates/metal2vulkan-runtime/src/shader_cache/store.rs
+--- a/crates/metal2vulkan-runtime/src/shader_cache/store.rs	2026-12-28 15:24:03.449562463 +0800
++++ b/crates/metal2vulkan-runtime/src/shader_cache/store.rs	2026-12-28 15:24:03.453562584 +0800
+@@ -85,6 +85,10 @@
+     capacity: u64,
+     /// There is a directory; `false` for [`Directory::none`], whose `root` is empty.
+     kept: bool,
++    /// Optional read-only base cache root consulted on misses.
++    base_root: Option<PathBuf>,
++    /// Skip background sweep/evict scans when true.
++    no_evict: bool,
+ }
+ 
+ impl Directory {
+@@ -96,6 +100,8 @@
+             build,
+             capacity,
+             kept: false,
++            base_root: None,
++            no_evict: false,
+         }
+     }
+ 
+@@ -108,6 +114,8 @@
+             build,
+             capacity,
+             kept: true,
++            base_root: None,
++            no_evict: false,
+         };
+         let failed = |path: &Path| {
+             let path = path.to_path_buf();
+@@ -168,6 +176,22 @@
+     fn chunks(&self) -> Chunks {
+         Chunks::of(&self.root)
+     }
++
++    pub(crate) fn with_shared(mut self, base_root: Option<PathBuf>, no_evict: bool) -> Self {
++        self.base_root = base_root;
++        self.no_evict = no_evict;
++        self
++    }
++
++    fn base_path(&self, path: &Path) -> Option<PathBuf> {
++        let base = self.base_root.as_ref()?;
++        let rel = if self.kept {
++            path.strip_prefix(&self.root).ok()?
++        } else {
++            path
++        };
++        Some(base.join(rel))
++    }
+ }
+ 
+ /// A directory that cannot be used, and why.
+@@ -485,15 +509,22 @@
+ 
+     /// [`Store::holds`] of the file at `path`.
+     fn holds_at(&self, path: &Path) -> bool {
+-        if !self.directory.kept {
+-            return false;
+-        }
+-        if self.asked.as_ref().is_some_and(|asked| asked.holds(path)) {
++        if self.directory.kept && self.asked.as_ref().is_some_and(|asked| asked.holds(path)) {
+             return true;
+         }
++        if !self.directory.kept && self.directory.base_root.is_none() {
++            return false;
++        }
+         count(&self.counters.holds_questions);
+         timed(&self.counters.read_nanos, || {
+-            fs::metadata(path).is_ok_and(|metadata| metadata.len() <= self.entry_limit())
++            let local = self.directory.kept
++                && fs::metadata(path).is_ok_and(|metadata| metadata.len() <= self.entry_limit());
++            if local {
++                return true;
++            }
++            self.directory.base_path(path).is_some_and(|bp| {
++                fs::metadata(bp).is_ok_and(|metadata| metadata.len() <= self.entry_limit())
++            })
+         })
+     }
+ 
+@@ -599,27 +630,66 @@
+     /// Read the file at `path`, or the bytes of a write of it the cache thread has not made yet
+     /// (`worker.rs`): its file is not in place until its `rename`, so the queue answers first. A
+     /// file larger than any entry is removed and found absent.
++    fn read_base(&self, path: &Path, limit: u64) -> Found {
++        let Some(base_root) = self.directory.base_root.as_ref() else {
++            return Found::Absent;
++        };
++        let Some(bp) = self.directory.base_path(path) else {
++            return Found::Absent;
++        };
++        let file = match fs::File::open(&bp) {
++            Ok(file) => file,
++            Err(error) if error.kind() == io::ErrorKind::NotFound => return Found::Absent,
++            Err(_) => return Found::Failed,
++        };
++        let Ok(length) = file.metadata().map(|metadata| metadata.len()) else {
++            return Found::Failed;
++        };
++        if length > limit {
++            return Found::Absent;
++        }
++        let mut bytes = Vec::with_capacity(usize::try_from(length).unwrap_or(0));
++        match (&file).take(limit + 1).read_to_end(&mut bytes) {
++            Ok(_) if bytes.starts_with(&chunks::MAGIC) && self.directory.is_record(path) => {
++                match Chunks::of(base_root).read(&bytes, limit) {
++                    Some(joined) => Found::Queued(joined),
++                    None => Found::Absent,
++                }
++            }
++            Ok(_) if bytes.len() as u64 <= limit => Found::Queued(bytes),
++            Ok(_) => Found::Absent,
++            Err(_) => Found::Failed,
++        }
++    }
++
+     fn read(&self, path: &Path) -> Found {
+-        if !self.directory.kept {
++        if !self.directory.kept && self.directory.base_root.is_none() {
+             return Found::Absent;
+         }
+-        if let Some(bytes) = self.asked.as_ref().and_then(|asked| asked.pending(path)) {
+-            return Found::Queued(bytes);
++        if self.directory.kept {
++            if let Some(bytes) = self.asked.as_ref().and_then(|asked| asked.pending(path)) {
++                return Found::Queued(bytes);
++            }
+         }
+         count(&self.counters.entry_reads);
+         timed(&self.counters.read_nanos, || {
++            let limit = self.entry_limit();
++            if !self.directory.kept {
++                return self.read_base(path, limit);
++            }
+             let file = match fs::File::open(path) {
+                 Ok(file) => file,
+-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Found::Absent,
++                Err(error) if error.kind() == io::ErrorKind::NotFound => {
++                    return self.read_base(path, limit);
++                }
+                 Err(_) => return Found::Failed,
+             };
+             let Ok(length) = file.metadata().map(|metadata| metadata.len()) else {
+                 return Found::Failed;
+             };
+-            let limit = self.entry_limit();
+             if length > limit {
+                 remove(path);
+-                return Found::Absent;
++                return self.read_base(path, limit);
+             }
+             let mut bytes = Vec::with_capacity(usize::try_from(length).unwrap_or(0));
+             match (&file).take(limit + 1).read_to_end(&mut bytes) {
+@@ -628,13 +698,13 @@
+                 Ok(_) if bytes.starts_with(&chunks::MAGIC) && self.directory.is_record(path) => {
+                     match self.directory.chunks().read(&bytes, limit) {
+                         Some(joined) => Found::Bytes(joined, file),
+-                        None => Found::Absent,
++                        None => self.read_base(path, limit),
+                     }
+                 }
+                 Ok(_) if bytes.len() as u64 <= limit => Found::Bytes(bytes, file),
+                 Ok(_) => {
+                     remove(path);
+-                    Found::Absent
++                    self.read_base(path, limit)
+                 }
+                 Err(_) => Found::Failed,
+             }
+@@ -740,7 +810,7 @@
+ 
+     /// [`Store::sweep`] (with `unused_builds`) or [`Store::evict`].
+     fn scan(&self, stop: &AtomicBool, unused_builds: bool) {
+-        if !self.directory.kept {
++        if !self.directory.kept || self.directory.no_evict {
+             return;
+         }
+         let now = SystemTime::now();
