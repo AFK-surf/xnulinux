@@ -27,6 +27,7 @@
 #include <asm/cpufeature.h>
 #include <asm/neon.h>
 #include <asm/pgtable-hwdef.h>
+#include <asm/ptrace.h>
 #include <asm/simd.h>
 #include <asm/stacktrace.h>
 #include <asm/sysreg.h>
@@ -666,17 +667,39 @@ asm(
 "	.popsection\n");
 void fki_run_on_stack(void (*fn)(void *), void *arg, void *top);
 
+struct fki_daif_call {
+	void (*fn)(void *);
+	void *arg;
+};
+
+static void fki_call_unmasked_da(void *p)
+{
+	struct fki_daif_call *c = p;
+	unsigned long daif = read_sysreg(daif);
+
+	/*
+	 * The foreign kernel may leave debug and SError masked (PSTATE.D, PSTATE.A).
+	 * Linux expects them unmasked when an upcall schedules; keep the caller's I/F
+	 * bits and restore DAIF on this Linux-compatible stack before returning to the
+	 * foreign stack.
+	 */
+	write_sysreg(daif & ~(PSR_D_BIT | PSR_A_BIT), daif);
+	isb();
+	c->fn(c->arg);
+	write_sysreg(daif, daif);
+	isb();
+}
+
 void fki_arch_linux_runs(void (*fn)(void *), void *arg)
 {
-	unsigned long daif = read_sysreg(daif);
+	struct fki_daif_call c = { fn, arg };
 	unsigned long sp = current_stack_pointer;
 	int cpu = smp_processor_id();
 
 	if (on_task_stack(current, sp, 1))
-		fn(arg);
+		fki_call_unmasked_da(&c);
 	else
-		fki_run_on_stack(fn, arg, (char *)fki_alt_stack[cpu] + THREAD_SIZE);
-	write_sysreg(daif, daif);
+		fki_run_on_stack(fki_call_unmasked_da, &c, (char *)fki_alt_stack[cpu] + THREAD_SIZE);
 }
 
 static void fki_read_mpidr(void *p) { *(u64 *)p = read_cpuid_mpidr(); }
