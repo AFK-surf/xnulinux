@@ -403,6 +403,14 @@ pub extern "C" fn xm2v_device_open_direct(
                 .unwrap_or(32);
             sc.capacity = disk_mb << 20;
             sc.memory_capacity = mem_mb << 20;
+            if let Ok(base) = std::env::var("XNU_CPU_METAL_CACHE_BASE_DIR") {
+                if !base.is_empty() {
+                    sc.base_directory = Some(PathBuf::from(base));
+                }
+            }
+            if std::env::var("XNU_CPU_METAL_CACHE_NO_EVICT").ok().as_deref() == Some("1") {
+                sc.no_evict = true;
+            }
             opts.shader_cache = sc;
         }
         // What the runtime would print with `eprintln!` itself without a sink (its degrade notices, a failed
@@ -3237,4 +3245,45 @@ pub extern "C" fn xm2v_fence_new(dev: *mut Device) -> *mut Fence {
 #[no_mangle]
 pub extern "C" fn xm2v_fence_release(f: *mut Fence) {
     release(f);
+}
+
+#[repr(C)]
+pub struct Xm2vShaderCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub function_hits: u64,
+    pub function_misses: u64,
+    pub render_pipeline_hits: u64,
+    pub render_pipeline_misses: u64,
+    pub writes: u64,
+    pub evictions: u64,
+    pub driver_loads: u64,
+}
+
+#[cfg(target_os = "linux")]
+#[no_mangle]
+pub extern "C" fn xm2v_device_shader_cache_stats(
+    dev: *const Device,
+    out: *mut Xm2vShaderCacheStats,
+) -> bool {
+    guard(false, || {
+        if out.is_null() {
+            return Err("null out".to_string());
+        }
+        let s = get(dev)?.shader_cache_statistics();
+        unsafe {
+            *out = Xm2vShaderCacheStats {
+                hits: s.hits,
+                misses: s.misses,
+                function_hits: s.function_hits,
+                function_misses: s.function_misses,
+                render_pipeline_hits: s.render_pipeline_hits,
+                render_pipeline_misses: s.render_pipeline_misses,
+                writes: s.writes,
+                evictions: s.evictions,
+                driver_loads: s.driver_loads,
+            };
+        }
+        Ok(true)
+    })
 }
