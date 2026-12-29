@@ -33,7 +33,7 @@ struct sarg { uint64_t buf_id, base; };	// an argument encoder's argument buffer
 
 static int fd;
 static const char *loader, *icd, *cache = "/tmp/m2v-cache";
-static void **obj; static struct sbuf **sbufs; static struct sarg *sargs; static size_t nobj;
+static void **obj; static uint8_t *obj_kind; static struct sbuf **sbufs; static struct sarg *sargs; static size_t nobj;
 static pthread_mutex_t wr_mu = PTHREAD_MUTEX_INITIALIZER;	// answers
 static pthread_mutex_t buf_mu = PTHREAD_MUTEX_INITIALIZER;	// buffers' contents and fingerprints
 static unsigned long st_msgs, st_bytes, st_answers, st_op[OP_COUNT], st_fail, st_changed, st_whole;
@@ -83,17 +83,34 @@ static const char *sv_str(uint8_t **m) {
 }
 // A count of things of `each` bytes that the rest of the message can hold.
 static uint64_t sv_count(uint8_t **m, uint64_t each) { uint64_t n = sv_u64(m); if (n > sv_left(*m) / each) { sv_bad = true; return 0; } return n; }
-static void *sv_obj(uint64_t id) { return id < nobj ? obj[id] : 0; }
+static void *sv_obj_as(uint64_t id, uint8_t kind) { return id < nobj && obj_kind[id] == kind ? obj[id] : 0; }
+static void *sv_opt_obj_as(uint64_t id, uint8_t kind) {
+    if (!id) return 0;
+    void *p = sv_obj_as(id, kind);
+    if (!p) sv_bad = true;
+    return p;
+}
+static struct sbuf *sv_sbuf(uint64_t id) { return id < nobj && obj_kind[id] == K_Xm2vBuffer ? sbufs[id] : 0; }
 enum { SV_MAX_ID = 1 << 24 };	// the client reuses the ids of what it releases: more live objects than this is not a client
-static void sv_set(uint64_t id, void *p) {
+static void sv_set(uint64_t id, void *p, uint8_t kind) {
     if (id >= SV_MAX_ID) { if (p) fprintf(stderr, "[%d] object id %llu\n", getpid(), (unsigned long long)id); return; }
     if (id >= nobj) {
         size_t n = nobj ? nobj : 4096; while (n <= id) n *= 2;
-        obj = realloc(obj, n * sizeof *obj); sbufs = realloc(sbufs, n * sizeof *sbufs); sargs = realloc(sargs, n * sizeof *sargs);
-        memset(obj + nobj, 0, (n - nobj) * sizeof *obj); memset(sbufs + nobj, 0, (n - nobj) * sizeof *sbufs); memset(sargs + nobj, 0, (n - nobj) * sizeof *sargs);
+        void **no = realloc(obj, n * sizeof *obj);
+        uint8_t *nk = realloc(obj_kind, n * sizeof *obj_kind);
+        struct sbuf **nb = realloc(sbufs, n * sizeof *sbufs);
+        struct sarg *na = realloc(sargs, n * sizeof *sargs);
+        if (!no || !nk || !nb || !na) _exit(1);
+        obj = no; obj_kind = nk; sbufs = nb; sargs = na;
+        memset(obj + nobj, 0, (n - nobj) * sizeof *obj);
+        memset(obj_kind + nobj, 0, (n - nobj) * sizeof *obj_kind);
+        memset(sbufs + nobj, 0, (n - nobj) * sizeof *sbufs);
+        memset(sargs + nobj, 0, (n - nobj) * sizeof *sargs);
         nobj = n;
     }
     obj[id] = p;
+    obj_kind[id] = p ? kind : K_NONE;
+    memset(&sargs[id], 0, sizeof sargs[id]);
 }
 static void sv_fail(uint32_t op) { if (st_fail++ < 200) fprintf(stderr, "[%d] %s failed: %s\n", getpid(), op_names[op], xm2v_last_error()); }
 static void sv_short(uint32_t op) { if (st_fail++ < 200) fprintf(stderr, "[%d] %s: the message is shorter than what it says\n", getpid(), op_names[op]); }
@@ -148,7 +165,7 @@ static void notified(void *ctx, uint64_t value) { uint64_t d[2] = { (uint64_t)(u
 static Xm2vFunction **fn_list(uint8_t **m, uint32_t *n) {	// the caller's to free
     *n = (uint32_t)sv_count(m, 8);
     Xm2vFunction **f = calloc((size_t)*n + 1, sizeof *f);
-    for (uint32_t i = 0; i < *n; i++) f[i] = sv_obj(sv_u64(m));
+    for (uint32_t i = 0; i < *n; i++) { f[i] = sv_obj_as(sv_u64(m), K_Xm2vFunction); if (!f[i]) sv_bad = true; }
     return f;
 }
 static void *stats_thread(void *unused) {
@@ -179,24 +196,25 @@ static void serve(void) {
             uint64_t nid = sv_u64(&m), ver = sv_u64(&m);
             void *d = ver == XR_VERSION && !sv_bad ? xm2v_device_open(loader, icd, cache) : 0;
             if (!d) fprintf(stderr, "[%d] device_open (client version %lu): %s\n", getpid(), (unsigned long)ver, ver == XR_VERSION ? xm2v_last_error() : "version");
-            sv_set(nid, d); sv_answer_u64(h.req, d != 0); break; }
+            sv_set(nid, d, K_Xm2vDevice); sv_answer_u64(h.req, d != 0); break; }
         case OP_xm2v_last_error: { const char *e = xm2v_last_error(); sv_answer(h.req, e, e ? strlen(e) : 0); break; }
         case OP_xm2v_device_name: case OP_xm2v_library_function_name_at: case OP_xm2v_library_extern_function_name_at: {
-            void *o = sv_obj(sv_u64(&m)); uint64_t i = sv_u64(&m); char s[1024]; size_t l = 0;
+            void *o = sv_obj_as(sv_u64(&m), h.op == OP_xm2v_device_name ? K_Xm2vDevice : K_Xm2vLibrary); uint64_t i = sv_u64(&m); char s[1024]; size_t l = 0;
             if (o) l = h.op == OP_xm2v_device_name ? xm2v_device_name(o, s, sizeof s) : h.op == OP_xm2v_library_function_name_at ? xm2v_library_function_name_at(o, i, s, sizeof s) : xm2v_library_extern_function_name_at(o, i, s, sizeof s);
             sv_answer(h.req, s, l < sizeof s ? l : sizeof s - 1); break; }
-        case OP_xm2v_device_max_threads_per_threadgroup: { uint64_t r[4] = { 0 }; void *o = sv_obj(sv_u64(&m)); r[0] = o && xm2v_device_max_threads_per_threadgroup(o, r + 1); sv_answer(h.req, r, sizeof r); break; }
+        case OP_xm2v_device_max_threads_per_threadgroup: { uint64_t r[4] = { 0 }; void *o = sv_obj_as(sv_u64(&m), K_Xm2vDevice); r[0] = o && xm2v_device_max_threads_per_threadgroup(o, r + 1); sv_answer(h.req, r, sizeof r); break; }
         case OP_xm2v_pixel_format_is_ycbcr: sv_answer_u64(h.req, xm2v_pixel_format_is_ycbcr(sv_u64(&m))); break;
-        case OP_xm2v_buffer_gpu_address: { void *o = sv_obj(sv_u64(&m)); sv_answer_u64(h.req, o ? xm2v_buffer_gpu_address(o) : 0); break; }
-        case OP_xm2v_texture_gpu_resource_id: { void *o = sv_obj(sv_u64(&m)); sv_answer_u64(h.req, o ? xm2v_texture_gpu_resource_id(o) : 0); break; }
-        case OP_xm2v_sampler_gpu_resource_id: { void *o = sv_obj(sv_u64(&m)); sv_answer_u64(h.req, o ? xm2v_sampler_gpu_resource_id(o) : 0); break; }
+        case OP_xm2v_buffer_gpu_address: { void *o = sv_obj_as(sv_u64(&m), K_Xm2vBuffer); sv_answer_u64(h.req, o ? xm2v_buffer_gpu_address(o) : 0); break; }
+        case OP_xm2v_texture_gpu_resource_id: { void *o = sv_obj_as(sv_u64(&m), K_Xm2vTexture); sv_answer_u64(h.req, o ? xm2v_texture_gpu_resource_id(o) : 0); break; }
+        case OP_xm2v_sampler_gpu_resource_id: { void *o = sv_obj_as(sv_u64(&m), K_Xm2vSampler); sv_answer_u64(h.req, o ? xm2v_sampler_gpu_resource_id(o) : 0); break; }
 
         case OP_xm2v_buffer_new: {
             uint64_t nid = sv_u64(&m), dev = sv_u64(&m), len = sv_u64(&m), opts = sv_u64(&m), aligned = sv_u64(&m), has = sv_u64(&m);
-            void *d = sv_obj(dev);
+            void *d = sv_obj_as(dev, K_Xm2vDevice);
+            if (nid < nobj && sbufs[nid]) { sv_fail(h.op); break; }
             if (has && sv_left(m) < len) sv_bad = true;
             Xm2vBuffer *b = !d || sv_bad || nid >= SV_MAX_ID ? 0 : aligned ? xm2v_buffer_new_page_aligned(d, len, opts, has ? m : 0) : xm2v_buffer_new(d, len, opts, has ? m : 0);
-            sv_set(nid, b);
+            sv_set(nid, b, K_Xm2vBuffer);
             if (!b) { sv_fail(h.op); break; }
             struct sbuf *s = calloc(1, sizeof *s);
             s->buf = b; s->len = len; s->opts = opts; s->refs = 1; s->mem = ((opts >> 4) & 15) == 2 ? 0 : xm2v_buffer_contents(b);
@@ -207,12 +225,12 @@ static void serve(void) {
             }
             sbufs[nid] = s; break; }
         case OP_xm2v_buffer_release: {
-            uint64_t id = sv_u64(&m); struct sbuf *s = id < nobj ? sbufs[id] : 0;
+            uint64_t id = sv_u64(&m); struct sbuf *s = sv_sbuf(id);
             if (!s) break;
             pthread_mutex_lock(&buf_mu); s->released = true; sbuf_unref(s); pthread_mutex_unlock(&buf_mu);
-            sbufs[id] = 0; sv_set(id, 0); break; }
+            sbufs[id] = 0; sv_set(id, 0, K_NONE); break; }
         case OP_BUFFER_WRITE: {
-            uint64_t id = sv_u64(&m), off = sv_u64(&m), len = sv_u64(&m); struct sbuf *s = id < nobj ? sbufs[id] : 0;
+            uint64_t id = sv_u64(&m), off = sv_u64(&m), len = sv_u64(&m); struct sbuf *s = sv_sbuf(id);
             if (sv_bad || !s || !s->mem || off > s->len || len > s->len - off || sv_left(m) < len) { sv_null(h.op, 0); break; }
             pthread_mutex_lock(&buf_mu);
             memcpy(s->mem + off, m, len);
@@ -222,7 +240,7 @@ static void serve(void) {
             break; }
 
         case OP_xm2v_texture_replace_region: {	// the region's rows packed (struct xr_lay), laid out for the bridge here
-            uint64_t *a = sv_blob(&m, 104); void *t = sv_bad ? 0 : sv_obj(a[0]); struct xr_lay L;
+            uint64_t *a = sv_blob(&m, 104); void *t = sv_bad ? 0 : sv_obj_as(a[0], K_Xm2vTexture); struct xr_lay L;
             if (!t || !xr_layout(&L, a[9], a[10], a[5], a[6], a[11], a[12]) || sv_left(m) < L.packed) { sv_null(h.op, 0); break; }
             uint8_t *mem = L.mem == L.packed && xr_lay_dense(&L) ? m : calloc(1, L.mem + 8);
             if (!mem) { sv_null(h.op, 0); break; }
@@ -231,7 +249,7 @@ static void serve(void) {
             if (mem != m) free(mem);
             break; }
         case OP_xm2v_texture_get_bytes: {
-            uint64_t *a = sv_blob(&m, 104); void *t = sv_bad ? 0 : sv_obj(a[0]); uint64_t ok = 0; struct xr_lay L;
+            uint64_t *a = sv_blob(&m, 104); void *t = sv_bad ? 0 : sv_obj_as(a[0], K_Xm2vTexture); uint64_t ok = 0; struct xr_lay L;
             uint8_t *px = t && xr_layout(&L, a[1], a[2], a[7], a[8], a[11], a[12]) ? malloc(L.mem + 8) : 0;
             if (px) ok = xm2v_texture_get_bytes(t, px, a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10]);
             if (!ok) sv_fail(h.op);
@@ -239,7 +257,7 @@ static void serve(void) {
             answer2(h.req, &ok, 8, px, ok ? L.packed : 0); free(px); break; }
 
         case OP_GET_BYTES_CHANGED: {	// the texture's bytes where they are not what the client says it has
-            uint64_t *a = sv_blob(&m, 104); void *t = sv_bad ? 0 : sv_obj(a[0]); uint64_t ok = 0; struct xr_lay L;
+            uint64_t *a = sv_blob(&m, 104); void *t = sv_bad ? 0 : sv_obj_as(a[0], K_Xm2vTexture); uint64_t ok = 0; struct xr_lay L;
             static uint8_t *px, *out; static uint64_t cap;
             if (!t || !xr_layout(&L, a[1], a[2], a[7], a[8], a[11], a[12]) || !L.packed || sv_left(m) < (L.packed + XR_PAGE - 1) / XR_PAGE * 8) { sv_null(h.op, 0); sv_answer(h.req, &ok, 8); break; }
             uint64_t n = L.packed, np = (n + XR_PAGE - 1) / XR_PAGE;
@@ -260,31 +278,31 @@ static void serve(void) {
             answer2(h.req, &ok, 8, out, on); break; }
 
         case OP_xm2v_library_new_with_data: {
-            uint64_t nid = sv_u64(&m); void *d = sv_obj(sv_u64(&m));
+            uint64_t nid = sv_u64(&m); void *d = sv_obj_as(sv_u64(&m), K_Xm2vDevice);
             void *l = d && !sv_bad ? xm2v_library_new_with_data(d, m, sv_left(m)) : 0;
-            sv_set(nid, l); if (!l) sv_fail(h.op);
+            sv_set(nid, l, K_Xm2vLibrary); if (!l) sv_fail(h.op);
             sv_answer_u64(h.req, l != 0); break; }
         case OP_xm2v_library_new_function_with_descriptor: {
-            uint64_t nid = sv_u64(&m); void *lib = sv_obj(sv_u64(&m)); uint64_t variant = sv_u64(&m), options = sv_u64(&m), count = sv_count(&m, 32);
+            uint64_t nid = sv_u64(&m); void *lib = sv_obj_as(sv_u64(&m), K_Xm2vLibrary); uint64_t variant = sv_u64(&m), options = sv_u64(&m), count = sv_count(&m, 32);
             const char *name = sv_str(&m), *special = sv_str(&m);
             Xm2vConstant *c = calloc(count + 1, sizeof *c);
             for (uint64_t i = 0; i < count; i++) { c[i].data_type = sv_u64(&m); c[i].index = (uint32_t)sv_u64(&m); c[i].name = sv_str(&m); c[i].length = sv_u64(&m); c[i].bytes = sv_blob(&m, c[i].length); if (!c[i].bytes) sv_bad = true; }
             void *f = !lib || sv_bad ? 0 : variant == 0 ? xm2v_library_new_function_specialized(lib, name, c, count) :
                       variant == 1 ? xm2v_library_new_function_specialized_zero_rest(lib, name, c, count) :
                                      xm2v_library_new_function_with_descriptor(lib, name, special, c, count, options);
-            free(c); sv_set(nid, f); if (!f) sv_fail(h.op);
+            free(c); sv_set(nid, f, K_Xm2vFunction); if (!f) sv_fail(h.op);
             sv_answer_u64(h.req, f != 0); break; }
         case OP_xm2v_compute_pipeline_new_with_linked: {
-            uint64_t nid = sv_u64(&m); void *d = sv_obj(sv_u64(&m)), *fn = sv_obj(sv_u64(&m)); uint32_t nl, np;
+            uint64_t nid = sv_u64(&m); void *d = sv_obj_as(sv_u64(&m), K_Xm2vDevice), *fn = sv_obj_as(sv_u64(&m), K_Xm2vFunction); uint32_t nl, np;
             Xm2vFunction **l = fn_list(&m, &nl), **p = fn_list(&m, &np);
             void *o = d && fn && !sv_bad ? xm2v_compute_pipeline_new_with_linked(d, fn, l, nl, p, np) : 0;
-            free(l); free(p); sv_set(nid, o); if (!o) sv_fail(h.op);
+            free(l); free(p); sv_set(nid, o, K_Xm2vComputePipeline); if (!o) sv_fail(h.op);
             sv_answer_u64(h.req, o != 0); break; }
         case OP_xm2v_render_pipeline_new: {
-            uint64_t nid = sv_u64(&m); void *d = sv_obj(sv_u64(&m));
+            uint64_t nid = sv_u64(&m); void *d = sv_obj_as(sv_u64(&m), K_Xm2vDevice);
             Xm2vRenderPipelineDesc *pd = sv_blob(&m, sizeof *pd);
-            if (sv_bad) { sv_short(h.op); sv_set(nid, 0); sv_answer_u64(h.req, 0); break; }
-            pd->vertex_function = sv_obj(sv_u64(&m)); pd->fragment_function = sv_obj(sv_u64(&m));
+            if (sv_bad) { sv_short(h.op); sv_set(nid, 0, K_NONE); sv_answer_u64(h.req, 0); break; }
+            pd->vertex_function = sv_opt_obj_as(sv_u64(&m), K_Xm2vFunction); pd->fragment_function = sv_opt_obj_as(sv_u64(&m), K_Xm2vFunction);
             Xm2vFunction **l0 = fn_list(&m, &pd->vertex_linked_function_count), **l1 = fn_list(&m, &pd->vertex_private_linked_function_count);
             Xm2vFunction **l2 = fn_list(&m, &pd->fragment_linked_function_count), **l3 = fn_list(&m, &pd->fragment_private_linked_function_count);
             pd->vertex_linked_functions = l0; pd->vertex_private_linked_functions = l1; pd->fragment_linked_functions = l2; pd->fragment_private_linked_functions = l3;
@@ -294,22 +312,35 @@ static void serve(void) {
             pd->vertex_layouts = pd->vertex_layout_count ? sv_blob(&m, pd->vertex_layout_count * sizeof(Xm2vVertexLayout)) : 0;
             if (pd->color_attachment_count > 8) sv_bad = true;
             void *o = d && !sv_bad ? xm2v_render_pipeline_new(d, pd) : 0;
-            free(l0); free(l1); free(l2); free(l3); sv_set(nid, o); if (!o) sv_fail(h.op);
+            free(l0); free(l1); free(l2); free(l3); sv_set(nid, o, K_Xm2vRenderPipeline); if (!o) sv_fail(h.op);
             sv_answer_u64(h.req, o != 0); break; }
 
         case OP_xm2v_argument_encoder_set_argument_buffer: case OP_xm2v_argument_encoder_set_argument_buffer_array_element:
         case OP_xm2v_argument_encoder_set_buffer: case OP_xm2v_argument_encoder_set_texture: case OP_xm2v_argument_encoder_set_sampler:
         case OP_xm2v_argument_encoder_set_compute_pipeline: case OP_xm2v_argument_encoder_set_render_pipeline: {
-            uint64_t eid = sv_u64(&m), a = sv_u64(&m), b = sv_u64(&m), c = sv_u64(&m), ok = 0; void *e = sv_obj(eid), *o = sv_obj(a);
+            uint64_t eid = sv_u64(&m), a = sv_u64(&m), b = sv_u64(&m), c = sv_u64(&m), ok = 0;
+            uint8_t arg_kind = h.op == OP_xm2v_argument_encoder_set_texture ? K_Xm2vTexture :
+                               h.op == OP_xm2v_argument_encoder_set_sampler ? K_Xm2vSampler :
+                               h.op == OP_xm2v_argument_encoder_set_compute_pipeline ? K_Xm2vComputePipeline :
+                               h.op == OP_xm2v_argument_encoder_set_render_pipeline ? K_Xm2vRenderPipeline : K_Xm2vBuffer;
+            void *e = sv_obj_as(eid, K_Xm2vArgumentEncoder), *o = a ? sv_obj_as(a, arg_kind) : 0;
             uint8_t *out = 0; size_t n = 0;
             if (e && (o || !a) && !sv_bad) {	// (a null handle unbinds, as the bridge takes it)
                 uint64_t el = xm2v_argument_encoder_encoded_length(e);
+                bool base_ok = true;
                 if (h.op == OP_xm2v_argument_encoder_set_argument_buffer && o) { sargs[eid].buf_id = a; sargs[eid].base = b; }
-                if (h.op == OP_xm2v_argument_encoder_set_argument_buffer_array_element && o) { sargs[eid].buf_id = a; sargs[eid].base = b + c * el; }
-                struct sbuf *s = sargs[eid].buf_id < nobj ? sbufs[sargs[eid].buf_id] : 0; uint64_t base = sargs[eid].base;
-                bool span = s && s->mem && base + el <= s->len;
-                uint8_t *before = span ? malloc(el + 1) : 0;
-                if (before) memcpy(before, s->mem + base, el);
+                if (h.op == OP_xm2v_argument_encoder_set_argument_buffer_array_element && o) {
+                    if (el && c > UINT64_MAX / el) base_ok = false;
+                    else if (c * el > UINT64_MAX - b) base_ok = false;
+                    else { sargs[eid].buf_id = a; sargs[eid].base = b + c * el; }
+                }
+                if (base_ok) {
+                struct sbuf *s = sv_sbuf(sargs[eid].buf_id); uint64_t base = sargs[eid].base;
+                bool span = s && s->mem && el <= s->len && base <= s->len - el && el <= (XR_MAX_MSG - 64) / 4;
+                uint8_t *before = span ? malloc((size_t)el + 1) : 0;
+                if (span && !before) { base_ok = false; }
+                if (base_ok) {
+                if (before) memcpy(before, s->mem + base, (size_t)el);
                 switch (h.op) {
                 case OP_xm2v_argument_encoder_set_argument_buffer: ok = xm2v_argument_encoder_set_argument_buffer(e, o, b); break;
                 case OP_xm2v_argument_encoder_set_argument_buffer_array_element: ok = xm2v_argument_encoder_set_argument_buffer_array_element(e, o, b, c); break;
@@ -320,8 +351,9 @@ static void serve(void) {
                 default: ok = xm2v_argument_encoder_set_render_pipeline(e, o, (uint32_t)b); break;
                 }
                 if (before) {	// what the call wrote, by byte: the client has the rest of these pages
-                    out = malloc(el * 4 + 64);
-                    for (uint64_t i = 0; i < el; ) {
+                    out = malloc((size_t)el * 4 + 64);
+                    if (!out) { ok = 0; }
+                    else for (uint64_t i = 0; i < el; ) {
                         if (before[i] == s->mem[base + i]) { i++; continue; }
                         uint64_t j = i; while (j < el && (before[j] != s->mem[base + j] || (j + 8 < el && memcmp(before + j, s->mem + base + j, 8)))) j++;
                         uint64_t rec[3] = { sargs[eid].buf_id, base + i, j - i };
@@ -330,68 +362,70 @@ static void serve(void) {
                     }
                     free(before);
                 }
+                }
+                }
             }
             if (!ok) sv_fail(h.op);
             answer2(h.req, &ok, 8, out, n); free(out); break; }
         case OP_xm2v_argument_encoder_constant_data: {
-            uint64_t eid = sv_u64(&m), index = sv_u64(&m), r = 0; void *e = sv_obj(eid);
-            struct sbuf *s = e && sargs[eid].buf_id < nobj ? sbufs[sargs[eid].buf_id] : 0;
+            uint64_t eid = sv_u64(&m), index = sv_u64(&m), r = 0; void *e = sv_obj_as(eid, K_Xm2vArgumentEncoder);
+            struct sbuf *s = e ? sv_sbuf(sargs[eid].buf_id) : 0;
             uint8_t *p = s && s->mem && !sv_bad ? xm2v_argument_encoder_constant_data(e, (uint32_t)index) : 0;
             if (p && p >= s->mem && p < s->mem + s->len) r = (uint64_t)(p - s->mem) + 1;
             sv_answer_u64(h.req, r); break; }
 
-        case OP_xm2v_command_buffer_new: { uint64_t nid = sv_u64(&m); void *q = sv_obj(sv_u64(&m)); void *o = q && !sv_bad ? xm2v_command_buffer_new(q) : 0; sv_set(nid, o); if (!o) sv_fail(h.op); break; }
-        case OP_xm2v_command_buffer_release: { uint64_t id = sv_u64(&m); void *o = sv_obj(id); if (o) xm2v_command_buffer_release(o); sv_set(id, 0); break; }
-        case OP_xm2v_command_buffer_commit: { void *o = sv_obj(sv_u64(&m)); if (!o) sv_null(h.op, 0); else if (!xm2v_command_buffer_commit(o)) sv_fail(h.op); break; }
+        case OP_xm2v_command_buffer_new: { uint64_t nid = sv_u64(&m); void *q = sv_obj_as(sv_u64(&m), K_Xm2vQueue); void *o = q && !sv_bad ? xm2v_command_buffer_new(q) : 0; sv_set(nid, o, K_Xm2vCommandBuffer); if (!o) sv_fail(h.op); break; }
+        case OP_xm2v_command_buffer_release: { uint64_t id = sv_u64(&m); void *o = sv_obj_as(id, K_Xm2vCommandBuffer); if (o) { xm2v_command_buffer_release(o); sv_set(id, 0, K_NONE); } break; }
+        case OP_xm2v_command_buffer_commit: { void *o = sv_obj_as(sv_u64(&m), K_Xm2vCommandBuffer); if (!o) sv_null(h.op, 0); else if (!xm2v_command_buffer_commit(o)) sv_fail(h.op); break; }
         case OP_xm2v_command_buffer_status: {
-            void *o = sv_obj(sv_u64(&m)); uint64_t n = sv_count(&m, 8), nb = 0;
+            void *o = sv_obj_as(sv_u64(&m), K_Xm2vCommandBuffer); uint64_t n = sv_count(&m, 8), nb = 0;
             if (!o || sv_bad) { uint64_t r[2] = { 5, 0 }; sv_answer(h.req, r, 16); break; }
             uint64_t *ids = malloc((n + 1) * 8); struct sbuf **bufs = malloc((n + 1) * sizeof *bufs);
             pthread_mutex_lock(&buf_mu);
-            for (uint64_t i = 0; i < n; i++) { uint64_t id = sv_u64(&m); struct sbuf *b = id < nobj ? sbufs[id] : 0; if (b && b->mem) { b->refs++; ids[nb] = id; bufs[nb++] = b; } }
+            for (uint64_t i = 0; i < n; i++) { uint64_t id = sv_u64(&m); struct sbuf *b = sv_sbuf(id); if (b && b->mem) { b->refs++; ids[nb] = id; bufs[nb++] = b; } }
             pthread_mutex_unlock(&buf_mu);
             answer_status(h.req, o, ids, bufs, nb, false);
             free(ids); free(bufs); break; }
         case OP_xm2v_command_buffer_wait_until_completed: {
             struct wait_job *j = calloc(1, sizeof *j);
-            j->req = h.req; j->cb = sv_obj(sv_u64(&m)); j->timeout = sv_u64(&m); uint64_t n = sv_count(&m, 8);
+            j->req = h.req; j->cb = sv_obj_as(sv_u64(&m), K_Xm2vCommandBuffer); j->timeout = sv_u64(&m); uint64_t n = sv_count(&m, 8);
             if (!j->cb || sv_bad) { uint64_t r[2] = { 5, 0 }; sv_answer(h.req, r, 16); free(j); break; }
             j->ids = malloc((n + 1) * 8); j->bufs = malloc((n + 1) * sizeof *j->bufs);
             pthread_mutex_lock(&buf_mu);
-            for (uint64_t i = 0; i < n; i++) { uint64_t id = sv_u64(&m); struct sbuf *s = id < nobj ? sbufs[id] : 0; if (s && s->mem) { s->refs++; j->ids[j->nb] = id; j->bufs[j->nb++] = s; } }
+            for (uint64_t i = 0; i < n; i++) { uint64_t id = sv_u64(&m); struct sbuf *s = sv_sbuf(id); if (s && s->mem) { s->refs++; j->ids[j->nb] = id; j->bufs[j->nb++] = s; } }
             pthread_mutex_unlock(&buf_mu);
             start_wait(j); break; }
         case OP_xm2v_shared_event_wait_until: {
             struct wait_job *j = calloc(1, sizeof *j);
-            j->req = h.req; j->ev = sv_obj(sv_u64(&m)); j->value = sv_u64(&m); j->timeout = sv_u64(&m);
+            j->req = h.req; j->ev = sv_obj_as(sv_u64(&m), K_Xm2vSharedEvent); j->value = sv_u64(&m); j->timeout = sv_u64(&m);
             if (!j->ev || sv_bad) { sv_answer_u64(h.req, 0); free(j); break; }
             start_wait(j); break; }
         case OP_xm2v_shared_event_notify: {
-            void *ev = sv_obj(sv_u64(&m)); uint64_t value = sv_u64(&m), token = sv_u64(&m);
+            void *ev = sv_obj_as(sv_u64(&m), K_Xm2vSharedEvent); uint64_t value = sv_u64(&m), token = sv_u64(&m);
             if (!ev || sv_bad || !xm2v_shared_event_notify(ev, value, notified, (void *)(uintptr_t)token)) sv_fail(h.op);
             break; }
 
         case OP_xm2v_render_encoder_new: {
-            uint64_t nid = sv_u64(&m); void *cb = sv_obj(sv_u64(&m));
+            uint64_t nid = sv_u64(&m); void *cb = sv_obj_as(sv_u64(&m), K_Xm2vCommandBuffer);
             Xm2vRenderPassDesc *d = sv_blob(&m, sizeof *d);
-            if (sv_bad) { sv_short(h.op); sv_set(nid, 0); break; }
+            if (sv_bad) { sv_short(h.op); sv_set(nid, 0, K_NONE); break; }
             for (int i = 0; i < 10; i++) {   // the colours, depth, stencil: each its texture and its resolve texture
                 Xm2vRenderPassAttachment *a = i < 8 ? &d->color_attachments[i].at : i == 8 ? &d->depth : &d->stencil;
-                a->texture = sv_obj(sv_u64(&m)); a->resolve_texture = sv_obj(sv_u64(&m));
+                a->texture = sv_opt_obj_as(sv_u64(&m), K_Xm2vTexture); a->resolve_texture = sv_opt_obj_as(sv_u64(&m), K_Xm2vTexture);
             }
-            d->visibility_result_buffer = sv_obj(sv_u64(&m));
+            d->visibility_result_buffer = sv_opt_obj_as(sv_u64(&m), K_Xm2vBuffer);
             void *o = cb && !sv_bad && d->color_attachment_count <= 8 ? xm2v_render_encoder_new(cb, d) : 0;
-            sv_set(nid, o); if (!o) sv_fail(h.op);
+            sv_set(nid, o, K_Xm2vRenderEncoder); if (!o) sv_fail(h.op);
             break; }
         case OP_xm2v_render_encoder_set_viewports: case OP_xm2v_render_encoder_set_scissor_rects: {
-            void *e = sv_obj(sv_u64(&m));
+            void *e = sv_obj_as(sv_u64(&m), K_Xm2vRenderEncoder);
             uint64_t n = sv_count(&m, h.op == OP_xm2v_render_encoder_set_viewports ? sizeof(Xm2vViewport) : sizeof(Xm2vScissorRect));
             if (sv_bad || !e) { sv_null(h.op, 0); break; }
             if (!(h.op == OP_xm2v_render_encoder_set_viewports ? xm2v_render_encoder_set_viewports(e, (void *)m, n)
                                                                : xm2v_render_encoder_set_scissor_rects(e, (void *)m, n))) sv_fail(h.op);
             break; }
         case OP_xm2v_compute_encoder_set_bytes: case OP_xm2v_render_encoder_set_vertex_bytes: case OP_xm2v_render_encoder_set_fragment_bytes: {
-            void *e = sv_obj(sv_u64(&m)); uint64_t index = sv_u64(&m), len = sv_u64(&m);
+            void *e = sv_obj_as(sv_u64(&m), h.op == OP_xm2v_compute_encoder_set_bytes ? K_Xm2vComputeEncoder : K_Xm2vRenderEncoder); uint64_t index = sv_u64(&m), len = sv_u64(&m);
             if (sv_bad || !e || sv_left(m) < len) { sv_null(h.op, 0); break; }
             bool ok = h.op == OP_xm2v_compute_encoder_set_bytes ? xm2v_compute_encoder_set_bytes(e, m, len, (uint32_t)index) :
                       h.op == OP_xm2v_render_encoder_set_vertex_bytes ? xm2v_render_encoder_set_vertex_bytes(e, m, len, (uint32_t)index) :
