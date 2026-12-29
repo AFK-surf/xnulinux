@@ -27,6 +27,17 @@ On the host, with the hosted system running, pipe the player into any program th
 
 The player ends when the hosted system stops, and is started again with it.
 
+## Over WebRTC
+
+`tools/hosted/xnu-stream.py --audio [PATH]` (default `/dev/xnu-shm`) reads the same shared-memory ring, encodes it as
+Opus (`opusenc` and `rtpopuspay`, already in `gstreamer1.0-plugins-{base,good}`), and bundles it onto the existing
+WebRTC connection alongside the screen (no extra ports). Because `/dev/xnu-shm` defaults to `0600` owned by root and
+requires read/write access for `MAP_SHARED`, the user running `xnu-stream.py --audio` needs read/write access to both
+`/dev/xnu-shm` and `--input`. If the hosted system restarts and withdraws `/dev/xnu-shm`, the streamer reopens the
+device and reattaches when the next publication arrives. The viewer page starts muted per browser autoplay rules and
+unmutes on the first primary click or via the corner toggle (browser mute only affects local playback; the same
+uncorrected clock drift applies).
+
 ## What it does not do
 
 - Output only: no microphone.
