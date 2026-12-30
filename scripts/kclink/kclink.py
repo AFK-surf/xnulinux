@@ -3,7 +3,7 @@
 """Links a kernel collection (an MH_FILESET kernelcache) for xnu.ko: the hosted kernel, kexts linked from object files
 (scripts/kclink/kextld.py), and kexts kept from another collection.
 
-    kclink.py BASE KERNEL OUTPUT [--keep BUNDLE_ID...] [--native SPEC.json...] [--rebind ADDRESS=SYMBOL...]
+    kclink.py BASE KERNEL OUTPUT [--keep BUNDLE_ID...] [--native SPEC.json...] [--rebind ADDRESS=SYMBOL...] [--no-pac]
 
 BASE is the collection the output is laid out like: its segments (__PRELINK_TEXT, __DATA_CONST, __TEXT_EXEC,
 __PRELINK_INFO, __DATA, __LINKEDIT), its kexts (those --keep names, with every kext they depend on, stay where they
@@ -50,6 +50,20 @@ KEXT_REGION = {'__TEXT': '__PRELINK_TEXT', '__TEXT_EXEC': '__TEXT_EXEC', '__DATA
 ADDRESS_KEYS = ('_PrelinkExecutableLoadAddr', '_PrelinkExecutableSourceAddr', '_PrelinkKmodInfo')
 NO_ADDRESS = 0x7fffffffffffffff         # a codeless kext's _PrelinkExecutableLoadAddr
 KERNEL_DROPPED_CMDS = {LC_SEGMENT_SPLIT_INFO, LC_FUNCTION_STARTS, LC_DATA_IN_CODE, 0x1d}   # 0x1d: LC_CODE_SIGNATURE
+NOP, RET = 0xd503201f, 0xd65f03c0
+PAC_REGISTER_MASK = 0xfffffc00
+PAC_REGISTER_OPS = {
+    0xdac10000, 0xdac10400, 0xdac10800, 0xdac10c00,
+    0xdac11000, 0xdac11400, 0xdac11800, 0xdac11c00,
+}
+PAC_HINTS = {
+    0xd503211f, 0xd503215f, 0xd503219f, 0xd50321df,
+    0xd503233f, 0xd503237f, 0xd50323bf, 0xd50323ff,
+}
+PAC_RETURNS = {0xd65f0bff, 0xd65f0fff}
+XPAC_MASK = 0xffffffe0
+XPAC_OPS = {0xdac143e0, 0xdac147e0}
+SECTION_INSTRUCTIONS = 0x80000000 | 0x00000400
 
 
 def fail(msg):
@@ -58,6 +72,47 @@ def fail(msg):
 
 def u64(v):
     return v & 0xffffffffffffffff
+
+
+def neutralize_pac(buf, start=0, end=None):
+    """Rewrite supported AArch64 PAC instructions in an instruction-aligned byte range."""
+    end = len(buf) if end is None else end
+    if start < 0 or end < start or end > len(buf) or start % 4 or end % 4:
+        raise ValueError('PAC translation range must be aligned and inside the buffer')
+    changed = 0
+    for off in range(start, end, 4):
+        insn = struct.unpack_from('<I', buf, off)[0]
+        if insn in PAC_RETURNS:
+            out = RET
+        elif insn in PAC_HINTS or insn & PAC_REGISTER_MASK in PAC_REGISTER_OPS or \
+                insn & XPAC_MASK in XPAC_OPS:
+            out = NOP
+        else:
+            continue
+        struct.pack_into('<I', buf, off, out)
+        changed += 1
+    return changed
+
+
+def neutralize_pac_fileset(buf):
+    """Translate instruction sections in every linked image of a kernel collection."""
+    collection = Image(buf)
+    if collection.filetype != MH_FILESET:
+        raise ValueError('not a kernel collection')
+    changed = 0
+    for name, _, off in collection.entries:
+        image = Image(buf, off)
+        for segment in image.segments:
+            if not segment.initprot & 4:
+                continue
+            for section in segment.sections:
+                if section.zerofill or not section.flags & SECTION_INSTRUCTIONS or not section.size:
+                    continue
+                start, end = section.offset, section.offset + section.size
+                if start < 0 or end > len(buf):
+                    raise ValueError(f'{name}: instruction section {segment.name},{section.sectname} is outside the collection')
+                changed += neutralize_pac(buf, start, end)
+    return changed
 
 
 def prelink_xml(info):
@@ -138,6 +193,7 @@ def main():
     ap.add_argument('--native', nargs='*', default=[])
     ap.add_argument('--rebind', nargs='*', default=[], help='ADDRESS=SYMBOL: the pointer at ADDRESS (in BASE)')
     ap.add_argument('--reserve', nargs='*', default=[], help='SEGMENT:START-END: offsets no native kext goes to')
+    ap.add_argument('--no-pac', action='store_true', help='neutralize supported PAC instructions in linked code')
     args = ap.parse_args()
 
     bbuf = open(args.base, 'rb').read()
@@ -610,6 +666,12 @@ def main():
     out[0:regions['__TEXT'][1]] = (HEADER.pack(magic, cpu, sub, ft, len(tcmds), len(body), flags, res) + body).ljust(
         regions['__TEXT'][1], b'\0')
 
+    if args.no_pac:
+        try:
+            count = neutralize_pac_fileset(out)
+        except ValueError as e:
+            fail(f'--no-pac: {e}')
+        print(f'--no-pac: neutralized {count} PAC instructions')
     Path(args.output).write_bytes(out)
     Path(args.output).with_suffix('.natives.json').write_text(json.dumps(natives))
     print(f'wrote {args.output}: {len(out):#x} bytes, base {hdr:#x}, {len(fixups)} chained pointers')
