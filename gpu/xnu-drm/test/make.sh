@@ -8,7 +8,7 @@ cp Makefile "$T/"; touch "$T/xnudrmd.c" "$T/xnudrmd_virgl.c" "$T/xnudrm_proto.h"
 printf '#!/bin/sh\nargs="$*"; while [ $# -gt 1 ]; do [ "$1" = -o ] && out=$2; shift; done; echo "$args" > "$out"; echo "$args" >> calls\n' > "$T/cc"; chmod +x "$T/cc"
 mk() { make -s -C "$T" CC="$T/cc" "$@" 2>/dev/null; }	# (2>: pkg-config's complaint where VIRGL=1 is said and there is no virglrenderer)
 calls() { wc -l < "$T/calls" | tr -d ' '; }
-later() { sleep 1; }	# a make that compares whole seconds must see the next step as later
+later() { touch -t 202001010000 "$T/xnudrmd" "$T/.virgl"; }	# rewind built outputs to a fixed past mtime (no sleep)
 fail() { echo "FAIL $1: xnudrmd was built with: $(cat "$T/xnudrmd" 2>/dev/null)"; exit 1; }
 mk VIRGL=0; ! grep -q xnudrmd_virgl.c "$T/xnudrmd" || fail "without virglrenderer: no backend"
 later; mk VIRGL=1; grep -q -e '-DXNUDRM_VIRGL.* xnudrmd_virgl.c' "$T/xnudrmd" || fail "virglrenderer installed after a first build: xnudrmd is built again, with the backend"
@@ -31,7 +31,10 @@ case "$mode" in
   --exists) exit 0 ;;
   --cflags) awk -F': ' '/^Cflags:/{print $2}' "$found" ;;
   --libs) awk -F': ' '/^Libs:/{print $2}' "$found" ;;
-  --variable=libdir) awk -F'=' '/^libdir=/{print $2}' "$found" ;;
+  --variable=libdir)
+    d=$(awk -F'=' '/^libdir=/{print $2}' "$found")
+    [ -n "$d" ] && printf '%s%s\n' "${PKG_CONFIG_SYSROOT_DIR%/}" "$d"
+    ;;
 esac
 EOF
 chmod +x "$T/pc"
@@ -51,5 +54,11 @@ later; PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR="$T/empty-pc" PKG_CONFIG_SYSROOT_DIR= 
 ! grep -q xnudrmd_virgl.c "$T/xnudrmd" || fail "PKG_CONFIG_LIBDIR skips host /usr/local fallback when cross-compiling"
 later; PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR= PKG_CONFIG_SYSROOT_DIR="$T/sysroot" mk PKG_CONFIG="$T/pc" PKG_CONFIG_LOCAL="$T/local-pc"
 ! grep -q xnudrmd_virgl.c "$T/xnudrmd" || fail "PKG_CONFIG_SYSROOT_DIR skips host /usr/local fallback when cross-compiling"
+later; PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR="$T/override-pc" PKG_CONFIG_SYSROOT_DIR="$T/sysroot" mk PKG_CONFIG="$T/pc" PKG_CONFIG_LOCAL="$T/local-pc"
+grep -q -e '-Wl,-rpath,/override/lib' "$T/xnudrmd" && ! grep -q -F "$T/sysroot" "$T/xnudrmd" \
+  || fail "PKG_CONFIG_SYSROOT_DIR is stripped from rpath when cross-compiling"
+mk clean; PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR="$T/override-pc" PKG_CONFIG_SYSROOT_DIR="$T/sysroot/" mk PKG_CONFIG="$T/pc" PKG_CONFIG_LOCAL="$T/local-pc"
+grep -q -e '-Wl,-rpath,/override/lib' "$T/xnudrmd" && ! grep -q -F "$T/sysroot" "$T/xnudrmd" \
+  || fail "trailing-slash PKG_CONFIG_SYSROOT_DIR is stripped from rpath when cross-compiling"
 
 echo "xnu-drm Makefile: pass"
