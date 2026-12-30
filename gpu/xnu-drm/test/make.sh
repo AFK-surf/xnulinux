@@ -15,4 +15,41 @@ later; mk VIRGL=1; grep -q -e '-DXNUDRM_VIRGL.* xnudrmd_virgl.c' "$T/xnudrmd" ||
 n=$(calls); mk VIRGL=1; [ "$(calls)" = "$n" ] || fail "nothing changed: nothing is built"
 later; mk VIRGL=0; ! grep -q xnudrmd_virgl.c "$T/xnudrmd" || fail "and gone again: built again, without it"
 mk clean; mk VIRGL=1 CFLAGS=-O0; grep -q -e '-O0 .*-DXNUDRM_VIRGL.* xnudrmd_virgl.c' "$T/xnudrmd" || fail "CFLAGS on the command line keeps the backend's flags"
+
+# Stand-in pkg-config that only searches PKG_CONFIG_PATH and PKG_CONFIG_LIBDIR
+# (like distros that omit /usr/local/lib{,64}/pkgconfig from their default search path).
+cat > "$T/pc" <<'EOF'
+#!/bin/sh
+mode=$1; pkg=$2; found=
+search="${PKG_CONFIG_PATH:-}${PKG_CONFIG_PATH:+:}${PKG_CONFIG_LIBDIR:-}"
+IFS=:
+for d in $search; do
+  [ -n "$d" ] && [ -f "$d/$pkg.pc" ] && { found="$d/$pkg.pc"; break; }
+done
+[ -n "$found" ] || exit 1
+case "$mode" in
+  --exists) exit 0 ;;
+  --cflags) awk -F': ' '/^Cflags:/{print $2}' "$found" ;;
+  --libs) awk -F': ' '/^Libs:/{print $2}' "$found" ;;
+  --variable=libdir) awk -F'=' '/^libdir=/{print $2}' "$found" ;;
+esac
+EOF
+chmod +x "$T/pc"
+mkdir -p "$T/empty-pc" "$T/local-pc" "$T/override-pc"
+printf 'libdir=/local/lib\nCflags: -I/local/include\nLibs: -L/local/lib -lvirglrenderer\n' > "$T/local-pc/virglrenderer.pc"
+printf 'libdir=/override/lib\nCflags: -I/override/include\nLibs: -L/override/lib -lvirglrenderer\n' > "$T/override-pc/virglrenderer.pc"
+
+mk clean; PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR= PKG_CONFIG_SYSROOT_DIR= mk PKG_CONFIG="$T/pc" PKG_CONFIG_LOCAL="$T/empty-pc"
+! grep -q xnudrmd_virgl.c "$T/xnudrmd" || fail "auto-detect without virglrenderer: no backend"
+later; PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR= PKG_CONFIG_SYSROOT_DIR= mk PKG_CONFIG="$T/pc" PKG_CONFIG_LOCAL="$T/local-pc"
+grep -q -e '-DXNUDRM_VIRGL -I/local/include.* xnudrmd_virgl.c -L/local/lib -lvirglrenderer -Wl,-rpath,/local/lib' "$T/xnudrmd" \
+  || fail "auto-detect finds virglrenderer in /usr/local pkgconfig path and embeds rpath"
+later; PKG_CONFIG_PATH="$T/override-pc" PKG_CONFIG_LIBDIR= PKG_CONFIG_SYSROOT_DIR= mk PKG_CONFIG="$T/pc" PKG_CONFIG_LOCAL="$T/local-pc"
+grep -q -e '-DXNUDRM_VIRGL -I/override/include.* xnudrmd_virgl.c -L/override/lib -lvirglrenderer -Wl,-rpath,/override/lib' "$T/xnudrmd" \
+  || fail "switching PKG_CONFIG_PATH takes precedence over /usr/local fallback and rebuilds without clean"
+later; PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR="$T/empty-pc" PKG_CONFIG_SYSROOT_DIR= mk PKG_CONFIG="$T/pc" PKG_CONFIG_LOCAL="$T/local-pc"
+! grep -q xnudrmd_virgl.c "$T/xnudrmd" || fail "PKG_CONFIG_LIBDIR skips host /usr/local fallback when cross-compiling"
+later; PKG_CONFIG_PATH= PKG_CONFIG_LIBDIR= PKG_CONFIG_SYSROOT_DIR="$T/sysroot" mk PKG_CONFIG="$T/pc" PKG_CONFIG_LOCAL="$T/local-pc"
+! grep -q xnudrmd_virgl.c "$T/xnudrmd" || fail "PKG_CONFIG_SYSROOT_DIR skips host /usr/local fallback when cross-compiling"
+
 echo "xnu-drm Makefile: pass"
