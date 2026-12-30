@@ -33,9 +33,13 @@ None of it is Apple's, and every artifact comes with its source.
 | on Mac hosts | `scripts/krun-vm.sh`, `install-krun-agent.sh`, krunkit (Apache-2.0) | | the Linux VM with virtio-gpu Venus; a launchd agent keeps it running |
 
 The host Linux is a stock arm64 distribution kernel (Ubuntu 24.04 is tested). It must use 4 KiB pages and 48-bit virtual
-addresses (`arm64.nolva` on a kernel that would use `FEAT_LPA2`). The CPU needs PAC (`FEAT_PAuth`), and Linux must run
-at EL1, not as a bare-metal VHE kernel at EL2 (`kvm-arm.mode=nvhe` on a DGX Spark). `fki.ko` refuses to load at EL2 or
-without PAC. The module rejects active 52-bit addressing (`TCR_EL1.DS`) or stage 1 permission indirection
+addresses (`arm64.nolva` on a kernel that would use `FEAT_LPA2`). By default the CPU needs PAC (`FEAT_PAuth`), and
+Linux must run at EL1, not as a bare-metal VHE kernel at EL2 (`kvm-arm.mode=nvhe` on a DGX Spark). `fki.ko` refuses to
+load at EL2 or, in its default build, without PAC. The experimental pocket-arm/no-PAC FKI build requires both
+`CONFIG_POCKET_ARM=1` and `CONFIG_XNU_NO_PAC=1`; it leaves Linux's PAC keys untouched, disables compiler branch
+protection, and reports no `FKI_CAP_PAC`. Its kernel collection must be linked with
+`scripts/kclink/kclink.py --no-pac`. That pass rewrites the supported PAC instructions in executable Mach-O sections,
+and is not yet a claim of full non-PAC XNU compatibility. The module rejects active 52-bit addressing (`TCR_EL1.DS`) or stage 1 permission indirection
 (`TCR2_EL1.PIE`). It reads `TCR2_EL1` only on CPUs that implement it.
 
 ### 2.2 The kernel kit
@@ -92,6 +96,13 @@ arm64e slices and both Vulkan drivers. The user's disk script installs the bundl
 2. **Memory.** `scripts/vm-install-fki-service.sh` with `LINUX_MEM`, `CARVE_BASE` and `CARVE_MB` for that host's
    physical memory map. The carve-out is RAM Linux never manages. The hosted kernel's `RAM_MB` has to fit inside it
    (8 GB → `RAM_MB=7900`). Reboot once.
+   For an experimental Raspberry Pi 5 profile, put `mem=4G nokaslr` on the single line in
+   `/boot/firmware/cmdline.txt`, reboot, then run `POCKET_ARM=1 scripts/vm-install-fki-service.sh`. It uses
+   `carve_base=0x100000000`, `carve_mb=3584`, and `CONFIG_POCKET_ARM=1 CONFIG_XNU_NO_PAC=1`; `xnulinux-boot.sh`
+   defaults the guest to `RAM_MB=3328`. FKI constrains this profile below 7.5 GiB, leaves the upper 512 MiB outside
+   the carve-out for firmware reservations, checks the host resource maps, and keeps the RP1 BAR window
+   (`0x1f00000000`) out of range. This layout still requires validation against the Pi's actual firmware reservations
+   and memory map before use.
 3. **Kit.** Unpack the release archive and place its `apple-kc-kit/` directory at `/opt/xnulinux/kit`.
    Install `/opt/xnulinux/kit/kc-free.bin` as `/lib/firmware/xnu/kc-free.bin`.
 4. **Default system.** Put the PureDarwin disk at `/var/lib/xnulinux/pd.img` with its `pd.conf`. Configure
@@ -160,5 +171,5 @@ Apple's installer (`tart` or another Virtualization.framework installer).
 | The keystore is fresh at every boot | FileVault-style data protection does not persist across reboots |
 | Changing the user's password | `sysadminctl -newPassword` fails (`Failed. (-14483)`) and the old password keeps working: `opendirectoryd` cannot add or update the SEP credential (`Access token exists and is already bound`), so the default password cannot be changed yet (#167). The keystore's fresh-at-boot state may be the reason but is unconfirmed |
 | GPU bridge: virtio-gpu (Venus), or virglrenderer on the host's own Vulkan driver (tested on a DGX Spark) | Mac hosts and the DGX Spark get the host GPU; other bare-metal hosts are untested |
-| Bare-metal hosts need their own carve-out layout (`mem=`, `carve_base`) | one layout per host model, set up when it is provisioned |
+| Bare-metal host profiles need hardware validation (including pocket-arm's memory map and the host GPU) | validate each profile against the board firmware reservations and device map before use |
 | `xnu.ko` built on the host at boot | needs kernel headers and a compiler on the host. Package it as DKMS |

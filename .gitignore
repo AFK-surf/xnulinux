@@ -1,3 +1,13 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # what running the tests leaves behind
 __pycache__/
+
+# Kbuild outputs from the external FKI module
+fki-ko/*.o
+fki-ko/*.ko
+fki-ko/*.mod*
+fki-ko/.*.cmd
+fki-ko/.*.d
+fki-ko/modules.order
+fki-ko/Module.symvers
+fki-ko/.tmp_versions/

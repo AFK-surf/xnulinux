@@ -37,8 +37,10 @@ unsigned long fki_caps(void)
 {
 	unsigned long caps = FKI_CAP_EXEC_ONLY;
 
+#ifndef CONFIG_XNU_NO_PAC
 	if (system_supports_address_auth())
 		caps |= FKI_CAP_PAC;
+#endif
 	return caps;
 }
 EXPORT_SYMBOL(fki_caps);
@@ -136,8 +138,18 @@ void fki_region_free(struct fki_region *r)
 }
 EXPORT_SYMBOL(fki_region_free);
 
-#define FKI_SCTLR_EN (SCTLR_ELx_ENIA | SCTLR_ELx_ENIB | SCTLR_ELx_ENDA | SCTLR_ELx_ENDB)
+#ifdef CONFIG_XNU_NO_PAC
+static __always_inline void keys_read(struct fki_pac_keys *k)
+{
+	memset(k, 0, sizeof(*k));
+}
 
+static __always_inline void keys_write(const struct fki_pac_keys *k)
+{
+	(void)k;
+}
+#else
+#define FKI_SCTLR_EN (SCTLR_ELx_ENIA | SCTLR_ELx_ENIB | SCTLR_ELx_ENDA | SCTLR_ELx_ENDB)
 static __always_inline void keys_read(struct fki_pac_keys *k)
 {
 	k->ia[0] = read_sysreg_s(SYS_APIAKEYLO_EL1); k->ia[1] = read_sysreg_s(SYS_APIAKEYHI_EL1);
@@ -158,6 +170,7 @@ static __always_inline void keys_write(const struct fki_pac_keys *k)
 	sysreg_clear_set(sctlr_el1, FKI_SCTLR_EN, k->sctlr_en & FKI_SCTLR_EN);
 	isb();
 }
+#endif
 
 void fki_fpsimd_forget(void)
 {
@@ -323,7 +336,17 @@ EXPORT_SYMBOL(fki_phys_peek);
 
 /* ---- contiguous memory and the top foreign window ---- */
 
-static unsigned long carve_base, carve_mb, reserve_mb;
+#ifdef CONFIG_POCKET_ARM
+#define FKI_POCKET_ARM_CARVE_BASE	0x100000000UL
+#define FKI_POCKET_ARM_CARVE_MB		3584UL
+#define FKI_POCKET_ARM_CARVE_END	0x1e0000000UL
+#define FKI_POCKET_ARM_RP1_BAR_BASE	0x1f00000000ULL
+static unsigned long carve_base = FKI_POCKET_ARM_CARVE_BASE;
+static unsigned long carve_mb = FKI_POCKET_ARM_CARVE_MB;
+#else
+static unsigned long carve_base, carve_mb;
+#endif
+static unsigned long reserve_mb;
 module_param(carve_base, ulong, 0444);
 module_param(carve_mb, ulong, 0444);
 module_param(reserve_mb, ulong, 0444);
@@ -353,6 +376,14 @@ static int fki_carve_check(unsigned long base, unsigned long len)
 		pr_err("fki: carve-out [%#lx, %#lx) overflows physical address space\n", base, end);
 		return -EINVAL;
 	}
+#ifdef CONFIG_POCKET_ARM
+	if (base != FKI_POCKET_ARM_CARVE_BASE || end > FKI_POCKET_ARM_CARVE_END ||
+	    end > FKI_POCKET_ARM_RP1_BAR_BASE) {
+		pr_err("fki: pocket-arm carve-out [%#lx, %#lx) must start at 4 GiB and end by 7.5 GiB (RP1 BARs start at %#llx)\n",
+		       base, end, FKI_POCKET_ARM_RP1_BAR_BASE);
+		return -EINVAL;
+	}
+#endif
 	/* (-ENOTSUPP: there is no firmware map to ask. An address the map does not have is no memory at all.) */
 	if (p_efi_mem_type && p_efi_mem_type(base) != -ENOTSUPP) {
 		unsigned long a;
@@ -796,9 +827,9 @@ int fki_arch_init(void)
 	 * These hosts are refused here, before a foreign kernel can be started on them (docs/hosted-service.md, 2.1):
 	 * - Linux at EL2, a bare-metal kernel with VHE. The foreign kernel is entered at Linux's own exception level and is
 	 *   built for EL1. kvm-arm.mode=nvhe on the command line keeps Linux at EL1; a guest is always there.
-	 * - no pointer authentication. fki_enter() switches the keys whatever fki_caps() said: without FEAT_PAuth (or with
-	 *   it hidden from this kernel) those registers are an undefined instruction, taken in the kernel with interrupts
-	 *   off on the first entry.
+	 * - no pointer authentication in the default build. fki_enter() switches the keys whatever fki_caps() said:
+	 *   without FEAT_PAuth (or with it hidden from this kernel) those registers are an undefined instruction, taken
+	 *   in the kernel with interrupts off on the first entry. The paired pocket-arm/no-PAC build leaves them untouched.
 	 * - 52-bit addresses with 4K pages (FEAT_LPA2). Descriptor bits 9:8 are then output address bits 51:50, where the
 	 *   foreign kernel's descriptors keep their shareability, and with a 52-bit VA Linux's tables have five levels,
 	 *   where fki_window_l1() reads four. arm64.nolva on the command line keeps Linux at 48 bits.
@@ -819,10 +850,18 @@ int fki_arch_init(void)
 		pr_err("fki: Linux runs at EL2 (VHE) here and a foreign kernel needs it at EL1: boot with kvm-arm.mode=nvhe, or use a guest\n");
 		return -ENODEV;
 	}
+#ifdef CONFIG_POCKET_ARM
+	if (carve_base != FKI_POCKET_ARM_CARVE_BASE || !carve_mb || carve_mb > FKI_POCKET_ARM_CARVE_MB) {
+		pr_err("fki: pocket-arm needs carve_base=0x100000000 and carve_mb in [1, 3584]\n");
+		return -EINVAL;
+	}
+#endif
+#ifndef CONFIG_XNU_NO_PAC
 	if (!system_supports_address_auth()) {
 		pr_err("fki: no pointer authentication (FEAT_PAuth) on this CPU, or this kernel does not use it: the foreign kernel's entry switches its keys\n");
 		return -ENODEV;
 	}
+#endif
 	for_each_possible_cpu(cpu) {
 		struct page *pg = alloc_pages(GFP_KERNEL, FKI_ALT_STACK_ORDER);
 

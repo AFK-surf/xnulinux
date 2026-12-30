@@ -16,6 +16,7 @@
 #   DISK (/var/tmp/mac.img)  RAM_MB (7900)  BOOTARGS  INPUT_IN (/var/tmp/xnu-input)
 #   FB_DUMP (/var/tmp/xnu-fb.raw)  KEYSTORE (/var/tmp/xnu-keystore.bin)  TRUSTCACHE (xnu/trustcache-mac.bin; empty: none)
 #   IMAGE (xnu/kc.bin: the kernel collection under /lib/firmware)  GPU (auto|off|remote, with GPU_REMOTE=host:port: gpu/xnu-m2v-remote)  CPUS (1: the hosted system's CPUs, 32 at most)  XNU_ARGS (more xnu.ko parameters)
+#   POCKET_ARM=1 (Raspberry Pi 5: 4G Linux + 3584 MiB carve-out; needs CONFIG_XNU_NO_PAC and CONFIG_POCKET_ARM)
 #   SERIAL  ECID  SOC_NAME  GPU_MODEL  DRAM_TYPE  DRAM_VENDOR  DISK_MEDIUM (System Information's and the device identifier's;
 #     unset or empty: made from the disk's boot UUID (SERIAL, ECID) or taken from the host)
 set -euo pipefail
@@ -65,7 +66,19 @@ fi
 MAC_CONF=${MAC_CONF:-/var/tmp/mac.conf}	# the disk's UUIDs: mk-macvm-disk.sh's, or mk-puredarwin-disk.sh's output
 [ -f "$MAC_CONF" ] && . "$MAC_CONF"
 # --disk is said for this start: it is the disk whatever a configuration file or the environment has for DISK
-DISK=${DISK_ARG:-${DISK:-/var/tmp/mac.img}}; RAM_MB=${RAM_MB:-7900}; GPU=${GPU:-auto}; CPUS=${CPUS:-1}
+DISK=${DISK_ARG:-${DISK:-/var/tmp/mac.img}}; POCKET_ARM=${POCKET_ARM:-0}; GPU=${GPU:-auto}; CPUS=${CPUS:-1}
+if [ "$POCKET_ARM" = 1 ]; then
+  RAM_MB=${RAM_MB:-3328}
+  CMDLINE=" $(cat /proc/cmdline) "
+  case "$CMDLINE" in *" mem=4G "*) ;; *) echo "xnulinux-boot.sh: pocket-arm requires Linux booted with mem=4G" >&2; exit 1;; esac
+  case "$CMDLINE" in *" nokaslr "*) ;; *) echo "xnulinux-boot.sh: pocket-arm requires nokaslr to keep the Linux image out of the carve-out" >&2; exit 1;; esac
+  if ! [[ "$RAM_MB" =~ ^[0-9]+$ ]] || [ "$RAM_MB" -lt 1 ] || [ "$RAM_MB" -gt 3328 ]; then
+    echo "xnulinux-boot.sh: pocket-arm RAM_MB must be in [1, 3328] (the rest of the 3584 MiB region holds the image and boot data)" >&2
+    exit 1
+  fi
+else
+  RAM_MB=${RAM_MB:-7900}
+fi
 INPUT_IN=${INPUT_IN:-/var/tmp/xnu-input}; FB_DUMP=${FB_DUMP:-/var/tmp/xnu-fb.raw}
 KEYSTORE=${KEYSTORE:-/var/tmp/xnu-keystore.bin}; TRUSTCACHE=${TRUSTCACHE-xnu/trustcache-mac.bin}; IMAGE=${IMAGE:-xnu/kc.bin}
 BOOTARGS=${BOOTARGS:-amfi_get_out_of_my_way=1 lp-sip0=2050 bt-transport-override=10}
@@ -83,9 +96,17 @@ build() {	# a module; on failure its compiler errors, modpost's, and what make s
 # with the kernel's symbols. Without a Module.symvers there are no headers to build against: the start stops here.
 FKI_BUILTIN=$(awk '$2 == "fki_version" && $3 == "vmlinux" { print 1; exit }' "$K/Module.symvers")
 if [ -n "$FKI_BUILTIN" ]; then
+  if [ "$POCKET_ARM" = 1 ]; then
+    echo "xnulinux-boot.sh: pocket-arm requires an fki.ko module built with CONFIG_POCKET_ARM=1 CONFIG_XNU_NO_PAC=1" >&2
+    exit 1
+  fi
   build xnu-ko
 else
-  build fki-ko
+  if [ "$POCKET_ARM" = 1 ]; then
+    build fki-ko "CONFIG_POCKET_ARM=1 CONFIG_XNU_NO_PAC=1"
+  else
+    build fki-ko
+  fi
   build xnu-ko "KBUILD_EXTRA_SYMBOLS=$PWD/fki-ko/Module.symvers"
 fi
 # XNU prints a lot (console lines, kprintf): to the ring buffer only (journalctl -k, scripts/vm-dmesg-shell.sh), not the
