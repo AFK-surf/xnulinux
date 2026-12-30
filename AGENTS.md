@@ -22,8 +22,11 @@ it differs.
 - No Apple binaries are in the repository or its releases: no kexts, kernelcaches, system disks, trust caches, and no
   prebuilt `xnu.ko` (it is built on the host against the running kernel, `docs/hosted-service.md`). Users bring Apple's
   parts from their own installation; the documentation does not interpret Apple's license for them.
-- The host must use 4 KiB pages and 48-bit virtual addresses. It is an arm64 Linux at EL1 with hardware pointer
-  authentication (`FEAT_PAuth`), and `fki.ko` refuses a kernel at EL2 (VHE) or a CPU without PAC. The module rejects
+- The host must use 4 KiB pages and 48-bit virtual addresses. It is an arm64 Linux at EL1; by default it must have
+  hardware pointer authentication (`FEAT_PAuth`). The experimental pocket-arm/no-PAC FKI build requires both
+  `CONFIG_POCKET_ARM=1` and `CONFIG_XNU_NO_PAC=1`; it leaves PAC keys untouched, disables compiler branch protection,
+  and requires a kernel collection translated with `scripts/kclink/kclink.py --no-pac`. `fki.ko` refuses a kernel at
+  EL2 (VHE), and its default build refuses a CPU without PAC. The module rejects
   active 52-bit addressing (`TCR_EL1.DS`, `FEAT_LPA2`) or stage 1 permission indirection (`TCR2_EL1.PIE`, `FEAT_S1PIE`).
   It reads `TCR2_EL1` only on CPUs that implement it. Nothing here depends on one particular hypervisor or virtual
   machine monitor; a host-specific integration lives in that host's own project and meets xnulinux at `fki.h`.

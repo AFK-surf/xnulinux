@@ -106,8 +106,8 @@ the system volume, AMFI is patched and SIP relaxed, and memory access is slower 
 
 ## Requirements
 
-- An arm64 Linux host with PAC (`FEAT_PAuth`), 4 KiB pages, 48-bit virtual addresses (`arm64.nolva` on a kernel that
-  would use `FEAT_LPA2`), stage 1 permission indirection (`TCR2_EL1.PIE`) off, and at least 16 GB of RAM (8 GB reserved
+- An arm64 Linux host with PAC (`FEAT_PAuth`) by default, 4 KiB pages, 48-bit virtual addresses (`arm64.nolva` on a
+  kernel that would use `FEAT_LPA2`), stage 1 permission indirection (`TCR2_EL1.PIE`) off, and at least 16 GB of RAM (8 GB reserved
   for the hosted kernel). Tested on:
   - **NVIDIA DGX Spark** (bare-metal Ubuntu 24.04.5 LTS aarch64, Linux `7.0.0-1025-nvidia`; CPU rendering for now).
   - **Apple Silicon Mac (M1 or later)** running an arm64 Linux VM (`krunkit` for GPU access via virtio-gpu Venus, or
