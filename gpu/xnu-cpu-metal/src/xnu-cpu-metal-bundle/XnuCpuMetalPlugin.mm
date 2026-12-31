@@ -57,6 +57,39 @@
 @end
 
 static bool xcmTraceOn() { static bool on = getenv("XNU_CPU_METAL_TRACE") != nullptr; return on; }
+static bool xcmIsChromiumGpuProcess() {
+    static bool hit = false;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *prog = getprogname();
+        if (!prog) return;
+        if (strstr(prog, "Chrome Helper") != nullptr ||
+            strstr(prog, "Chromium Helper") != nullptr ||
+            strstr(prog, "Electron Helper") != nullptr) {
+            hit = true;
+        }
+    });
+    return hit;
+}
+// Matches gpu/xnu-m2v-remote/switch.c remote-renderer selection.
+static bool xcmIsRemoteBackend() {
+    static bool remote = false;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *env = getenv("XM2V_REMOTE");
+        if (env && env[0]) {
+            remote = true;
+            return;
+        }
+        char args[1024] = "";
+        size_t n = sizeof(args) - 1;
+        if (sysctlbyname("kern.bootargs", args, &n, nullptr, 0) == 0) {
+            const char *p = strstr(args, "xm2v-remote=");
+            remote = p && (p == args || p[-1] == ' ') && p[12] != '\0' && p[12] != '0' && p[12] != ' ';
+        }
+    });
+    return remote;
+}
 
 static NSError *xcmError(NSString *domain, NSInteger code, const char *fallback) {
     const char *msg = xm2v_last_error();
@@ -2733,7 +2766,10 @@ static uint64_t xcmDev_registryID(id, SEL) { return gRegistryID; }
 static BOOL xcmDev_isLowPower(id, SEL) { return NO; }
 static BOOL xcmDev_isHeadless(id, SEL) { return NO; }
 static BOOL xcmDev_isRemovable(id, SEL) { return NO; }
-static BOOL xcmDev_hasUnifiedMemory(id, SEL) { return YES; }
+static BOOL xcmDev_hasUnifiedMemory(id, SEL) {
+    if (xcmIsChromiumGpuProcess() && xcmIsRemoteBackend()) return NO;
+    return YES;
+}
 static NSUInteger xcmDev_maxBufferLength(id, SEL) {
     if (gCapsKnown) return (NSUInteger)gCaps.maxBufferLength;
     return gXm2vDevice ? (NSUInteger)xm2v_device_max_buffer_length(gXm2vDevice) : (256 * 1024 * 1024);
@@ -2786,10 +2822,12 @@ static bool xcmBridgeSupportsFamily(int64_t family) {
 }
 static BOOL xcmDev_supportsFamily(id, SEL, MTLGPUFamily family) {
     if (xcmBridgeSupportsFamily((int64_t)family)) return YES;
-    // Report Apple1/Apple2, Mac1/Mac2, Common1..3 so QuartzCore enables framebuffer fetch (programmable blending)
-    // and standard macOS/Apple GPU paths that lavapipe + metal2vulkan support.
+    // Report Apple1/Apple2 for QuartzCore/WindowServer programmable blending,
+    // but NOT for Chromium/ANGLE GPU helpers so ANGLE uses standard discrete
+    // Mac2 render-target ping-pong instead of undefined in-place attachment reads.
     switch ((int64_t)family) {
         case 1001: case 1002:             // MTLGPUFamilyApple1..Apple2
+            return xcmIsChromiumGpuProcess() ? NO : YES;
         case 2001: case 2002:             // MTLGPUFamilyMac1..Mac2
         case 3001: case 3002: case 3003:  // MTLGPUFamilyCommon1..Common3
             return YES;
