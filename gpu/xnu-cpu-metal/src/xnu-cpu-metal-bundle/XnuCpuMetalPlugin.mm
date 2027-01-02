@@ -1062,11 +1062,20 @@ static XcmFunction *xcmLookupCIKernelFunction(XcmLibrary *lib, NSString *name) {
 }
 
 @implementation XcmLibrary
+// Only retain _metallibData for non-fat MTLB libraries that xcmExtractFunctionBitcode /
+// xcmLookupCIKernelFunction can actually inspect (CoreImage file_type==1 or <= 16 MiB).
+// Fat framework libraries (e.g. QuartzCore's 179 MiB 0xcafebabe default.metallib) are
+// rejected by both helpers; releasing them here avoids pinning ~180-376 MiB per process.
 - (instancetype)initWithHandle:(Xm2vLibrary *)h device:(id)dev data:(NSData *)data {
     if ((self = [super init])) {
         _handle = h;
         _device = dev;
-        _metallibData = data;
+        BOOL keepData = NO;
+        if (data && data.length >= 88 && memcmp(data.bytes, "MTLB", 4) == 0) {
+            const uint8_t *b = (const uint8_t *)data.bytes;
+            if (b[10] == 1 || data.length <= (16u << 20)) keepData = YES;
+        }
+        _metallibData = keepData ? data : nil;
     }
     return self;
 }
@@ -1567,8 +1576,10 @@ static void xcmSharedEventNotified(void *context, uint64_t value) {
     NSMutableArray<XcmTexture *> *_dirtyIOSurfaceTextures;
     NSMutableArray *_retainedResources;
     dispatch_group_t _handlersGroup;
+    dispatch_group_t _waitGroup;
     pthread_t _handlersThread;
     BOOL _committed;
+    BOOL _waitStarted;
     BOOL _handlersFired;
     BOOL _iosurfaceFlushed;
     BOOL _retainedReleased;
@@ -2305,6 +2316,7 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
         _dirtyIOSurfaceTextures = [NSMutableArray array];
         _retainedResources = [NSMutableArray array];
         _handlersGroup = dispatch_group_create();
+        _waitGroup = dispatch_group_create();
     }
     return self;
 }
@@ -2375,6 +2387,32 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
             if (_displayOnly) [tex displayWriteDone];
         }
         [_dirtyIOSurfaceTextures removeAllObjects];
+    }
+}
+- (void)_waitForGpuOnce {
+    BOOL doWait = NO;
+    @synchronized(self) {
+        if (!_waitStarted) {
+            _waitStarted = YES;
+            doWait = YES;
+            dispatch_group_enter(_waitGroup);
+        }
+    }
+    if (doWait) {
+        if (_handle) {
+            bool wok = xm2v_command_buffer_wait_until_completed(_handle, 0);
+            if (!wok || xcmTraceOn()) {
+                uint32_t st = xm2v_command_buffer_status(_handle);
+                char ebuf[256] = {};
+                if (!wok) xm2v_command_buffer_error(_handle, ebuf, sizeof(ebuf));
+                fprintf(stderr, "XCM cb-done cb=%p wok=%d status=%u err=%s\n",
+                        (__bridge void *)self, wok, st, ebuf[0] ? ebuf : (wok ? "ok" : xm2v_last_error()));
+            }
+        }
+        [self _flushIOSurfacesOnce];
+        dispatch_group_leave(_waitGroup);
+    } else {
+        dispatch_group_wait(_waitGroup, DISPATCH_TIME_FOREVER);
     }
 }
 - (void)_fireHandlersOnce {
@@ -2482,17 +2520,7 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
         static dispatch_once_t once;
         dispatch_once(&once, ^{ waitQ = dispatch_queue_create("xcm.cb.wait", DISPATCH_QUEUE_CONCURRENT); });
         dispatch_async(waitQ, ^{
-            if (_handle) {
-                bool wok = xm2v_command_buffer_wait_until_completed(_handle, 0);
-                uint32_t st = xm2v_command_buffer_status(_handle);
-                if (!wok || xcmTraceOn()) {
-                    char ebuf[256] = {};
-                    if (!wok) xm2v_command_buffer_error(_handle, ebuf, sizeof(ebuf));
-                    fprintf(stderr, "XCM cb-done cb=%p wok=%d status=%u err=%s\n",
-                            (__bridge void *)self, wok, st, ebuf[0] ? ebuf : (wok ? "ok" : xm2v_last_error()));
-                }
-            }
-            [self _flushIOSurfacesOnce];
+            [self _waitForGpuOnce];
             [self _fireHandlersOnce];
             [self _releaseRetainedResourcesOnce];
         });
@@ -2520,8 +2548,7 @@ static BOOL xcmCommandBufferFlushedIOSurfaces(id cmdBuf) {
     if (previous) [previous waitUntilCompleted];
 }
 - (void)waitUntilCompleted {
-    if (_handle) xm2v_command_buffer_wait_until_completed(_handle, 0);
-    [self _flushIOSurfacesOnce];
+    [self _waitForGpuOnce];
     [self _fireHandlersOnce];
     [self _releaseRetainedResourcesOnce];
 }
@@ -3245,7 +3272,8 @@ static id xcmDev_newTextureIOSurface(id self, SEL, MTLTextureDescriptor *desc, I
         CFRetain(surface);
         tex->_iosurface = surface;
         tex->_iosurfacePlane = plane;
-        [tex syncFromIOSurfaceIfNeeded];
+        /* Sync lazily on first read/sample/blit/MTLLoadActionLoad so MTLLoadActionClear
+         * render-target tiles skip uploading stale/blank IOSurface contents. */
     }
     return tex;
 }
