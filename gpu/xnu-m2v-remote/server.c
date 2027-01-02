@@ -12,6 +12,9 @@
 // event's wait) run on a thread of their own, so that what they wait for can still arrive.
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
@@ -259,9 +262,58 @@ static void serve(void) {
             st_changed += on; st_whole += n;
             answer2(h.req, &ok, 8, out, on); break; }
 
+        case OP_LIBRARY_BY_HASH: {
+            uint64_t nid = sv_u64(&m); void *d = sv_obj(sv_u64(&m));
+            uint64_t len = sv_u64(&m), h0 = sv_u64(&m), h1 = sv_u64(&m);
+            void *l = 0;
+            if (d && !sv_bad && cache && *cache && len >= 65536) {
+                char path[768];
+                snprintf(path, sizeof path, "%s/libs/%llu-%016llx-%016llx.metallib", cache,
+                         (unsigned long long)len, (unsigned long long)h0, (unsigned long long)h1);
+                int cfd = open(path, O_RDONLY);
+                if (cfd >= 0) {
+                    struct stat st;
+                    if (fstat(cfd, &st) == 0 && (uint64_t)st.st_size == len) {
+                        void *map = mmap(0, (size_t)len, PROT_READ, MAP_SHARED, cfd, 0);
+                        if (map != MAP_FAILED) {
+                            l = xm2v_library_new_with_data(d, map, (size_t)len);
+                            munmap(map, (size_t)len);
+                        }
+                    }
+                    close(cfd);
+                }
+            }
+            if (l) sv_set(nid, l);
+            sv_answer_u64(h.req, l != 0); break; }
         case OP_xm2v_library_new_with_data: {
             uint64_t nid = sv_u64(&m); void *d = sv_obj(sv_u64(&m));
-            void *l = d && !sv_bad ? xm2v_library_new_with_data(d, m, sv_left(m)) : 0;
+            size_t left = sv_left(m);
+            void *l = d && !sv_bad ? xm2v_library_new_with_data(d, m, left) : 0;
+            if (l && cache && *cache && left >= 65536) {
+                uint64_t half = left / 2;
+                uint64_t h0 = xr_hash(m, half), h1 = xr_hash(m + half, left - half);
+                char ldir[640], path[768], tmp[800];
+                snprintf(ldir, sizeof ldir, "%s/libs", cache);
+                mkdir(cache, 0755); mkdir(ldir, 0755);
+                snprintf(path, sizeof path, "%s/%llu-%016llx-%016llx.metallib", ldir,
+                         (unsigned long long)left, (unsigned long long)h0, (unsigned long long)h1);
+                struct stat st;
+                if (stat(path, &st) != 0) {
+                    snprintf(tmp, sizeof tmp, "%s.tmp.%d", path, (int)getpid());
+                    int cfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                    if (cfd >= 0) {
+                        size_t woff = 0; bool wok = true;
+                        while (woff < left) {
+                            ssize_t w = write(cfd, m + woff, left - woff);
+                            if (w < 0 && errno == EINTR) continue;
+                            if (w <= 0) { wok = false; break; }
+                            woff += (size_t)w;
+                        }
+                        close(cfd);
+                        if (wok) { if (rename(tmp, path) != 0) unlink(tmp); } else unlink(tmp);
+                    }
+                }
+            }
             sv_set(nid, l); if (!l) sv_fail(h.op);
             sv_answer_u64(h.req, l != 0); break; }
         case OP_xm2v_library_new_function_with_descriptor: {
@@ -426,6 +478,12 @@ int main(int argc, char **argv) {
         pid_t p = fork();
         if (p) { close(fd); continue; }
         close(ls);
+        if (cache && *cache) {
+            char mdir[512]; snprintf(mdir, sizeof mdir, "%s/mesa", cache);
+            mkdir(cache, 0755); mkdir(mdir, 0755);
+            setenv("MESA_SHADER_CACHE_DIR", mdir, 0);
+            setenv("MESA_DISK_CACHE_SINGLE_FILE", "1", 0);
+        }
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
         int sz = 4 << 20; setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof sz); setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
         serve();
