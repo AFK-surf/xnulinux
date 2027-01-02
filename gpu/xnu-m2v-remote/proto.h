@@ -14,22 +14,57 @@ struct xr_ans { uint64_t req; uint64_t len; };
 #define XR_CALLBACK (~0ull)
 #define XR_PAGE 4096ull	// the unit a buffer's changes are found and sent in
 #define XR_VERSION 7
+#define OP_LIBRARY_BY_HASH 0x7f01u
 #define XR_MAX_MSG ((4ull << 30) + (1 << 20))	// a buffer's first contents are one message, and a buffer is 4 GB at most
-// A page's fingerprint: what changed since it was last sent is found by comparing these.
-static inline uint64_t xr_hash(const uint8_t *p, uint64_t n) {
-    uint64_t h0 = 0x9e3779b97f4a7c15ull, h1 = 0xc2b2ae3d27d4eb4full, h2 = 0x165667b19e3779f9ull, h3 = 0x27d4eb2f165667c5ull, v[4];
-    while (n >= 32) {
-        __builtin_memcpy(v, p, 32);
-        h0 = (h0 ^ v[0]) * 0x9fb21c651e98df25ull; h0 ^= h0 >> 29;
-        h1 = (h1 ^ v[1]) * 0x9fb21c651e98df25ull; h1 ^= h1 >> 29;
-        h2 = (h2 ^ v[2]) * 0x9fb21c651e98df25ull; h2 ^= h2 >> 29;
-        h3 = (h3 ^ v[3]) * 0x9fb21c651e98df25ull; h3 ^= h3 >> 29;
-        p += 32; n -= 32;
+// A page's fingerprint: bit-exact 64-bit dual-CRC32 (low=CRC32C, high=IEEE CRC32).
+// Uses ARMv8 FEAT_CRC32 instructions on aarch64 (Cortex-A72, Neoverse-N1, Apple Silicon) with a bit-exact software fallback.
+#include <pthread.h>
+static uint32_t xr_crc32c_tab[256], xr_crc32_tab[256];
+static pthread_once_t xr_crc32_once = PTHREAD_ONCE_INIT;
+static void xr_crc32_init_once(void) {
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t cc = i, ci = i;
+        for (int b = 0; b < 8; b++) {
+            cc = (cc & 1u) ? ((cc >> 1) ^ 0x82F63B78u) : (cc >> 1);
+            ci = (ci & 1u) ? ((ci >> 1) ^ 0xEDB88320u) : (ci >> 1);
+        }
+        xr_crc32c_tab[i] = cc; xr_crc32_tab[i] = ci;
     }
-    while (n) { h0 = (h0 ^ *p++) * 0x100000001b3ull; n--; }
-    h0 ^= h1 * 3 + (h2 << 7 | h2 >> 57) + (h3 << 19 | h3 >> 45);
-    h0 ^= h0 >> 32; h0 *= 0xd6e8feb86659fd93ull; h0 ^= h0 >> 32;
-    return h0;
+}
+static inline uint64_t xr_hash_sw(const uint8_t *p, uint64_t n) {
+    pthread_once(&xr_crc32_once, xr_crc32_init_once);
+    uint32_t cc = 0xFFFFFFFFu, ci = 0xFFFFFFFFu;
+    for (uint64_t i = 0; i < n; i++) {
+        uint8_t b = p[i];
+        cc = (cc >> 8) ^ xr_crc32c_tab[(cc ^ b) & 0xFFu];
+        ci = (ci >> 8) ^ xr_crc32_tab[(ci ^ b) & 0xFFu];
+    }
+    return ((uint64_t)(ci ^ 0xFFFFFFFFu) << 32) | (uint64_t)(cc ^ 0xFFFFFFFFu);
+}
+#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+static __attribute__((noinline, target("+crc"))) uint64_t xr_hash_arm64_crc(const uint8_t *p, uint64_t n) {
+    uint32_t cc = 0xFFFFFFFFu, ci = 0xFFFFFFFFu;
+    uint64_t i = 0;
+    while (i + 8 <= n) {
+        uint64_t w; __builtin_memcpy(&w, p + i, 8);
+        __asm__("crc32cx %w0, %w0, %x1" : "+r"(cc) : "r"(w));
+        __asm__("crc32x %w0, %w0, %x1" : "+r"(ci) : "r"(w));
+        i += 8;
+    }
+    while (i < n) {
+        uint32_t b = p[i++];
+        __asm__("crc32cb %w0, %w0, %w1" : "+r"(cc) : "r"(b));
+        __asm__("crc32b %w0, %w0, %w1" : "+r"(ci) : "r"(b));
+    }
+    return ((uint64_t)(ci ^ 0xFFFFFFFFu) << 32) | (uint64_t)(cc ^ 0xFFFFFFFFu);
+}
+#endif
+static inline uint64_t xr_hash(const uint8_t *p, uint64_t n) {
+#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+    return xr_hash_arm64_crc(p, n);
+#else
+    return xr_hash_sw(p, n);
+#endif
 }
 
 // A region of a texture in the caller's memory: `rows` rows of `rowlen` bytes, `stride` apart, in each of `d` images

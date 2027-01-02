@@ -19,6 +19,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+#include <time.h>
 #include <unistd.h>
 #ifdef XR_SWITCH	// built into the library that is either (switch.c): these are the remote ones, under other names
 #include "gen_rename.h"
@@ -49,6 +50,7 @@ struct xh {
     struct xh *buf;	// a texture's buffer; an argument encoder's argument buffer
     uint64_t serial;	// ids are used again: this is not
     uint64_t fmt;	// a texture's pixel format, 0 when it was not said
+    uint64_t *rhash; uint64_t rhash_bands, rhash_rowlen, rhash_rows; bool rhash_valid;
     // a buffer
     uint8_t *mem; uint64_t len; uint64_t *hash; uint64_t opts; bool mapped;
     struct xh *last_cb; uint32_t last_idx;
@@ -71,6 +73,7 @@ unsigned long xm2v_remote_answers, xm2v_remote_bytes_out, xm2v_remote_bytes_in, 
 
 struct waiter { uint64_t req; uint8_t *data; uint64_t len; bool done; pthread_cond_t cv; struct waiter *next; uint64_t status_of, status_serial; };	// status_of: nobody waits, the answer is the status of the command buffer with that id and serial
 static pthread_mutex_t rp_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t rp_wake = PTHREAD_COND_INITIALIZER;
 static struct waiter *rp_waiters;
 static int xr_nwait;	// answers being waited for
 struct notify { uint64_t token; Xm2vSharedEventNotifyFn fn; void *ctx; uint64_t value; struct notify *next; };
@@ -81,6 +84,7 @@ static void xr_die(const char *what) {
     xr_dead = true;
     pthread_mutex_lock(&rp_mu);
     for (struct waiter *w = rp_waiters; w; w = w->next) { w->done = true; pthread_cond_signal(&w->cv); }
+    pthread_cond_broadcast(&rp_wake);
     pthread_mutex_unlock(&rp_mu);
 }
 static void xr_write(const void *p, size_t n) {
@@ -123,7 +127,7 @@ static void xr_free(struct xh *h) {
     xr_free_ids[xr_nfree++] = h->id;
     xr_tab[h->id] = 0;
     if (h->mem) { if (h->mapped) munmap(h->mem, (h->len + 16383) & ~16383ull); else free(h->mem); }
-    free(h->hash); free(h->ref); free(h->refw); free(h->err);
+    free(h->hash); free(h->rhash); free(h->ref); free(h->refw); free(h->err);
     h->id = 0; h->kind = 0;
     free(h);
 }
@@ -162,6 +166,7 @@ static uint64_t xr_req(void) {
     pthread_mutex_lock(&rp_mu);
     w->req = xr_cur_req = xr_next_req++;
     w->next = rp_waiters; rp_waiters = w; xr_nwait++;
+    pthread_cond_signal(&rp_wake);
     pthread_mutex_unlock(&rp_mu);
     return w->req;
 }
@@ -196,8 +201,22 @@ static bool xr_read(void *p, size_t n) {
         long r = xr_kcall(xr_kin, 2, XNUDRM_MAX_MSG - 4096, 0, 0);
         if (r < 0) return false;
         xr_kpos = 0; xr_klen = r;
-        // nothing there: ask again soon while somebody waits for an answer, now and then otherwise (a shared event's notification)
-        if (!r) { if (xr_nwait || idle < 20) { usleep(idle++ < 50 ? 30 : 200); } else usleep(4000); }
+        // nothing there: snappy while answers are awaited, wakeable backoff when idle
+        if (!r) {
+            if (xr_nwait || idle < 20) {
+                usleep(idle++ < 50 ? 30 : 200);
+            } else {
+                pthread_mutex_lock(&rp_mu);
+                if (!xr_nwait && !xr_dead) {
+                    long ms = (rp_waiters || rp_notifies) ? 20 : 100;
+                    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+                    ts.tv_nsec += ms * 1000000L;
+                    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += ts.tv_nsec / 1000000000L; ts.tv_nsec %= 1000000000L; }
+                    pthread_cond_timedwait(&rp_wake, &rp_mu, &ts);
+                }
+                pthread_mutex_unlock(&rp_mu);
+            }
+        }
     }
     if (xr_conn) return true;
 #endif
@@ -280,7 +299,7 @@ static void xr_ref_buffer(struct xh *owner, struct xh *b, bool write) {
 }
 // A texture over a buffer: the buffer is what goes and comes. Written only where the GPU may write the texture: a buffer
 // that is only sampled is not looked through for changes after every frame.
-static void xr_ref_texture(struct xh *owner, struct xh *t, bool write) { if (t && t->buf) xr_ref_buffer(owner, t->buf, write); }
+static void xr_ref_texture(struct xh *owner, struct xh *t, bool write) { if (t && write) t->rhash_valid = false; if (t && t->buf) xr_ref_buffer(owner, t->buf, write); }
 // Takes changed ranges of buffers from an answer: (id, offset, length, bytes) until the end.
 static void xr_take_ranges(const uint8_t *d, const uint8_t *end, struct xh *only) {
     while (d + 24 <= end) {
@@ -493,19 +512,83 @@ static bool xr_tex_layout(const Xm2vTexture *tex, struct xr_lay *L, uint64_t bpr
         xr_layout(L, bpr, bpi, h, d, (w + bw - 1) / bw * bytes, ((h ? h : 1) + bh - 1) / bh)) return true;
     return xr_layout(L, bpr, bpi, h, d, 0, 0);
 }
+enum { XR_TBAND = 8 };
+static uint64_t xr_tex_band_hash(const uint8_t *base, uint64_t stride, uint64_t rowlen, uint64_t r0, uint64_t r1) {
+    if (stride == rowlen) return xr_hash(base + r0 * stride, (r1 - r0) * rowlen);
+    uint64_t h = 0x9e3779b97f4a7c15ull;
+    for (uint64_t r = r0; r < r1; r++) {
+        h ^= xr_hash(base + r * stride, rowlen) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+    }
+    return h;
+}
+static void xr_tex_send_rows(const Xm2vTexture *tex, uint64_t x, uint64_t y, uint64_t z, uint64_t w, uint64_t h, uint64_t d,
+                             uint64_t mip, uint64_t slice, const uint8_t *bytes, uint64_t bpr, uint64_t bpi, const struct xr_lay *L) {
+    uint8_t *packed = 0;
+    if (!xr_lay_dense(L)) { packed = malloc(L->packed + 8); if (!packed) return; xr_lay_pack(L, packed, bytes); }
+    xr_lock();
+    uint8_t *m = xr_begin(OP_xm2v_texture_replace_region, 0);
+    uint64_t a[13] = { XID(tex), x, y, z, w, h, d, mip, slice, bpr, bpi, L->rowlen, L->rows };
+    m = xr_bytes(m, a, sizeof a);
+    xr_end_raw(m, packed ? packed : bytes, L->packed);
+    xr_unlock();
+    free(packed);
+}
+static void xr_tex_update_rhash(struct xh *t, const uint8_t *base, uint64_t stride, uint64_t rowlen, uint64_t rows) {
+    uint64_t nb = (rows + XR_TBAND - 1) / XR_TBAND;
+    xr_lock();
+    if (t->rhash_bands != nb) { free(t->rhash); t->rhash = malloc(nb * 8); t->rhash_bands = t->rhash ? nb : 0; }
+    if (t->rhash) {
+        for (uint64_t b = 0; b < nb; b++) {
+            uint64_t r0 = b * XR_TBAND, r1 = r0 + XR_TBAND < rows ? r0 + XR_TBAND : rows;
+            t->rhash[b] = xr_tex_band_hash(base, stride, rowlen, r0, r1);
+        }
+        t->rhash_rowlen = rowlen; t->rhash_rows = rows; t->rhash_valid = true;
+    }
+    xr_unlock();
+}
 bool xm2v_texture_replace_region(const Xm2vTexture *tex, uint64_t x, uint64_t y, uint64_t z, uint64_t w, uint64_t h, uint64_t d,
                                  uint64_t mip, uint64_t slice, const void *bytes, uint64_t bpr, uint64_t bpi) {
     struct xr_lay L;
     if (!tex || !bytes || !xr_tex_layout(tex, &L, bpr, bpi, w, h, d)) return false;
-    uint8_t *packed = 0;
-    if (!xr_lay_dense(&L)) { packed = malloc(L.packed + 8); if (!packed) return false; xr_lay_pack(&L, packed, bytes); }
-    xr_lock();
-    uint8_t *m = xr_begin(OP_xm2v_texture_replace_region, 0);
-    uint64_t a[13] = { XID(tex), x, y, z, w, h, d, mip, slice, bpr, bpi, L.rowlen, L.rows };
-    m = xr_bytes(m, a, sizeof a);
-    xr_end_raw(m, packed ? packed : bytes, L.packed);
-    xr_unlock();
-    free(packed);
+    struct xh *t = (struct xh *)tex;
+    const uint8_t *src = (const uint8_t *)bytes;
+    // Uncompressed full-2D level-0 slice-0 upload: diff 8-row bands with FEAT_CRC32 and send only changed row runs.
+    if (x == 0 && y == 0 && z == 0 && mip == 0 && slice == 0 && d == 1 && L.rowlen && L.rows == h && h >= 32) {
+        uint64_t nb = (h + XR_TBAND - 1) / XR_TBAND;
+        uint64_t *cur = malloc(nb * 8);
+        if (cur) {
+            for (uint64_t b = 0; b < nb; b++) {
+                uint64_t r0 = b * XR_TBAND, r1 = r0 + XR_TBAND < h ? r0 + XR_TBAND : h;
+                cur[b] = xr_tex_band_hash(src, L.stride, L.rowlen, r0, r1);
+            }
+            xr_lock();
+            bool diff = t->rhash_valid && t->rhash && t->rhash_bands == nb && t->rhash_rowlen == L.rowlen && t->rhash_rows == h;
+            uint64_t *old = 0;
+            if (diff) { old = malloc(nb * 8); if (old) memcpy(old, t->rhash, nb * 8); else diff = false; }
+            if (t->rhash_bands != nb) { free(t->rhash); t->rhash = malloc(nb * 8); t->rhash_bands = t->rhash ? nb : 0; }
+            if (t->rhash) { memcpy(t->rhash, cur, nb * 8); t->rhash_rowlen = L.rowlen; t->rhash_rows = h; t->rhash_valid = true; }
+            xr_unlock();
+            if (diff) {
+                uint64_t run = ~0ull;
+                for (uint64_t b = 0; b <= nb; b++) {
+                    bool dirty = b < nb && cur[b] != old[b];
+                    if (dirty) { if (run == ~0ull) run = b; continue; }
+                    if (run == ~0ull) continue;
+                    uint64_t r0 = run * XR_TBAND, r1 = b * XR_TBAND < h ? b * XR_TBAND : h, rh = r1 - r0;
+                    struct xr_lay sub;
+                    if (xr_tex_layout(tex, &sub, bpr, 0, w, rh, 1))
+                        xr_tex_send_rows(tex, 0, r0, 0, w, rh, 1, 0, 0, src + r0 * L.stride, bpr, 0, &sub);
+                    run = ~0ull;
+                }
+                free(old); free(cur);
+                return true;
+            }
+            free(cur);
+        }
+    } else {
+        xr_lock(); t->rhash_valid = false; xr_unlock();
+    }
+    xr_tex_send_rows(tex, x, y, z, w, h, d, mip, slice, src, bpr, bpi, &L);
     return true;
 }
 // A read-back of a page or more says what the destination holds now (a fingerprint for each XR_PAGE of it), and only the
@@ -547,6 +630,8 @@ bool xm2v_texture_get_bytes(const Xm2vTexture *tex, void *out, uint64_t bpr, uin
         if (dense) memcpy((uint8_t *)out + off, q, l); else xr_lay_put(&L, out, off, q, l);
         q += (l + 7) & ~7ull;
     }
+    if (ok && x == 0 && y == 0 && z == 0 && mip == 0 && slice == 0 && d == 1 && L.rowlen && L.rows == h && h >= 32)
+        xr_tex_update_rhash((struct xh *)tex, (const uint8_t *)out, L.stride, L.rowlen, h);
     free(p); return ok;
 }
 
@@ -557,6 +642,21 @@ static Xm2vLibrary *xr_sync_new(struct xh *nh, uint64_t req) {	// with the strea
     xr_lock(); xr_free(nh); xr_unlock(); return 0;
 }
 Xm2vLibrary *xm2v_library_new_with_data(Xm2vDevice *dev, const void *bytes, size_t len) {
+    if (bytes && len >= 65536) {
+        const uint8_t *b = (const uint8_t *)bytes;
+        uint64_t half = len / 2;
+        uint64_t h0 = xr_hash(b, half), h1 = xr_hash(b + half, len - half);
+        xr_lock();
+        struct xh *nh = xr_new(K_Xm2vLibrary, 0);
+        uint8_t *m = xr_begin(OP_LIBRARY_BY_HASH, xr_req()); uint64_t req = xr_cur_req;
+        m = xr_u64(m, nh->id); m = xr_u64(m, XID(dev)); m = xr_u64(m, (uint64_t)len); m = xr_u64(m, h0); m = xr_u64(m, h1);
+        xr_end(m);
+        if (xr_wait_u64(req)) return (Xm2vLibrary *)nh;
+        xr_lock();
+        m = xr_begin(OP_xm2v_library_new_with_data, xr_req()); req = xr_cur_req;
+        m = xr_u64(m, nh->id); m = xr_u64(m, XID(dev)); xr_end_raw(m, bytes, len);
+        return xr_sync_new(nh, req);
+    }
     xr_lock();
     struct xh *nh = xr_new(K_Xm2vLibrary, 0);
     uint8_t *m = xr_begin(OP_xm2v_library_new_with_data, xr_req()); uint64_t req = xr_cur_req;
@@ -824,7 +924,7 @@ bool xm2v_shared_event_notify(const Xm2vSharedEvent *ev, uint64_t value, Xm2vSha
     if (!ev || !fn) return false;
     struct notify *n = calloc(1, sizeof *n);
     n->fn = fn; n->ctx = ctx;
-    pthread_mutex_lock(&rp_mu); n->token = rp_next_token++; n->next = rp_notifies; rp_notifies = n; uint64_t token = n->token; pthread_mutex_unlock(&rp_mu);
+    pthread_mutex_lock(&rp_mu); n->token = rp_next_token++; n->next = rp_notifies; rp_notifies = n; uint64_t token = n->token; pthread_cond_signal(&rp_wake); pthread_mutex_unlock(&rp_mu);
     xr_lock();
     uint8_t *m = xr_begin(OP_xm2v_shared_event_notify, 0); m = xr_u64(m, XID(ev)); m = xr_u64(m, value); m = xr_u64(m, token); xr_end(m);
     xr_flush();
